@@ -31,9 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -42,10 +40,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/deletion"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
-	"go.uber.org/zap"
 )
 
 const (
@@ -893,24 +889,21 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 
 }
 
-// initBlockInfoBat creates a new off-heap batch matching the schema of src.
-func initBlockInfoBat(src *batch.Batch, mp *mpool.MPool) *batch.Batch {
-	dst := batch.NewWithSize(src.VectorCount())
-	for i := 0; i < src.VectorCount(); i++ {
-		dst.Vecs[i] = vector.NewVec(*src.Vecs[i].GetType(), mp)
-	}
-	return dst
-}
-
-// appendVarlenaBatch appends all varlena data from src vecs into dst vecs.
+// The local S3 writer produces one column for tombstones and two for
+// inserts. Blocks and objects have independent row counts.
 func appendVarlenaBatch(dst, src *batch.Batch, mp *mpool.MPool) error {
-	for i := range src.Vecs {
-		row, col := vector.MustVarlenaRawData(src.Vecs[i])
-		for j := range src.Vecs[i].Length() {
-			if err := vector.AppendBytes(
-				dst.Vecs[i], row[j].GetByteSlice(col), false, mp); err != nil {
-				return err
+	if len(src.Vecs) != len(dst.Vecs) {
+		return moerr.NewInternalErrorNoCtx("unexpected S3 metadata column count")
+	}
+	var checkpoints [2]vector.AppendCheckpoint
+	for i, column := range src.Vecs {
+		v := dst.Vecs[i]
+		checkpoints[i] = v.MakeAppendCheckpoint()
+		if err := v.UnionBatch(column, 0, column.Length(), nil, mp); err != nil {
+			for j := 0; j <= i; j++ {
+				err = vector.JoinAppendRollbackError(err, dst.Vecs[j].RollbackAppend(checkpoints[j], src.Vecs[j].Length()))
 			}
+			return err
 		}
 	}
 	dst.SetRowCount(dst.Vecs[0].Length())
@@ -924,20 +917,26 @@ func (writer *s3WriterDelegate) fillDeleteBlockInfo(
 	rowCount int,
 ) (err error) {
 
+	if bat.RowCount() == 0 {
+		return nil
+	}
 	if writer.deleteBlockInfo[idx] == nil {
 		writer.deleteBlockInfo[idx] = &deleteBlockInfo{
-			bat: initBlockInfoBat(bat, proc.Mp()),
+			bat: colexec.AllocCNS3ResultBat(true, proc.Mp()),
 		}
 	}
 
 	info := writer.deleteBlockInfo[idx]
+	if err := appendVarlenaBatch(info.bat, bat, proc.Mp()); err != nil {
+		return err
+	}
 
 	stats := objectio.ObjectStats(bat.Vecs[0].GetBytesAt(0))
 	objId := stats.ObjectName().ObjectId()[:]
 	info.name = fmt.Sprintf("%s|%d", objId, deletion.FlushDeltaLoc)
 	info.rawRowCount += uint64(rowCount)
 
-	return appendVarlenaBatch(info.bat, bat, proc.GetMPool())
+	return nil
 }
 
 func (writer *s3WriterDelegate) fillInsertBlockInfo(
@@ -948,13 +947,15 @@ func (writer *s3WriterDelegate) fillInsertBlockInfo(
 ) (err error) {
 
 	if writer.insertBlockInfo[idx] == nil {
-		writer.insertBlockInfo[idx] = initBlockInfoBat(bat, proc.Mp())
+		writer.insertBlockInfo[idx] = colexec.AllocCNS3ResultBat(false, proc.Mp())
 		writer.insertBlockRowCount[idx] = 0
 	}
 
+	if err := appendVarlenaBatch(writer.insertBlockInfo[idx], bat, proc.Mp()); err != nil {
+		return err
+	}
 	writer.insertBlockRowCount[idx] += uint64(rowCount)
-
-	return appendVarlenaBatch(writer.insertBlockInfo[idx], bat, proc.GetMPool())
+	return nil
 }
 
 func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process, analyzer process.Analyzer) (err error) {
@@ -1028,7 +1029,6 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 	for i, bat := range writer.insertBlockInfo {
 		// normal table
 		if bat != nil && bat.RowCount() > 0 {
-			resetMergeBlockForOldCN(proc, bat)
 			err = writer.addBatchToOutput(mp, actionInsert, i, writer.insertBlockRowCount[i], "", bat, colexec.CNS3ResultAttrs)
 			if err != nil {
 				return
@@ -1338,32 +1338,4 @@ func appendCfgToWriter(
 	writer.deleteBlockInfo[thisIdx] = nil
 	writer.insertBlockInfo[thisIdx] = nil
 	writer.insertBlockRowCount[thisIdx] = 0
-}
-
-func resetMergeBlockForOldCN(proc *process.Process, bat *batch.Batch) error {
-	if len(bat.Vecs) < len(colexec.CNS3ResultAttrs) {
-		// bat has only the block-info column, no object stats vec in it
-		bat.Vecs = append(bat.Vecs, vector.NewVec(types.T_binary.ToType(), proc.Mp()))
-
-		blkVec := bat.Vecs[0]
-		destVec := bat.Vecs[1]
-		fs, err := fileservice.Get[fileservice.FileService](proc.Base.FileService, defines.SharedFileServiceName)
-		if err != nil {
-			logutil.Error("get fs failed when split object stats. ", zap.Error(err))
-			return err
-		}
-		// var objDataMeta objectio.ObjectDataMeta
-		var objStats objectio.ObjectStats
-		for idx := 0; idx < bat.RowCount(); idx++ {
-			blkInfo := objectio.DecodeBlockInfo(blkVec.GetBytesAt(idx))
-			objStats, _, err = disttae.ConstructObjStatsByLoadObjMeta(proc.Ctx, blkInfo.MetaLocation(), fs)
-			if err != nil {
-				return err
-			}
-			vector.AppendBytes(destVec, objStats.Marshal(), false, proc.GetMPool())
-		}
-
-		vector.AppendBytes(destVec, objStats.Marshal(), false, proc.GetMPool())
-	}
-	return nil
 }
