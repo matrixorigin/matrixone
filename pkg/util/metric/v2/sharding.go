@@ -14,18 +14,10 @@
 
 package v2
 
-import (
-	"github.com/prometheus/client_golang/prometheus"
-)
+const shardingMetrics subsystem = "sharding"
 
 var (
-	replicaOperatorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "sharding",
-			Name:      "schedule_replica_total",
-			Help:      "Total number of replica schedule.",
-		}, []string{"type"})
+	replicaOperatorCounter                  = shardingMetrics.counterVec("schedule_replica_total", "Total number of replica schedule.", "type")
 	AddReplicaOperatorCounter               = replicaOperatorCounter.WithLabelValues("apply-add")
 	DeleteReplicaOperatorCounter            = replicaOperatorCounter.WithLabelValues("apply-delete")
 	DeleteAllReplicaOperatorCounter         = replicaOperatorCounter.WithLabelValues("apply-delete-all")
@@ -35,31 +27,13 @@ var (
 	ReplicaScheduleReAllocateReplicaCounter = replicaOperatorCounter.WithLabelValues("re-allocate")
 	ReplicaScheduleBalanceReplicaCounter    = replicaOperatorCounter.WithLabelValues("balance")
 
-	replicaReadCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "sharding",
-			Name:      "replica_read_total",
-			Help:      "Total number of replica read.",
-		}, []string{"type"})
+	replicaReadCounter       = shardingMetrics.counterVec("replica_read_total", "Total number of replica read.", "type")
 	ReplicaLocalReadCounter  = replicaReadCounter.WithLabelValues("local")
 	ReplicaRemoteReadCounter = replicaReadCounter.WithLabelValues("remote")
 )
 
 var (
-	ReplicaCountGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "sharding",
-			Name:      "replica_count",
-			Help:      "Count of running replica.",
-		})
+	ReplicaCountGauge = shardingMetrics.gauge("replica_count", "Count of running replica.")
 
-	ReplicaFreezeCNCountGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "sharding",
-			Name:      "schedule_freeze_cn_count",
-			Help:      "Count of freeze cn.",
-		})
+	ReplicaFreezeCNCountGauge = shardingMetrics.gauge("schedule_freeze_cn_count", "Count of freeze cn.")
 )

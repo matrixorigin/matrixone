@@ -16,38 +16,20 @@ package v2
 
 import "github.com/prometheus/client_golang/prometheus"
 
+const logserviceMetrics subsystem = "logservice"
+
 var (
-	LogServiceAppendDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logservice",
-			Name:      "append_duration_seconds",
-			Help:      "Bucketed histogram of logservice append duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	LogServiceAppendDurationHistogram = logserviceMetrics.histogram(
+		"append_duration_seconds", "Bucketed histogram of logservice append duration.",
+		getDurationBuckets(),
+	)
 
-	LogServiceAppendCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "logservice",
-			Name:      "append_total",
-			Help:      "Total number of logservice append count.",
-		})
+	LogServiceAppendCounter = logserviceMetrics.counter("append_total", "Total number of logservice append count.")
 
-	LogServiceAppendBytesHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logservice",
-			Name:      "append_bytes",
-			Help:      "Bucketed histogram of logservice append bytes.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 30),
-		})
+	LogServiceAppendBytesHistogram = logserviceMetrics.histogram(
+		"append_bytes", "Bucketed histogram of logservice append bytes.",
+		prometheus.ExponentialBuckets(1, 2.0, 30),
+	)
 
-	LogServiceReplicaHealthGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "logservice",
-			Name:      "replica_health",
-			Help:      "logsevice replica health on the store",
-		})
+	LogServiceReplicaHealthGauge = logserviceMetrics.gauge("replica_health", "logsevice replica health on the store")
 )

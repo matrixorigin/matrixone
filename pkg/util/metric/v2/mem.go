@@ -14,27 +14,16 @@
 
 package v2
 
-import (
-	"github.com/prometheus/client_golang/prometheus"
-)
+const memMetrics subsystem = "mem"
 
 // MemObjectIOPooledSerialBytesGauge records Go-heap serialization capacity
 // owned by parked object-writing arenas, excluding active writers.
-var MemObjectIOPooledSerialBytesGauge = prometheus.NewGauge(prometheus.GaugeOpts{
-	Namespace: "mo",
-	Subsystem: "mem",
-	Name:      "objectio_pooled_serial_bytes",
-	Help:      "Retained Go-heap serialization-buffer capacity in pooled object writers.",
-})
+var MemObjectIOPooledSerialBytesGauge = memMetrics.gauge(
+	"objectio_pooled_serial_bytes", "Retained Go-heap serialization-buffer capacity in pooled object writers.",
+)
 
 var (
-	memMPoolAllocatedSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "mpool_allocated_size",
-			Help:      "Size of mpool have allocated.",
-		}, []string{"type"})
+	memMPoolAllocatedSizeGauge = memMetrics.gaugeVec("mpool_allocated_size", "Size of mpool have allocated.", "type")
 
 	MemTAEDefaultAllocatorGauge           = memMPoolAllocatedSizeGauge.WithLabelValues("tae_default")
 	MemTAEMutableAllocatorGauge           = memMPoolAllocatedSizeGauge.WithLabelValues("tae_mutable")
@@ -47,13 +36,7 @@ var (
 	MemTAEDebugAllocatorGauge             = memMPoolAllocatedSizeGauge.WithLabelValues("tae_debug")
 	MemGlobalStatsAllocatedGauge          = memMPoolAllocatedSizeGauge.WithLabelValues("global_stats_allocated")
 
-	memMPoolHighWaterMarkGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "mpool_high_water_mark_size",
-			Help:      "Size of high water mark mp have ever reached",
-		}, []string{"type"})
+	memMPoolHighWaterMarkGauge = memMetrics.gaugeVec("mpool_high_water_mark_size", "Size of high water mark mp have ever reached", "type")
 
 	MemTAEDefaultHighWaterMarkGauge           = memMPoolHighWaterMarkGauge.WithLabelValues("tae_default_high_water_mark")
 	MemTAEMutableHighWaterMarkGauge           = memMPoolHighWaterMarkGauge.WithLabelValues("tae_mutable_high_water_mark")
@@ -68,60 +51,25 @@ var (
 )
 
 var (
-	MemMPoolOnHeapOutstandingBytesGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "mpool_onheap_outstanding_bytes",
-			Help:      "Go-heap-backed bytes still logically owned by MPool and awaiting Free.",
-		})
-	MemMPoolOnHeapOutstandingObjectsGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "mpool_onheap_outstanding_objects",
-			Help:      "Go-heap-backed objects still logically owned by MPool and awaiting Free.",
-		})
+	MemMPoolOnHeapOutstandingBytesGauge = memMetrics.gauge(
+		"mpool_onheap_outstanding_bytes", "Go-heap-backed bytes still logically owned by MPool and awaiting Free.",
+	)
+	MemMPoolOnHeapOutstandingObjectsGauge = memMetrics.gauge(
+		"mpool_onheap_outstanding_objects", "Go-heap-backed objects still logically owned by MPool and awaiting Free.",
+	)
 )
 
 var (
-	MemTotalCrossPoolFreeCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "cross_pool_free_total",
-			Help:      "Total number of cross pool free",
-		})
+	MemTotalCrossPoolFreeCounter = memMetrics.counter("cross_pool_free_total", "Total number of cross pool free")
 )
 
 var (
-	MallocCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "malloc_counter",
-			Help:      "malloc counter",
-		},
-		[]string{"type"},
-	)
+	MallocCounter = memMetrics.counterVec("malloc_counter", "malloc counter", "type")
 
-	MallocGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "malloc_gauge",
-			Help:      "malloc gauge",
-		},
-		[]string{"type"},
-	)
+	MallocGauge = memMetrics.gaugeVec("malloc_gauge", "malloc gauge", "type")
 
-	OffHeapInuseGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "mem",
-			Name:      "offheap_inuse_bytes",
-			Help:      "Current off-heap bytes allocated via C malloc/calloc/realloc; labeled by component (mpool, memory-cache, io, session, hashmap, default, etc.)",
-		},
-		[]string{"type"},
+	OffHeapInuseGauge = memMetrics.gaugeVec(
+		"offheap_inuse_bytes", "Current off-heap bytes allocated via C malloc/calloc/realloc; labeled by component (mpool, memory-cache, io, session, hashmap, default, etc.)",
+		"type",
 	)
 )

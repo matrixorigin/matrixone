@@ -18,14 +18,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+const txnMetrics subsystem = "txn"
+
 var (
-	txnCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "total",
-			Help:      "Total number of txn created.",
-		}, []string{"type"})
+	txnCounter               = txnMetrics.counterVec("total", "Total number of txn created.", "type")
 	TxnUserCounter           = txnCounter.WithLabelValues("user")
 	TxnInternalCounter       = txnCounter.WithLabelValues("internal")
 	TxnLeakCounter           = txnCounter.WithLabelValues("leak")
@@ -35,59 +31,23 @@ var (
 	TxnInIncrStmtCounter     = txnCounter.WithLabelValues("stuck in incr statement")
 	TxnInRollbackStmtCounter = txnCounter.WithLabelValues("stuck in rollback statement")
 
-	txnStatementCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "statement_total",
-			Help:      "Total number of txn statement executed.",
-		}, []string{"type"})
+	txnStatementCounter                    = txnMetrics.counterVec("statement_total", "Total number of txn statement executed.", "type")
 	TxnStatementTotalCounter               = txnStatementCounter.WithLabelValues("total")
 	TxnStatementRetryCounter               = txnStatementCounter.WithLabelValues("retry")
 	TxnStatementInsertS3FlushBypassCounter = txnStatementCounter.WithLabelValues("insert-s3-flush-bypass")
 
-	txnCommitCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "commit_total",
-			Help:      "Total number of txn commit handled.",
-		}, []string{"type"})
+	txnCommitCounter          = txnMetrics.counterVec("commit_total", "Total number of txn commit handled.", "type")
 	TxnCNCommitCounter        = txnCommitCounter.WithLabelValues("cn")
 	TxnTNReceiveCommitCounter = txnCommitCounter.WithLabelValues("tn-receive")
 	TxnTNCommitHandledCounter = txnCommitCounter.WithLabelValues("tn-handle")
 
-	TxnRollbackCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "rollback_total",
-			Help:      "Total number of txn rollback handled.",
-		})
+	TxnRollbackCounter = txnMetrics.counter("rollback_total", "Total number of txn rollback handled.")
 
-	TxnUserRollbackCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "user_rollback_total",
-			Help:      "Total number of user-initiated txn rollback handled.",
-		})
+	TxnUserRollbackCounter = txnMetrics.counter("user_rollback_total", "Total number of user-initiated txn rollback handled.")
 
-	TxnRollbackLastStatementCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "rollback_last_statement_total",
-			Help:      "Total number of rollback last statement handled.",
-		})
+	TxnRollbackLastStatementCounter = txnMetrics.counter("rollback_last_statement_total", "Total number of rollback last statement handled.")
 
-	txnLockCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "lock_total",
-			Help:      "Total number of lock op counter.",
-		}, []string{"type"})
+	txnLockCounter            = txnMetrics.counterVec("lock_total", "Total number of lock op counter.", "type")
 	TxnLockTotalCounter       = txnLockCounter.WithLabelValues("total")
 	TxnLocalLockTotalCounter  = txnLockCounter.WithLabelValues("local")
 	TxnRemoteLockTotalCounter = txnLockCounter.WithLabelValues("remote")
@@ -96,65 +56,38 @@ var (
 	// fallback behavior and is intentionally excluded.
 	TxnLockWaitTimeoutCeilingClampedCounter = txnLockCounter.WithLabelValues("wait-timeout-ceiling-clamped")
 
-	TxnDeadlockDetectorEnqueueCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "deadlock_detector_enqueue_total",
-			Help:      "Total number of lockservice deadlock detector enqueue attempts.",
-		}, []string{"result"})
+	TxnDeadlockDetectorEnqueueCounter = lockserviceMetrics.counterVec(
+		"deadlock_detector_enqueue_total", "Total number of lockservice deadlock detector enqueue attempts.",
+		"result",
+	)
 
-	TxnDeadlockOwnerLocalCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "deadlock_owner_local_total",
-			Help:      "Total number of owner-local deadlock fast path results.",
-		}, []string{"result"})
+	TxnDeadlockOwnerLocalCounter = lockserviceMetrics.counterVec(
+		"deadlock_owner_local_total", "Total number of owner-local deadlock fast path results.",
+		"result",
+	)
 
-	TxnRemoteLockOwnerTimeoutCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "remote_lock_owner_timeout_total",
-			Help:      "Total number of remote lock owner-side wait timeouts.",
-		}, []string{"granularity", "mode"})
+	TxnRemoteLockOwnerTimeoutCounter = lockserviceMetrics.counterVec(
+		"remote_lock_owner_timeout_total", "Total number of remote lock owner-side wait timeouts.",
+		"granularity", "mode",
+	)
 
-	TxnLockActiveTxnRecoveryCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "active_txn_recovery_total",
-			Help:      "Total number of active transaction recovery events.",
-		}, []string{"result"})
+	TxnLockActiveTxnRecoveryCounter = lockserviceMetrics.counterVec(
+		"active_txn_recovery_total", "Total number of active transaction recovery events.",
+		"result",
+	)
 
-	TxnLockRPCQueueRejectCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "rpc_queue_rejected_total",
-			Help:      "Total number of lockservice RPC requests rejected before worker admission.",
-		}, []string{"reason"})
+	TxnLockRPCQueueRejectCounter = lockserviceMetrics.counterVec(
+		"rpc_queue_rejected_total", "Total number of lockservice RPC requests rejected before worker admission.",
+		"reason",
+	)
 
-	txnPKChangeCheckCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "pk_change_check_total",
-			Help:      "Total number of pk change check.",
-		}, []string{"type"})
+	txnPKChangeCheckCounter        = txnMetrics.counterVec("pk_change_check_total", "Total number of pk change check.", "type")
 	TxnPKChangeCheckTotalCounter   = txnPKChangeCheckCounter.WithLabelValues("total")
 	TxnPKChangeCheckChangedCounter = txnPKChangeCheckCounter.WithLabelValues("changed")
 	TxnPKChangeCheckIOCounter      = txnPKChangeCheckCounter.WithLabelValues("io")
 	TxnPKChangeCheckBailoutCounter = txnPKChangeCheckCounter.WithLabelValues("bailout")
 
-	txnPKMayBeChangedCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "pk_may_be_changed_total",
-			Help:      "Total number of pk may be changed check.",
-		}, []string{"type"})
+	txnPKMayBeChangedCounter              = txnMetrics.counterVec("pk_may_be_changed_total", "Total number of pk may be changed check.", "type")
 	TxnPKMayBeChangedTotalCounter         = txnPKMayBeChangedCounter.WithLabelValues("total")
 	TxnPKMayBeChangedMemHitCounter        = txnPKMayBeChangedCounter.WithLabelValues("mem_hit")
 	TxnPKMayBeChangedMemNotFlushedCounter = txnPKMayBeChangedCounter.WithLabelValues("mem_not_flushed")
@@ -162,100 +95,63 @@ var (
 )
 
 var (
-	txnQueueSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "queue_size",
-			Help:      "Size of txn queues.",
-		}, []string{"type"})
+	txnQueueSizeGauge           = txnMetrics.gaugeVec("queue_size", "Size of txn queues.", "type")
 	TxnCommitQueueSizeGauge     = txnQueueSizeGauge.WithLabelValues("commit")
 	TxnWaitActiveQueueSizeGauge = txnQueueSizeGauge.WithLabelValues("wait-active")
 	TxnActiveQueueSizeGauge     = txnQueueSizeGauge.WithLabelValues("active")
 	TxnLockRPCQueueSizeGauge    = txnQueueSizeGauge.WithLabelValues("lock-rpc")
 
-	TxnDeadlockDetectorQueueDepthGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "deadlock_detector_queue_depth",
-			Help:      "Current depth of the lockservice deadlock detector queue.",
-		})
+	TxnDeadlockDetectorQueueDepthGauge = lockserviceMetrics.gauge(
+		"deadlock_detector_queue_depth", "Current depth of the lockservice deadlock detector queue.",
+	)
 
-	txnCNCommittedLocationQuantityGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "cn_committed_location_quantity_size",
-			Help:      "Quantity of object location the cn have committed to tn.",
-		}, []string{"type"})
+	txnCNCommittedLocationQuantityGauge = txnMetrics.gaugeVec(
+		"cn_committed_location_quantity_size", "Quantity of object location the cn have committed to tn.",
+		"type",
+	)
 
 	TxnCNCommittedMetaLocationQuantityGauge  = txnCNCommittedLocationQuantityGauge.WithLabelValues("meta_location")
 	TxnCNCommittedDeltaLocationQuantityGauge = txnCNCommittedLocationQuantityGauge.WithLabelValues("delta_location")
 )
 
 var (
-	txnCommitDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "commit_duration_seconds",
-			Help:      "Bucketed histogram of txn commit duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnCommitDurationHistogram = txnMetrics.histogramVec(
+		"commit_duration_seconds", "Bucketed histogram of txn commit duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnCNCommitDurationHistogram            = txnCommitDurationHistogram.WithLabelValues("cn")
 	TxnCNSendCommitDurationHistogram        = txnCommitDurationHistogram.WithLabelValues("cn-send")
 	TxnCNCommitResponseDurationHistogram    = txnCommitDurationHistogram.WithLabelValues("cn-resp")
 	TxnCNCommitWaitLogtailDurationHistogram = txnCommitDurationHistogram.WithLabelValues("cn-wait-logtail")
 	TxnTNCommitDurationHistogram            = txnCommitDurationHistogram.WithLabelValues("tn")
 
-	TxnLifeCycleDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "life_duration_seconds",
-			Help:      "Bucketed histogram of txn life cycle duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnLifeCycleDurationHistogram = txnMetrics.histogram(
+		"life_duration_seconds", "Bucketed histogram of txn life cycle duration.",
+		getDurationBuckets(),
+	)
 
-	TxnLifeCycleStatementsTotalHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "life_statements_total",
-			Help:      "Bucketed histogram of statement total in a txn.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 10),
-		})
+	TxnLifeCycleStatementsTotalHistogram = txnMetrics.histogram(
+		"life_statements_total", "Bucketed histogram of statement total in a txn.",
+		prometheus.ExponentialBuckets(1, 2.0, 10),
+	)
 
-	TxnUnlockTableTotalHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "unlock_table_total",
-			Help:      "Size of txn unlock tables count.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 4),
-		})
+	TxnUnlockTableTotalHistogram = txnMetrics.histogram(
+		"unlock_table_total", "Size of txn unlock tables count.",
+		prometheus.ExponentialBuckets(1, 2.0, 4),
+	)
 
-	txnCreateDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "create_duration_seconds",
-			Help:      "Bucketed histogram of txn create txn duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnCreateDurationHistogram = txnMetrics.histogramVec(
+		"create_duration_seconds", "Bucketed histogram of txn create txn duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnCreateTotalDurationHistogram       = txnCreateDurationHistogram.WithLabelValues("total")
 	TxnDetermineSnapshotDurationHistogram = txnCreateDurationHistogram.WithLabelValues("determine-snapshot")
 	TxnWaitActiveDurationHistogram        = txnCreateDurationHistogram.WithLabelValues("wait-active")
 
-	txnStatementDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "statement_duration_seconds",
-			Help:      "Bucketed histogram of txn statement duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnStatementDurationHistogram = txnMetrics.histogramVec(
+		"statement_duration_seconds", "Bucketed histogram of txn statement duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnStatementBuildPlanDurationHistogram      = txnStatementDurationHistogram.WithLabelValues("build-plan")
 	TxnStatementExecuteDurationHistogram        = txnStatementDurationHistogram.WithLabelValues("execute")
 	TxnStatementExecuteLatencyDurationHistogram = txnStatementDurationHistogram.WithLabelValues("execute-latency")
@@ -282,107 +178,67 @@ var (
 	TxnStatementBuildDeleteHistogram            = txnStatementDurationHistogram.WithLabelValues("BuildDelete")
 	TxnStatementBuildLoadHistogram              = txnStatementDurationHistogram.WithLabelValues("BuildLoad")
 
-	txnLockDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "lock_duration_seconds",
-			Help:      "Bucketed histogram of acquire lock duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnLockDurationHistogram = txnMetrics.histogramVec(
+		"lock_duration_seconds", "Bucketed histogram of acquire lock duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnAcquireLockDurationHistogram     = txnLockDurationHistogram.WithLabelValues("acquire")
 	TxnAcquireLockWaitDurationHistogram = txnLockDurationHistogram.WithLabelValues("acquire-wait")
 	TxnHoldLockDurationHistogram        = txnLockDurationHistogram.WithLabelValues("hold")
 
-	txnUnlockDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "unlock_duration_seconds",
-			Help:      "Bucketed histogram of release lock duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnUnlockDurationHistogram = txnMetrics.histogramVec(
+		"unlock_duration_seconds", "Bucketed histogram of release lock duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnUnlockDurationHistogram             = txnUnlockDurationHistogram.WithLabelValues("total")
 	TxnUnlockBtreeGetLockDurationHistogram = txnUnlockDurationHistogram.WithLabelValues("btree-get-lock")
 	TxnUnlockBtreeTotalDurationHistogram   = txnUnlockDurationHistogram.WithLabelValues("btree-total")
 	TxnLockWorkerHandleDurationHistogram   = txnUnlockDurationHistogram.WithLabelValues("worker-handle")
 
-	TxnLockWaitersTotalHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "lock_waiters_total",
-			Help:      "Bucketed histogram of waiters count in one lock.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 10),
-		})
+	TxnLockWaitersTotalHistogram = txnMetrics.histogram(
+		"lock_waiters_total", "Bucketed histogram of waiters count in one lock.",
+		prometheus.ExponentialBuckets(1, 2.0, 10),
+	)
 
-	TxnTableRangeDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "ranges_duration_seconds",
-			Help:      "Bucketed histogram of txn table ranges duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnTableRangeDurationHistogram = txnMetrics.histogram(
+		"ranges_duration_seconds", "Bucketed histogram of txn table ranges duration.",
+		getDurationBuckets(),
+	)
 
-	TxnCheckPKDupDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "check_pk_dup_duration_seconds",
-			Help:      "Bucketed histogram of txn check pk dup duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnCheckPKDupDurationHistogram = txnMetrics.histogram(
+		"check_pk_dup_duration_seconds", "Bucketed histogram of txn check pk dup duration.",
+		getDurationBuckets(),
+	)
 
-	TxnPKMayBeChangedDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "pk_may_be_changed_duration_seconds",
-			Help:      "Bucketed histogram of txn pk may be changed check duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnPKMayBeChangedDurationHistogram = txnMetrics.histogram(
+		"pk_may_be_changed_duration_seconds", "Bucketed histogram of txn pk may be changed check duration.",
+		getDurationBuckets(),
+	)
 
-	TxnLazyLoadCkpDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "lazy_load_ckp_duration_seconds",
-			Help:      "Bucketed histogram of txn lazy load checkpoint duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnLazyLoadCkpDurationHistogram = txnMetrics.histogram(
+		"lazy_load_ckp_duration_seconds", "Bucketed histogram of txn lazy load checkpoint duration.",
+		getDurationBuckets(),
+	)
 
-	TxnPKExistInMemDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "pk_exist_in_mem_duration_seconds",
-			Help:      "Bucketed histogram of txn pk exist in memory check duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnPKExistInMemDurationHistogram = txnMetrics.histogram(
+		"pk_exist_in_mem_duration_seconds", "Bucketed histogram of txn pk exist in memory check duration.",
+		getDurationBuckets(),
+	)
 
-	txnTableRangeTotalHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "ranges_selected_block_cnt_total",
-			Help:      "Bucketed histogram of txn table ranges selected block cnt.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 15),
-		}, []string{"type"})
+	txnTableRangeTotalHistogram = txnMetrics.histogramVec(
+		"ranges_selected_block_cnt_total", "Bucketed histogram of txn table ranges selected block cnt.",
+		prometheus.ExponentialBuckets(1, 2.0, 15), "type",
+	)
 
 	TxnRangesSlowPathSelectedBlockCntHistogram = txnTableRangeTotalHistogram.WithLabelValues("slow_path_selected_block_cnt")
 	TxnRangesFastPathSelectedBlockCntHistogram = txnTableRangeTotalHistogram.WithLabelValues("fast_path_selected_block_cnt")
 	TxnRangesFastPathLoadObjCntHistogram       = txnTableRangeTotalHistogram.WithLabelValues("fast_path_load_obj_cnt")
 	TxnRangesSlowPathLoadObjCntHistogram       = txnTableRangeTotalHistogram.WithLabelValues("slow_path_load_obj_cnt")
 
-	txnTNSideDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "tn_side_duration_seconds",
-			Help:      "Bucketed histogram of txn duration on tn side.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"step"})
+	txnTNSideDurationHistogram = txnMetrics.histogramVec(
+		"tn_side_duration_seconds", "Bucketed histogram of txn duration on tn side.",
+		getDurationBuckets(), "step",
+	)
 
 	TxnPreparingWaitDurationHistogram  = txnTNSideDurationHistogram.WithLabelValues("1-PreparingWait")
 	TxnPreparingDurationHistogram      = txnTNSideDurationHistogram.WithLabelValues("2-Preparing")
@@ -391,25 +247,15 @@ var (
 	TxnPreparedWaitDurationHistogram   = txnTNSideDurationHistogram.WithLabelValues("5-PreparedWait")
 	TxnPreparedDurationHistogram       = txnTNSideDurationHistogram.WithLabelValues("6-Prepared")
 
-	txnS3TombstoneCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "S3_tombstone",
-			Help:      "Total number of transfer in S3 tombstone",
-		}, []string{"type"})
+	txnS3TombstoneCounter                   = txnMetrics.counterVec("S3_tombstone", "Total number of transfer in S3 tombstone", "type")
 	TxnS3TombstoneSoftdeleteObjectCounter   = txnS3TombstoneCounter.WithLabelValues("softdelete objects")
 	TxnS3TombstoneTransferDataObjectCounter = txnS3TombstoneCounter.WithLabelValues("transfer data objects")
 	TxnS3TombstoneTransferStatsCounter      = txnS3TombstoneCounter.WithLabelValues("transfer tombstones")
 
-	txnS3TombstoneDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "S3_tombstone_duration",
-			Help:      "Bucketed histogram of txn duration on S3 transfer deletes",
-			Buckets:   getDurationBuckets(),
-		}, []string{"step"})
+	txnS3TombstoneDurationHistogram = txnMetrics.histogramVec(
+		"S3_tombstone_duration", "Bucketed histogram of txn duration on S3 transfer deletes",
+		getDurationBuckets(), "step",
+	)
 
 	TxnS3TombstoneTransferGetSoftdeleteObjectsHistogram = txnS3TombstoneDurationHistogram.WithLabelValues("1-GetSoftdeleteObjects")
 	TxnS3TombstoneTransferFindTombstonesHistogram       = txnS3TombstoneDurationHistogram.WithLabelValues("2-FindTombstonesOfObject")
@@ -418,58 +264,38 @@ var (
 
 	TxnBeforeCommitDurationHistogram = txnTNSideDurationHistogram.WithLabelValues("before_txn_commit")
 
-	txnTNDeduplicateDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "tn_deduplicate_duration_seconds",
-			Help:      "Bucketed histogram of txn duration on tn side",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnTNDeduplicateDurationHistogram = txnMetrics.histogramVec(
+		"tn_deduplicate_duration_seconds", "Bucketed histogram of txn duration on tn side",
+		getDurationBuckets(), "type",
+	)
 
 	TxnTNAppendDeduplicateDurationHistogram     = txnTNDeduplicateDurationHistogram.WithLabelValues("append_deduplicate")
 	TxnTNPrePrepareDeduplicateDurationHistogram = txnTNDeduplicateDurationHistogram.WithLabelValues("prePrepare_deduplicate")
 
-	TxnTNLogServiceAppendDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "tn_logservice_append_duration_seconds",
-			Help:      "Bucketed histogram of txn tn logservice append duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	TxnTNLogServiceAppendDurationHistogram = txnMetrics.histogram(
+		"tn_logservice_append_duration_seconds", "Bucketed histogram of txn tn logservice append duration.",
+		getDurationBuckets(),
+	)
 
-	txnMpoolDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "mpool_duration_seconds",
-			Help:      "Bucketed histogram of txn mpool duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnMpoolDurationHistogram = txnMetrics.histogramVec(
+		"mpool_duration_seconds", "Bucketed histogram of txn mpool duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnMpoolNewDurationHistogram    = txnMpoolDurationHistogram.WithLabelValues("new")
 	TxnMpoolDeleteDurationHistogram = txnMpoolDurationHistogram.WithLabelValues("delete")
 
-	txnReaderDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "reader_duration_seconds",
-			Help:      "Bucketed histogram of reader read duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnReaderDurationHistogram = txnMetrics.histogramVec(
+		"reader_duration_seconds", "Bucketed histogram of reader read duration.",
+		getDurationBuckets(), "type",
+	)
 	TxnBlockReaderDurationHistogram      = txnReaderDurationHistogram.WithLabelValues("block-reader")
 	TxnMergeReaderDurationHistogram      = txnReaderDurationHistogram.WithLabelValues("merge-reader")
 	TxnBlockMergeReaderDurationHistogram = txnReaderDurationHistogram.WithLabelValues("block-merge-reader")
 
-	txnRangesSelectivityHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "ranges_selectivity_percentage",
-			Help:      "Bucketed histogram of fast ranges selectivity percentage.",
-			Buckets:   prometheus.ExponentialBucketsRange(0.001, 1, 21),
-		}, []string{"type"})
+	txnRangesSelectivityHistogram = txnMetrics.histogramVec(
+		"ranges_selectivity_percentage", "Bucketed histogram of fast ranges selectivity percentage.",
+		prometheus.ExponentialBucketsRange(0.001, 1, 21), "type",
+	)
 	TxnRangesSlowPathBlockSelectivityHistogram          = txnRangesSelectivityHistogram.WithLabelValues("slow_path_block_selectivity")
 	TxnRangesFastPathBlkTotalSelectivityHistogram       = txnRangesSelectivityHistogram.WithLabelValues("fast_path_block_selectivity")
 	TxnRangesFastPathObjSortKeyZMapSelectivityHistogram = txnRangesSelectivityHistogram.WithLabelValues("fast_path_obj_sort_key_zm_selectivity")
@@ -478,75 +304,44 @@ var (
 )
 
 var (
-	TxnReaderScannedTotalTombstoneHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "reader_scanned_total_tombstone",
-			Help:      "Bucketed histogram of read scanned total tombstone.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 11),
-		})
+	TxnReaderScannedTotalTombstoneHistogram = txnMetrics.histogram(
+		"reader_scanned_total_tombstone", "Bucketed histogram of read scanned total tombstone.",
+		prometheus.ExponentialBuckets(1, 2.0, 11),
+	)
 
-	TxnReaderEachBLKLoadedTombstoneHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "reader_each_blk_loaded",
-			Help:      "Bucketed histogram of read each blk loaded.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 11),
-		})
+	TxnReaderEachBLKLoadedTombstoneHistogram = txnMetrics.histogram(
+		"reader_each_blk_loaded", "Bucketed histogram of read each blk loaded.",
+		prometheus.ExponentialBuckets(1, 2.0, 11),
+	)
 
-	txnReaderTombstoneSelectivityHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "reader_tombstone_selectivity",
-			Help:      "Bucketed histogram of read tombstone.",
-			Buckets:   prometheus.ExponentialBucketsRange(0.001, 1, 21),
-		}, []string{"type"})
+	txnReaderTombstoneSelectivityHistogram = txnMetrics.histogramVec(
+		"reader_tombstone_selectivity", "Bucketed histogram of read tombstone.",
+		prometheus.ExponentialBucketsRange(0.001, 1, 21), "type",
+	)
 
 	TxnReaderTombstoneZMSelectivityHistogram = txnReaderTombstoneSelectivityHistogram.WithLabelValues("zm_selectivity")
 	TxnReaderTombstoneBLSelectivityHistogram = txnReaderTombstoneSelectivityHistogram.WithLabelValues("bl_selectivity")
-	TransferTombstonesCountHistogram         = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Namespace: "mo",
-		Subsystem: "txn",
-		Name:      "transfer_tombstones_count",
-		Help:      "The total number of transfer tombstones.",
-	})
+	TransferTombstonesCountHistogram         = txnMetrics.histogram("transfer_tombstones_count", "The total number of transfer tombstones.", nil)
 
-	txnTransferDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "transfer_duration",
-			Help:      "Bucketed histogram of tombstones transfer durations.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	txnTransferDurationHistogram = txnMetrics.histogramVec(
+		"transfer_duration", "Bucketed histogram of tombstones transfer durations.",
+		getDurationBuckets(), "type",
+	)
 
 	TransferTombstonesDurationHistogram      = txnTransferDurationHistogram.WithLabelValues("tombstones")
 	BatchTransferTombstonesDurationHistogram = txnTransferDurationHistogram.WithLabelValues("batch")
 )
 
 var (
-	TxnExtraWorkspaceQuotaGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "extra_workspace_quota",
-			Help:      "Extra workspace quota for txn.",
-		})
+	TxnExtraWorkspaceQuotaGauge = txnMetrics.gauge("extra_workspace_quota", "Extra workspace quota for txn.")
 )
 
 // selectivity metrics for read filter and column
 var (
-	txnSelectivityHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "selectivity",
-			Help:      "Bucketed histogram of selectivity for read filter and column.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 15),
-		}, []string{"type"})
+	txnSelectivityHistogram = txnMetrics.histogramVec(
+		"selectivity", "Bucketed histogram of selectivity for read filter and column.",
+		prometheus.ExponentialBuckets(1, 2.0, 15), "type",
+	)
 
 	// Read filter metrics: track filter effectiveness
 	// Total: total number of filter operations per read (observe 1.0 for each operation)
@@ -557,14 +352,10 @@ var (
 
 // Column read histogram metrics: track per-read column counts
 var (
-	txnColumnReadHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "column_read_count",
-			Help:      "Bucketed histogram of column read count per read operation.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 15),
-		}, []string{"type"})
+	txnColumnReadHistogram = txnMetrics.histogramVec(
+		"column_read_count", "Bucketed histogram of column read count per read operation.",
+		prometheus.ExponentialBuckets(1, 2.0, 15), "type",
+	)
 
 	// Column read count: number of columns actually read per operation
 	TxnColumnReadCountHistogram = txnColumnReadHistogram.WithLabelValues("read")
@@ -574,14 +365,10 @@ var (
 
 // Read size histogram metrics: track per-read operation read sizes
 var (
-	txnReadSizeHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "read_size_bytes",
-			Help:      "Bucketed histogram of read size per read operation (bytes).",
-			Buckets:   prometheus.ExponentialBuckets(1024, 2.0, 20), // 1KB to ~1GB
-		}, []string{"type"})
+	txnReadSizeHistogram = txnMetrics.histogramVec(
+		"read_size_bytes", "Bucketed histogram of read size per read operation (bytes).",
+		prometheus.ExponentialBuckets(1024, 2.0, 20), "type",
+	) // 1KB to ~1GB
 
 	// Total read size: actual bytes read from storage layer (excluding rowid tombstone)
 	TxnReadSizeHistogram = txnReadSizeHistogram.WithLabelValues("total")
@@ -593,80 +380,49 @@ var (
 
 // StarCount (SELECT COUNT(*) optimization) metrics
 var (
-	starcountPathCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_path_total",
-			Help:      "Total number of StarCount path taken: fast (metadata only) or per_block (scan blocks with tombstones).",
-		}, []string{"path"})
+	starcountPathCounter = txnMetrics.counterVec(
+		"starcount_path_total", "Total number of StarCount path taken: fast (metadata only) or per_block (scan blocks with tombstones).",
+		"path",
+	)
 	StarcountPathFastCounter     = starcountPathCounter.WithLabelValues("fast")
 	StarcountPathPerBlockCounter = starcountPathCounter.WithLabelValues("per_block")
 
 	// StarCount total duration (rel.StarCount() on fast path)
-	StarcountDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_duration_seconds",
-			Help:      "Duration of StarCount() on fast path (metadata only, no block scan).",
-			Buckets:   getDurationBuckets(),
-		})
+	StarcountDurationHistogram = txnMetrics.histogram(
+		"starcount_duration_seconds", "Duration of StarCount() on fast path (metadata only, no block scan).",
+		getDurationBuckets(),
+	)
 
 	// StarCount result: visible row count (per fast-path call)
-	StarcountResultRowsHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_result_rows",
-			Help:      "StarCount result: total visible row count (per fast-path call).",
-			Buckets:   prometheus.ExponentialBuckets(1, 10, 14), // 1 to 1e13
-		})
+	StarcountResultRowsHistogram = txnMetrics.histogram(
+		"starcount_result_rows", "StarCount result: total visible row count (per fast-path call).",
+		prometheus.ExponentialBuckets(1, 10, 14),
+	) // 1 to 1e13
 
 	// Estimated tombstone stats (upper bound, no dedup) when deciding path
-	StarcountEstimateTombstoneRowsHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_estimate_tombstone_rows",
-			Help:      "Estimated committed tombstone row count when deciding StarCount path (upper bound, no dedup).",
-			Buckets:   prometheus.ExponentialBuckets(1, 10, 12), // 1 to 1e11
-		})
+	StarcountEstimateTombstoneRowsHistogram = txnMetrics.histogram(
+		"starcount_estimate_tombstone_rows", "Estimated committed tombstone row count when deciding StarCount path (upper bound, no dedup).",
+		prometheus.ExponentialBuckets(1, 10, 12),
+	) // 1 to 1e11
 
-	StarcountEstimateTombstoneObjectsHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_estimate_tombstone_objects",
-			Help:      "Number of committed tombstone objects when estimating (used for StarCount path decision).",
-			Buckets:   prometheus.ExponentialBuckets(1, 5, 10), // 1 to ~2e6
-		})
+	StarcountEstimateTombstoneObjectsHistogram = txnMetrics.histogram(
+		"starcount_estimate_tombstone_objects", "Number of committed tombstone objects when estimating (used for StarCount path decision).",
+		prometheus.ExponentialBuckets(1, 5, 10),
+	) // 1 to ~2e6
 
 	// Ratio estimate/actual when both are available (e.g. in CountRows). High ratio = estimate much larger than actual (bad signal).
-	StarcountEstimateOverActualRatioHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_estimate_over_actual_ratio",
-			Help:      "Ratio of estimated tombstone rows over actual (dedup) tombstone rows. High ratio (e.g. 100x) means estimate is loose.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2, 14), // 1, 2, 4, ..., 8192
-		})
+	StarcountEstimateOverActualRatioHistogram = txnMetrics.histogram(
+		"starcount_estimate_over_actual_ratio", "Ratio of estimated tombstone rows over actual (dedup) tombstone rows. High ratio (e.g. 100x) means estimate is loose.",
+		prometheus.ExponentialBuckets(1, 2, 14),
+	) // 1, 2, 4, ..., 8192
 
 	// Appendable data object scan (S3 I/O) when counting visible rows by commit_ts
-	StarcountAppendableScanDurationSecondsHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_appendable_scan_duration_seconds",
-			Help:      "Duration of scanning appendable data objects (S3 I/O) to count rows by commit_ts. Use for monitoring StarCount appendable path cost.",
-			Buckets:   getDurationBuckets(),
-		})
-	StarcountAppendableObjectsScannedHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "txn",
-			Name:      "starcount_appendable_objects_scanned",
-			Help:      "Number of appendable data objects scanned (S3 I/O) per CollectDataStats call. Use for monitoring appendable scan volume.",
-			Buckets:   prometheus.ExponentialBuckets(1, 5, 10), // 1 to ~2e6
-		})
+	StarcountAppendableScanDurationSecondsHistogram = txnMetrics.histogram(
+		"starcount_appendable_scan_duration_seconds", "Duration of scanning appendable data objects (S3 I/O) to count rows by commit_ts. Use for monitoring StarCount appendable path cost.",
+		getDurationBuckets(),
+	)
+	StarcountAppendableObjectsScannedHistogram = txnMetrics.histogram(
+		"starcount_appendable_objects_scanned", "Number of appendable data objects scanned (S3 I/O) per CollectDataStats call. Use for monitoring appendable scan volume.",
+		prometheus.ExponentialBuckets(1, 5, 10),
+	) // 1 to ~2e6
 )

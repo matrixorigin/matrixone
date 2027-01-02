@@ -22,14 +22,10 @@ import (
 // CCPR Task Counters
 // ============================================================================
 
+const ccprMetrics subsystem = "ccpr"
+
 var (
-	ccprTaskCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "task_total",
-			Help:      "Total number of CCPR tasks by status.",
-		}, []string{"status"})
+	ccprTaskCounter          = ccprMetrics.counterVec("task_total", "Total number of CCPR tasks by status.", "status")
 	CCPRTaskPendingCounter   = ccprTaskCounter.WithLabelValues("pending")
 	CCPRTaskRunningCounter   = ccprTaskCounter.WithLabelValues("running")
 	CCPRTaskCompletedCounter = ccprTaskCounter.WithLabelValues("completed")
@@ -42,13 +38,7 @@ var (
 // ============================================================================
 
 var (
-	ccprIterationCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "iteration_total",
-			Help:      "Total number of CCPR iterations by status.",
-		}, []string{"status"})
+	ccprIterationCounter          = ccprMetrics.counterVec("iteration_total", "Total number of CCPR iterations by status.", "status")
 	CCPRIterationStartedCounter   = ccprIterationCounter.WithLabelValues("started")
 	CCPRIterationCompletedCounter = ccprIterationCounter.WithLabelValues("completed")
 	CCPRIterationErrorCounter     = ccprIterationCounter.WithLabelValues("error")
@@ -59,25 +49,13 @@ var (
 // ============================================================================
 
 var (
-	ccprObjectCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "object_total",
-			Help:      "Total number of objects processed by type and operation.",
-		}, []string{"type", "operation"})
+	ccprObjectCounter          = ccprMetrics.counterVec("object_total", "Total number of objects processed by type and operation.", "type", "operation")
 	CCPRDataInsertCounter      = ccprObjectCounter.WithLabelValues("data", "insert")
 	CCPRDataDeleteCounter      = ccprObjectCounter.WithLabelValues("data", "delete")
 	CCPRTombstoneInsertCounter = ccprObjectCounter.WithLabelValues("tombstone", "insert")
 	CCPRTombstoneDeleteCounter = ccprObjectCounter.WithLabelValues("tombstone", "delete")
 
-	ccprObjectBytesCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "object_bytes_total",
-			Help:      "Total bytes of objects processed.",
-		}, []string{"type"})
+	ccprObjectBytesCounter      = ccprMetrics.counterVec("object_bytes_total", "Total bytes of objects processed.", "type")
 	CCPRObjectReadBytesCounter  = ccprObjectBytesCounter.WithLabelValues("read")
 	CCPRObjectWriteBytesCounter = ccprObjectBytesCounter.WithLabelValues("write")
 )
@@ -87,13 +65,7 @@ var (
 // ============================================================================
 
 var (
-	ccprJobCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "job_total",
-			Help:      "Total number of jobs by type and status.",
-		}, []string{"type", "status"})
+	ccprJobCounter                      = ccprMetrics.counterVec("job_total", "Total number of jobs by type and status.", "type", "status")
 	CCPRFilterObjectJobCompletedCounter = ccprJobCounter.WithLabelValues("filter_object", "completed")
 	CCPRFilterObjectJobErrorCounter     = ccprJobCounter.WithLabelValues("filter_object", "error")
 	CCPRGetChunkJobCompletedCounter     = ccprJobCounter.WithLabelValues("get_chunk", "completed")
@@ -109,25 +81,13 @@ var (
 // ============================================================================
 
 var (
-	ccprErrorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "error_total",
-			Help:      "Total number of errors by type.",
-		}, []string{"type"})
+	ccprErrorCounter             = ccprMetrics.counterVec("error_total", "Total number of errors by type.", "type")
 	CCPRRetryableErrorCounter    = ccprErrorCounter.WithLabelValues("retryable")
 	CCPRNonRetryableErrorCounter = ccprErrorCounter.WithLabelValues("non_retryable")
 	CCPRTimeoutErrorCounter      = ccprErrorCounter.WithLabelValues("timeout")
 	CCPRNetworkErrorCounter      = ccprErrorCounter.WithLabelValues("network")
 
-	CCPRRetryCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "retry_total",
-			Help:      "Total number of retries.",
-		})
+	CCPRRetryCounter = ccprMetrics.counter("retry_total", "Total number of retries.")
 )
 
 // ============================================================================
@@ -135,13 +95,7 @@ var (
 // ============================================================================
 
 var (
-	ccprDDLCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "ddl_total",
-			Help:      "Total number of DDL operations by type.",
-		}, []string{"type"})
+	ccprDDLCounter       = ccprMetrics.counterVec("ddl_total", "Total number of DDL operations by type.", "type")
 	CCPRDDLCreateCounter = ccprDDLCounter.WithLabelValues("create")
 	CCPRDDLAlterCounter  = ccprDDLCounter.WithLabelValues("alter")
 	CCPRDDLDropCounter   = ccprDDLCounter.WithLabelValues("drop")
@@ -152,14 +106,10 @@ var (
 // ============================================================================
 
 var (
-	ccprIterationDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "iteration_duration_seconds",
-			Help:      "Bucketed histogram of iteration duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"step"})
+	ccprIterationDurationHistogram = ccprMetrics.histogramVec(
+		"iteration_duration_seconds", "Bucketed histogram of iteration duration.",
+		getDurationBuckets(), "step",
+	)
 	CCPRIterationTotalDurationHistogram      = ccprIterationDurationHistogram.WithLabelValues("total")
 	CCPRIterationInitDurationHistogram       = ccprIterationDurationHistogram.WithLabelValues("init")
 	CCPRIterationDDLDurationHistogram        = ccprIterationDurationHistogram.WithLabelValues("ddl")
@@ -170,14 +120,10 @@ var (
 )
 
 var (
-	ccprJobDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "job_duration_seconds",
-			Help:      "Bucketed histogram of job duration by type.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	ccprJobDurationHistogram = ccprMetrics.histogramVec(
+		"job_duration_seconds", "Bucketed histogram of job duration by type.",
+		getDurationBuckets(), "type",
+	)
 	CCPRFilterObjectJobDurationHistogram = ccprJobDurationHistogram.WithLabelValues("filter_object")
 	CCPRGetChunkJobDurationHistogram     = ccprJobDurationHistogram.WithLabelValues("get_chunk")
 	CCPRWriteObjectJobDurationHistogram  = ccprJobDurationHistogram.WithLabelValues("write_object")
@@ -185,23 +131,15 @@ var (
 )
 
 var (
-	CCPRObjectSizeBytesHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "object_size_bytes",
-			Help:      "Bucketed histogram of object sizes in bytes.",
-			Buckets:   prometheus.ExponentialBuckets(1024, 2.0, 20), // 1KB to 1GB
-		})
+	CCPRObjectSizeBytesHistogram = ccprMetrics.histogram(
+		"object_size_bytes", "Bucketed histogram of object sizes in bytes.",
+		prometheus.ExponentialBuckets(1024, 2.0, 20),
+	) // 1KB to 1GB
 
-	CCPRChunkSizeBytesHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "chunk_size_bytes",
-			Help:      "Bucketed histogram of chunk sizes in bytes.",
-			Buckets:   prometheus.ExponentialBuckets(1024, 2.0, 20), // 1KB to 1GB
-		})
+	CCPRChunkSizeBytesHistogram = ccprMetrics.histogram(
+		"chunk_size_bytes", "Bucketed histogram of chunk sizes in bytes.",
+		prometheus.ExponentialBuckets(1024, 2.0, 20),
+	) // 1KB to 1GB
 )
 
 // ============================================================================
@@ -209,13 +147,7 @@ var (
 // ============================================================================
 
 var (
-	ccprQueueSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "queue_size",
-			Help:      "Current size of CCPR queues.",
-		}, []string{"type"})
+	ccprQueueSizeGauge             = ccprMetrics.gaugeVec("queue_size", "Current size of CCPR queues.", "type")
 	CCPRFilterObjectQueueSizeGauge = ccprQueueSizeGauge.WithLabelValues("filter_object")
 	CCPRGetChunkQueueSizeGauge     = ccprQueueSizeGauge.WithLabelValues("get_chunk")
 	CCPRWriteObjectQueueSizeGauge  = ccprQueueSizeGauge.WithLabelValues("write_object")
@@ -227,13 +159,7 @@ var (
 // ============================================================================
 
 var (
-	ccprRunningGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "running",
-			Help:      "Current number of running jobs/tasks.",
-		}, []string{"type"})
+	ccprRunningGauge                 = ccprMetrics.gaugeVec("running", "Current number of running jobs/tasks.", "type")
 	CCPRRunningTasksGauge            = ccprRunningGauge.WithLabelValues("tasks")
 	CCPRRunningIterationsGauge       = ccprRunningGauge.WithLabelValues("iterations")
 	CCPRRunningFilterObjectJobsGauge = ccprRunningGauge.WithLabelValues("filter_object_jobs")
@@ -246,13 +172,7 @@ var (
 // ============================================================================
 
 var (
-	CCPRAObjectMapSizeGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "aobject_map_size",
-			Help:      "Current size of AObject mapping table.",
-		})
+	CCPRAObjectMapSizeGauge = ccprMetrics.gauge("aobject_map_size", "Current size of AObject mapping table.")
 )
 
 // ============================================================================
@@ -260,13 +180,7 @@ var (
 // ============================================================================
 
 var (
-	ccprSnapshotCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "snapshot_total",
-			Help:      "Total number of snapshot operations.",
-		}, []string{"operation"})
+	ccprSnapshotCounter        = ccprMetrics.counterVec("snapshot_total", "Total number of snapshot operations.", "operation")
 	CCPRSnapshotCreateCounter  = ccprSnapshotCounter.WithLabelValues("create")
 	CCPRSnapshotWaitCounter    = ccprSnapshotCounter.WithLabelValues("wait")
 	CCPRSnapshotCleanupCounter = ccprSnapshotCounter.WithLabelValues("cleanup")
@@ -277,22 +191,9 @@ var (
 // ============================================================================
 
 var (
-	CCPRGCRunCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "gc_run_total",
-			Help:      "Total number of GC runs.",
-		})
+	CCPRGCRunCounter = ccprMetrics.counter("gc_run_total", "Total number of GC runs.")
 
-	CCPRGCDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "gc_duration_seconds",
-			Help:      "Bucketed histogram of GC duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	CCPRGCDurationHistogram = ccprMetrics.histogram("gc_duration_seconds", "Bucketed histogram of GC duration.", getDurationBuckets())
 )
 
 // ============================================================================
@@ -300,13 +201,7 @@ var (
 // ============================================================================
 
 var (
-	ccprSyncProtectionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "sync_protection_total",
-			Help:      "Total number of sync protection operations.",
-		}, []string{"operation"})
+	ccprSyncProtectionCounter           = ccprMetrics.counterVec("sync_protection_total", "Total number of sync protection operations.", "operation")
 	CCPRSyncProtectionRegisterCounter   = ccprSyncProtectionCounter.WithLabelValues("register")
 	CCPRSyncProtectionRenewCounter      = ccprSyncProtectionCounter.WithLabelValues("renew")
 	CCPRSyncProtectionUnregisterCounter = ccprSyncProtectionCounter.WithLabelValues("unregister")
@@ -319,13 +214,7 @@ var (
 
 var (
 	// Memory allocation gauges - current memory usage by type
-	ccprMemoryGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_bytes",
-			Help:      "Current memory usage in bytes by type.",
-		}, []string{"type"})
+	ccprMemoryGauge                 = ccprMetrics.gaugeVec("memory_bytes", "Current memory usage in bytes by type.", "type")
 	CCPRMemoryObjectContentGauge    = ccprMemoryGauge.WithLabelValues("object_content")
 	CCPRMemoryDecompressBufferGauge = ccprMemoryGauge.WithLabelValues("decompress_buffer")
 	CCPRMemorySortIndexGauge        = ccprMemoryGauge.WithLabelValues("sort_index")
@@ -333,52 +222,28 @@ var (
 	CCPRMemoryTotalGauge            = ccprMemoryGauge.WithLabelValues("total")
 
 	// Memory allocation counters - total allocations
-	ccprMemoryAllocCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_alloc_total",
-			Help:      "Total number of memory allocations by type.",
-		}, []string{"type"})
+	ccprMemoryAllocCounter                 = ccprMetrics.counterVec("memory_alloc_total", "Total number of memory allocations by type.", "type")
 	CCPRMemoryAllocObjectContentCounter    = ccprMemoryAllocCounter.WithLabelValues("object_content")
 	CCPRMemoryAllocDecompressBufferCounter = ccprMemoryAllocCounter.WithLabelValues("decompress_buffer")
 	CCPRMemoryAllocSortIndexCounter        = ccprMemoryAllocCounter.WithLabelValues("sort_index")
 	CCPRMemoryAllocRowOffsetMapCounter     = ccprMemoryAllocCounter.WithLabelValues("row_offset_map")
 
 	// Memory allocation bytes counters - total bytes allocated
-	ccprMemoryAllocBytesCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_alloc_bytes_total",
-			Help:      "Total bytes allocated by type.",
-		}, []string{"type"})
+	ccprMemoryAllocBytesCounter                 = ccprMetrics.counterVec("memory_alloc_bytes_total", "Total bytes allocated by type.", "type")
 	CCPRMemoryAllocBytesObjectContentCounter    = ccprMemoryAllocBytesCounter.WithLabelValues("object_content")
 	CCPRMemoryAllocBytesDecompressBufferCounter = ccprMemoryAllocBytesCounter.WithLabelValues("decompress_buffer")
 	CCPRMemoryAllocBytesSortIndexCounter        = ccprMemoryAllocBytesCounter.WithLabelValues("sort_index")
 	CCPRMemoryAllocBytesRowOffsetMapCounter     = ccprMemoryAllocBytesCounter.WithLabelValues("row_offset_map")
 
 	// Memory free counters
-	ccprMemoryFreeCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_free_total",
-			Help:      "Total number of memory frees by type.",
-		}, []string{"type"})
+	ccprMemoryFreeCounter                 = ccprMetrics.counterVec("memory_free_total", "Total number of memory frees by type.", "type")
 	CCPRMemoryFreeObjectContentCounter    = ccprMemoryFreeCounter.WithLabelValues("object_content")
 	CCPRMemoryFreeDecompressBufferCounter = ccprMemoryFreeCounter.WithLabelValues("decompress_buffer")
 	CCPRMemoryFreeSortIndexCounter        = ccprMemoryFreeCounter.WithLabelValues("sort_index")
 	CCPRMemoryFreeRowOffsetMapCounter     = ccprMemoryFreeCounter.WithLabelValues("row_offset_map")
 
 	// Memory pool hit/miss counters for sync.Pool
-	ccprPoolCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "pool_total",
-			Help:      "Total number of pool operations by type and result.",
-		}, []string{"type", "result"})
+	ccprPoolCounter                    = ccprMetrics.counterVec("pool_total", "Total number of pool operations by type and result.", "type", "result")
 	CCPRPoolGetChunkJobHitCounter      = ccprPoolCounter.WithLabelValues("get_chunk_job", "hit")
 	CCPRPoolGetChunkJobMissCounter     = ccprPoolCounter.WithLabelValues("get_chunk_job", "miss")
 	CCPRPoolWriteObjectJobHitCounter   = ccprPoolCounter.WithLabelValues("write_object_job", "hit")
@@ -389,42 +254,23 @@ var (
 	CCPRPoolAObjectMappingMissCounter  = ccprPoolCounter.WithLabelValues("aobject_mapping", "miss")
 
 	// Memory allocation size histogram
-	CCPRMemoryAllocSizeHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_alloc_size_bytes",
-			Help:      "Bucketed histogram of memory allocation sizes.",
-			Buckets:   prometheus.ExponentialBuckets(1024, 2.0, 24), // 1KB to 16GB
-		}, []string{"type"})
+	CCPRMemoryAllocSizeHistogram = ccprMetrics.histogramVec(
+		"memory_alloc_size_bytes", "Bucketed histogram of memory allocation sizes.",
+		prometheus.ExponentialBuckets(1024, 2.0, 24), "type",
+	) // 1KB to 16GB
 
 	// Memory wait time histogram (when memory limit is reached)
-	CCPRMemoryWaitDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_wait_duration_seconds",
-			Help:      "Bucketed histogram of memory wait duration when limit is reached.",
-			Buckets:   getDurationBuckets(),
-		})
+	CCPRMemoryWaitDurationHistogram = ccprMetrics.histogram(
+		"memory_wait_duration_seconds", "Bucketed histogram of memory wait duration when limit is reached.",
+		getDurationBuckets(),
+	)
 
 	// Memory limit gauge
-	CCPRMemoryLimitGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "memory_limit_bytes",
-			Help:      "Configured memory limit in bytes.",
-		})
+	CCPRMemoryLimitGauge = ccprMetrics.gauge("memory_limit_bytes", "Configured memory limit in bytes.")
 
 	// Replication lag gauge
-	CCPRReplicationLagGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "ccpr",
-			Name:      "replication_lag_seconds",
-			Help:      "Replication lag in seconds between upstream and downstream.",
-		},
-		[]string{"task_id"},
+	CCPRReplicationLagGauge = ccprMetrics.gaugeVec(
+		"replication_lag_seconds", "Replication lag in seconds between upstream and downstream.",
+		"task_id",
 	)
 )

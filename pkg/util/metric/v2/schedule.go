@@ -14,58 +14,36 @@
 
 package v2
 
-import "github.com/prometheus/client_golang/prometheus"
-
 var (
-	QueryScheduleDecisionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "sql",
-			Name:      "query_schedule_decision_total",
-			Help:      "Total number of query scheduling decisions.",
-		}, []string{"exec_type", "current_cn_policy", "reason", "result"})
+	QueryScheduleDecisionCounter = sqlMetrics.counterVec(
+		"query_schedule_decision_total", "Total number of query scheduling decisions.",
+		"exec_type", "current_cn_policy", "reason", "result",
+	)
 
-	QueryScheduleWorkerHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "sql",
-			Name:      "query_schedule_workers",
-			Help:      "Worker counts observed at each query scheduling stage.",
-			Buckets:   []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256},
-		}, []string{"kind"})
+	QueryScheduleWorkerHistogram = sqlMetrics.histogramVec(
+		"query_schedule_workers", "Worker counts observed at each query scheduling stage.",
+		[]float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256}, "kind",
+	)
 
-	QueryScheduleDroppedWorkerCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "sql",
-			Name:      "query_schedule_dropped_workers_total",
-			Help:      "Total number of query workers dropped by scheduling reason.",
-		}, []string{"reason"})
+	QueryScheduleDroppedWorkerCounter = sqlMetrics.counterVec(
+		"query_schedule_dropped_workers_total", "Total number of query workers dropped by scheduling reason.",
+		"reason",
+	)
 
-	QueryScheduleSelectedWorkerFailureCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "sql",
-			Name:      "query_schedule_selected_worker_failures_total",
-			Help:      "Total number of selected workers rejected by final route validation.",
-		}, []string{"reason"})
+	QueryScheduleSelectedWorkerFailureCounter = sqlMetrics.counterVec(
+		"query_schedule_selected_worker_failures_total", "Total number of selected workers rejected by final route validation.",
+		"reason",
+	)
 
-	ScanScheduleDecisionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "sql",
-			Name:      "scan_schedule_decision_total",
-			Help:      "Total number of scan scheduling decisions.",
-		}, []string{"reason", "query_reason", "local_only", "has_stats", "force_single", "force_one_cn"})
+	ScanScheduleDecisionCounter = sqlMetrics.counterVec(
+		"scan_schedule_decision_total", "Total number of scan scheduling decisions.",
+		"reason", "query_reason", "local_only", "has_stats", "force_single", "force_one_cn",
+	)
 
-	ScanScheduleInputHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "sql",
-			Name:      "scan_schedule_input",
-			Help:      "Inputs and worker counts observed for scan scheduling decisions.",
-			Buckets:   []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096, 16384},
-		}, []string{"kind"})
+	ScanScheduleInputHistogram = sqlMetrics.histogramVec(
+		"scan_schedule_input", "Inputs and worker counts observed for scan scheduling decisions.",
+		[]float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096, 16384}, "kind",
+	)
 )
 
 func initScheduleMetrics() {

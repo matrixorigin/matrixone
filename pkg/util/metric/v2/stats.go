@@ -14,42 +14,20 @@
 
 package v2
 
-import "github.com/prometheus/client_golang/prometheus"
+const statsMetrics subsystem = "stats"
 
 var (
-	statsTriggerCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "stats",
-			Name:      "trigger_count",
-			Help:      "Total count of stats trigger.",
-		}, []string{"type"})
+	statsTriggerCounter         = statsMetrics.counterVec("trigger_count", "Total count of stats trigger.", "type")
 	StatsTriggerForcedCounter   = statsTriggerCounter.WithLabelValues("forced")
 	StatsTriggerUnforcedCounter = statsTriggerCounter.WithLabelValues("unforced")
 	StatsTriggerConsumeCounter  = statsTriggerCounter.WithLabelValues("consume")
 
-	StatsTriggerQueueSizeGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "stats",
-			Name:      "trigger_queue_size",
-			Help:      "Size of stats trigger queue size.",
-		})
+	StatsTriggerQueueSizeGauge = statsMetrics.gauge("trigger_queue_size", "Size of stats trigger queue size.")
 
-	StatsUpdateDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "stats",
-			Name:      "update_duration_seconds",
-			Help:      "Histogram of stats update duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	StatsUpdateDurationHistogram = statsMetrics.histogram(
+		"update_duration_seconds", "Histogram of stats update duration.",
+		getDurationBuckets(),
+	)
 
-	StatsUpdateBlockCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "stats",
-			Name:      "update_block_count",
-			Help:      "Total number of stats update block count.",
-		})
+	StatsUpdateBlockCounter = statsMetrics.counter("update_block_count", "Total number of stats update block count.")
 )

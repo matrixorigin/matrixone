@@ -18,22 +18,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-var (
-	LogtailLoadCheckpointCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "load_checkpoint_total",
-			Help:      "Total number of load checkpoint handled.",
-		})
+const logtailMetrics subsystem = "logtail"
 
-	logtailReceivedCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "received_total",
-			Help:      "Total number of received logtail.",
-		}, []string{"type"})
+var (
+	LogtailLoadCheckpointCounter = logtailMetrics.counter("load_checkpoint_total", "Total number of load checkpoint handled.")
+
+	logtailReceivedCounter            = logtailMetrics.counterVec("received_total", "Total number of received logtail.", "type")
 	LogtailTotalReceivedCounter       = logtailReceivedCounter.WithLabelValues("total")
 	LogtailSubscribeReceivedCounter   = logtailReceivedCounter.WithLabelValues("subscribe")
 	LogtailUnsubscribeReceivedCounter = logtailReceivedCounter.WithLabelValues("unsubscribe")
@@ -42,49 +32,31 @@ var (
 )
 
 var (
-	logTailQueueSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "queue_size",
-			Help:      "Size of logtail queue size.",
-		}, []string{"type"})
+	logTailQueueSizeGauge        = logtailMetrics.gaugeVec("queue_size", "Size of logtail queue size.", "type")
 	LogTailSendQueueSizeGauge    = logTailQueueSizeGauge.WithLabelValues("send")
 	LogTailReceiveQueueSizeGauge = logTailQueueSizeGauge.WithLabelValues("receive")
 	LogTailApplyQueueSizeGauge   = logTailQueueSizeGauge.WithLabelValues("apply")
 )
 
 var (
-	LogTailBytesHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "bytes",
-			Help:      "Bucketed histogram of logtail log bytes.",
-			Buckets:   prometheus.ExponentialBuckets(1, 2.0, 30),
-		})
+	LogTailBytesHistogram = logtailMetrics.histogram(
+		"bytes", "Bucketed histogram of logtail log bytes.",
+		prometheus.ExponentialBuckets(1, 2.0, 30),
+	)
 
-	logTailApplyDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "apply_duration_seconds",
-			Help:      "Bucketed histogram of apply log tail into mem-table duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"step"})
+	logTailApplyDurationHistogram = logtailMetrics.histogramVec(
+		"apply_duration_seconds", "Bucketed histogram of apply log tail into mem-table duration.",
+		getDurationBuckets(), "step",
+	)
 	LogTailApplyDurationHistogram              = logTailApplyDurationHistogram.WithLabelValues("apply")
 	LogTailApplyLatencyDurationHistogram       = logTailApplyDurationHistogram.WithLabelValues("apply-latency")
 	LogTailApplyNotifyDurationHistogram        = logTailApplyDurationHistogram.WithLabelValues("apply-notify")
 	LogTailApplyNotifyLatencyDurationHistogram = logTailApplyDurationHistogram.WithLabelValues("apply-notify-latency")
 
-	logtailUpdatePartitionDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "update_partition_duration_seconds",
-			Help:      "Bucketed histogram of partiton update duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"step"})
+	logtailUpdatePartitionDurationHistogram = logtailMetrics.histogramVec(
+		"update_partition_duration_seconds", "Bucketed histogram of partiton update duration.",
+		getDurationBuckets(), "step",
+	)
 	LogtailUpdatePartitonEnqueueGlobalStatsDurationHistogram                       = logtailUpdatePartitionDurationHistogram.WithLabelValues("enqueue-global-stats")
 	LogtailUpdatePartitonGetPartitionDurationHistogram                             = logtailUpdatePartitionDurationHistogram.WithLabelValues("get-partition")
 	LogtailUpdatePartitonGetLockDurationHistogram                                  = logtailUpdatePartitionDurationHistogram.WithLabelValues("get-lock")
@@ -98,80 +70,46 @@ var (
 	LogtailUpdatePartitonConsumeLogtailOneEntryUpdateCatalogCacheDurationHistogram = logtailUpdatePartitionDurationHistogram.WithLabelValues("consume-one-entry-catalog-cache")
 	LogtailUpdatePartitonUpdateTimestampsDurationHistogram                         = logtailUpdatePartitionDurationHistogram.WithLabelValues("update-timestamps")
 
-	LogTailAppendDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "append_duration_seconds",
-			Help:      "Bucketed histogram of append log tail into logservice duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	LogTailAppendDurationHistogram = logtailMetrics.histogram(
+		"append_duration_seconds", "Bucketed histogram of append log tail into logservice duration.",
+		getDurationBuckets(),
+	)
 
-	logTailSendDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "send_duration_seconds",
-			Help:      "Bucketed histogram of send logtail log duration.",
-			Buckets:   prometheus.ExponentialBuckets(0.00001, 2.0, 10),
-		}, []string{"step"})
+	logTailSendDurationHistogram = logtailMetrics.histogramVec(
+		"send_duration_seconds", "Bucketed histogram of send logtail log duration.",
+		prometheus.ExponentialBuckets(0.00001, 2.0, 10), "step",
+	)
 	LogtailSendTotalHistogram   = logTailSendDurationHistogram.WithLabelValues("total")
 	LogtailSendLatencyHistogram = logTailSendDurationHistogram.WithLabelValues("latency")
 	LogtailSendNetworkHistogram = logTailSendDurationHistogram.WithLabelValues("network")
 
-	LogTailLoadCheckpointDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "load_checkpoint_duration_seconds",
-			Help:      "Bucketed histogram of load check point duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	LogTailLoadCheckpointDurationHistogram = logtailMetrics.histogram(
+		"load_checkpoint_duration_seconds", "Bucketed histogram of load check point duration.",
+		getDurationBuckets(),
+	)
 
-	LogTailPullCollectionPhase1DurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "pull_collection_phase1_duration_seconds",
-			Help:      "Bucketed histogram of logtail pull type collection duration of phase1.",
-			Buckets:   getDurationBuckets(),
-		})
+	LogTailPullCollectionPhase1DurationHistogram = logtailMetrics.histogram(
+		"pull_collection_phase1_duration_seconds", "Bucketed histogram of logtail pull type collection duration of phase1.",
+		getDurationBuckets(),
+	)
 
-	LogTailPullCollectionPhase2DurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "pull_collection_phase2_duration_seconds",
-			Help:      "Bucketed histogram of logtail pull type collection duration of phase2.",
-			Buckets:   getDurationBuckets(),
-		})
+	LogTailPullCollectionPhase2DurationHistogram = logtailMetrics.histogram(
+		"pull_collection_phase2_duration_seconds", "Bucketed histogram of logtail pull type collection duration of phase2.",
+		getDurationBuckets(),
+	)
 
-	LogTailPushCollectionDurationHistogram = prometheus.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "push_collection_duration_seconds",
-			Help:      "Bucketed histogram of logtail push type collection duration.",
-			Buckets:   getDurationBuckets(),
-		})
+	LogTailPushCollectionDurationHistogram = logtailMetrics.histogram(
+		"push_collection_duration_seconds", "Bucketed histogram of logtail push type collection duration.",
+		getDurationBuckets(),
+	)
 
-	logTailTransmitCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "transmit_total",
-			Help:      "Total number of transmit count.",
-		}, []string{"type"})
+	logTailTransmitCounter      = logtailMetrics.counterVec("transmit_total", "Total number of transmit count.", "type")
 	LogTailServerSendCounter    = logTailTransmitCounter.WithLabelValues("server-send")
 	LogTailClientReceiveCounter = logTailTransmitCounter.WithLabelValues("client-receive")
 )
 
 var (
-	LogTailSubscriptionCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "logtail",
-			Name:      "subscription_request_total",
-			Help:      "Total numbers of logtail subscription the tn have received.",
-		})
+	LogTailSubscriptionCounter = logtailMetrics.counter(
+		"subscription_request_total", "Total numbers of logtail subscription the tn have received.",
+	)
 )

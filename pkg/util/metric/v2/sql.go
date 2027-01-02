@@ -14,16 +14,11 @@
 
 package v2
 
-import "github.com/prometheus/client_golang/prometheus"
+const sqlMetrics subsystem = "sql"
 
-var UpdatePlannerRouteCounter = prometheus.NewCounterVec(
-	prometheus.CounterOpts{
-		Namespace: "mo",
-		Subsystem: "sql",
-		Name:      "update_planner_route_total",
-		Help:      "Total number of UPDATE planner routing decisions.",
-	},
-	[]string{"planner", "reason", "result"},
+var UpdatePlannerRouteCounter = sqlMetrics.counterVec(
+	"update_planner_route_total", "Total number of UPDATE planner routing decisions.",
+	"planner", "reason", "result",
 )
 
 func initSQLMetrics() {

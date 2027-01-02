@@ -14,19 +14,11 @@
 
 package v2
 
-import (
-	"github.com/prometheus/client_golang/prometheus"
-)
+const gcMetrics subsystem = "gc"
 
 var (
 	// GC execution counters
-	gcExecutionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "execution_total",
-			Help:      "Total number of GC executions.",
-		}, []string{"type", "status"})
+	gcExecutionCounter = gcMetrics.counterVec("execution_total", "Total number of GC executions.", "type", "status")
 
 	GCCheckpointExecutionCounter      = gcExecutionCounter.WithLabelValues("checkpoint", "success")
 	GCCheckpointExecutionErrorCounter = gcExecutionCounter.WithLabelValues("checkpoint", "error")
@@ -36,13 +28,7 @@ var (
 	GCSnapshotExecutionErrorCounter   = gcExecutionCounter.WithLabelValues("snapshot", "error")
 
 	// GC file deletion counters
-	gcFileDeletionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "file_deletion_total",
-			Help:      "Total number of files deleted by GC.",
-		}, []string{"type", "reason"})
+	gcFileDeletionCounter = gcMetrics.counterVec("file_deletion_total", "Total number of files deleted by GC.", "type", "reason")
 
 	GCDataFileDeletionCounter       = gcFileDeletionCounter.WithLabelValues("data", "expired")
 	GCCheckpointFileDeletionCounter = gcFileDeletionCounter.WithLabelValues("checkpoint", "merged")
@@ -50,14 +36,10 @@ var (
 	GCSnapshotFileDeletionCounter   = gcFileDeletionCounter.WithLabelValues("snapshot", "stale")
 
 	// GC execution duration statistics
-	gcDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "duration_seconds",
-			Help:      "Bucketed histogram of GC execution duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type", "phase"})
+	gcDurationHistogram = gcMetrics.histogramVec(
+		"duration_seconds", "Bucketed histogram of GC execution duration.",
+		getDurationBuckets(), "type", "phase",
+	)
 
 	// Checkpoint GC phases
 	GCCheckpointScanDurationHistogram   = gcDurationHistogram.WithLabelValues("checkpoint", "scan")
@@ -78,13 +60,7 @@ var (
 	GCSnapshotTotalDurationHistogram   = gcDurationHistogram.WithLabelValues("snapshot", "total")
 
 	// GC object statistics
-	gcObjectCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "object_total",
-			Help:      "Total number of objects processed by GC.",
-		}, []string{"type", "action"})
+	gcObjectCounter = gcMetrics.counterVec("object_total", "Total number of objects processed by GC.", "type", "action")
 
 	GCObjectScannedCounter   = gcObjectCounter.WithLabelValues("object", "scanned")
 	GCObjectDeletedCounter   = gcObjectCounter.WithLabelValues("object", "deleted")
@@ -92,73 +68,37 @@ var (
 	GCObjectSkippedCounter   = gcObjectCounter.WithLabelValues("object", "skipped")
 
 	// GC table statistics
-	gcTableCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "table_total",
-			Help:      "Total number of tables processed by GC.",
-		}, []string{"type", "action"})
+	gcTableCounter = gcMetrics.counterVec("table_total", "Total number of tables processed by GC.", "type", "action")
 
 	GCTableScannedCounter   = gcTableCounter.WithLabelValues("table", "scanned")
 	GCTableProtectedCounter = gcTableCounter.WithLabelValues("table", "protected")
 
 	// GC memory usage statistics
-	gcMemoryGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "memory_bytes",
-			Help:      "Memory usage of GC operations.",
-		}, []string{"type"})
+	gcMemoryGauge = gcMetrics.gaugeVec("memory_bytes", "Memory usage of GC operations.", "type")
 
 	GCMemoryBufferGauge  = gcMemoryGauge.WithLabelValues("buffer")
 	GCMemoryObjectsGauge = gcMemoryGauge.WithLabelValues("objects")
 
 	// GC queue statistics
-	gcQueueGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "queue_size",
-			Help:      "Size of GC queues.",
-		}, []string{"type"})
+	gcQueueGauge = gcMetrics.gaugeVec("queue_size", "Size of GC queues.", "type")
 
 	GCQueuePendingGauge    = gcQueueGauge.WithLabelValues("pending")
 	GCQueueProcessingGauge = gcQueueGauge.WithLabelValues("processing")
 	GCQueueCompletedGauge  = gcQueueGauge.WithLabelValues("completed")
 
 	// GC error statistics
-	gcErrorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "error_total",
-			Help:      "Total number of GC errors.",
-		}, []string{"type", "error"})
+	gcErrorCounter = gcMetrics.counterVec("error_total", "Total number of GC errors.", "type", "error")
 
 	GCErrorIOErrorCounter = gcErrorCounter.WithLabelValues("file", "io_error")
 
 	// GC checkpoint statistics
-	gcCheckpointCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "checkpoint_total",
-			Help:      "Total number of checkpoints processed by GC.",
-		}, []string{"action"})
+	gcCheckpointCounter = gcMetrics.counterVec("checkpoint_total", "Total number of checkpoints processed by GC.", "action")
 
 	GCCheckpointMergedCounter  = gcCheckpointCounter.WithLabelValues("merged")
 	GCCheckpointDeletedCounter = gcCheckpointCounter.WithLabelValues("deleted")
 
 	// GC checkpoint row statistics
-	gcCheckpointRowCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "gc",
-			Name:      "checkpoint_rows_total",
-			Help:      "Total number of checkpoint rows processed by GC.",
-		}, []string{"type"})
+	gcCheckpointRowCounter = gcMetrics.counterVec("checkpoint_rows_total", "Total number of checkpoint rows processed by GC.", "type")
 
 	GCCheckpointRowsMergedCounter  = gcCheckpointRowCounter.WithLabelValues("merged")
 	GCCheckpointRowsScannedCounter = gcCheckpointRowCounter.WithLabelValues("scanned")

@@ -14,46 +14,50 @@
 
 package v2
 
-import "github.com/prometheus/client_golang/prometheus"
+const mongodbMetrics subsystem = "mongodb"
 
 var (
-	MongoDBScanDocumentsCounter = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "scan_documents_total",
-		Help: "MongoDB documents converted by MongoScan."})
-	MongoDBScanRawBytesCounter = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "scan_raw_bytes_total",
-		Help: "Raw BSON bytes converted by MongoScan."})
-	MongoDBConversionErrorCounter = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "conversion_errors_total",
-		Help: "BSON values mapped to NULL by MongoDB try_null conversion."})
-	MongoDBCursorEventCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "cursor_events_total",
-		Help: "MongoDB cursor lifecycle outcomes without source-identifying labels."}, []string{"event"})
-	MongoDBPhaseDurationHistogram = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "phase_duration_seconds",
-		Help: "MongoDB source wait and BSON decode/vector append time.", Buckets: getDurationBuckets()}, []string{"phase"})
-	MongoDBDriverCommandCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "driver_commands_total",
-		Help: "MongoDB driver command attempts and outcomes with bounded command labels."}, []string{"command", "outcome"})
-	MongoDBDriverCommandDurationHistogram = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "driver_command_duration_seconds",
-		Help: "MongoDB driver command duration without namespace, endpoint, or query labels.", Buckets: getDurationBuckets()}, []string{"command", "outcome"})
-	MongoDBRetryableFindCounter = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "retryable_find_failures_total",
-		Help: "Find command attempts that failed with a retryable network error."})
-	MongoDBPoolEventCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "pool_events_total",
-		Help: "MongoDB driver connection-pool events with bounded labels."}, []string{"event", "reason"})
-	MongoDBPoolEventDurationHistogram = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "pool_event_duration_seconds",
-		Help: "MongoDB connection-pool checkout and connection event duration.", Buckets: getDurationBuckets()}, []string{"event"})
-	MongoDBPoolCheckedOutGauge = prometheus.NewGauge(prometheus.GaugeOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "pool_checked_out_connections",
-		Help: "MongoDB driver connections currently checked out across CN-local clients."})
-	MongoDBSelectedServerRoleCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "selected_server_roles_total",
-		Help: "MongoDB commands by selected server role; endpoint identity is never exported."}, []string{"role"})
-	MongoDBServerHeartbeatDurationHistogram = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: "mo", Subsystem: "mongodb", Name: "server_heartbeat_duration_seconds",
-		Help: "MongoDB server heartbeat duration and outcome without endpoint labels.", Buckets: getDurationBuckets()}, []string{"outcome"})
+	MongoDBScanDocumentsCounter   = mongodbMetrics.counter("scan_documents_total", "MongoDB documents converted by MongoScan.")
+	MongoDBScanRawBytesCounter    = mongodbMetrics.counter("scan_raw_bytes_total", "Raw BSON bytes converted by MongoScan.")
+	MongoDBConversionErrorCounter = mongodbMetrics.counter(
+		"conversion_errors_total", "BSON values mapped to NULL by MongoDB try_null conversion.",
+	)
+	MongoDBCursorEventCounter = mongodbMetrics.counterVec(
+		"cursor_events_total", "MongoDB cursor lifecycle outcomes without source-identifying labels.",
+		"event",
+	)
+	MongoDBPhaseDurationHistogram = mongodbMetrics.histogramVec(
+		"phase_duration_seconds", "MongoDB source wait and BSON decode/vector append time.",
+		getDurationBuckets(), "phase",
+	)
+	MongoDBDriverCommandCounter = mongodbMetrics.counterVec(
+		"driver_commands_total", "MongoDB driver command attempts and outcomes with bounded command labels.",
+		"command", "outcome",
+	)
+	MongoDBDriverCommandDurationHistogram = mongodbMetrics.histogramVec(
+		"driver_command_duration_seconds", "MongoDB driver command duration without namespace, endpoint, or query labels.",
+		getDurationBuckets(), "command", "outcome",
+	)
+	MongoDBRetryableFindCounter = mongodbMetrics.counter(
+		"retryable_find_failures_total", "Find command attempts that failed with a retryable network error.",
+	)
+	MongoDBPoolEventCounter = mongodbMetrics.counterVec(
+		"pool_events_total", "MongoDB driver connection-pool events with bounded labels.",
+		"event", "reason",
+	)
+	MongoDBPoolEventDurationHistogram = mongodbMetrics.histogramVec(
+		"pool_event_duration_seconds", "MongoDB connection-pool checkout and connection event duration.",
+		getDurationBuckets(), "event",
+	)
+	MongoDBPoolCheckedOutGauge = mongodbMetrics.gauge(
+		"pool_checked_out_connections", "MongoDB driver connections currently checked out across CN-local clients.",
+	)
+	MongoDBSelectedServerRoleCounter = mongodbMetrics.counterVec(
+		"selected_server_roles_total", "MongoDB commands by selected server role; endpoint identity is never exported.",
+		"role",
+	)
+	MongoDBServerHeartbeatDurationHistogram = mongodbMetrics.histogramVec(
+		"server_heartbeat_duration_seconds", "MongoDB server heartbeat duration and outcome without endpoint labels.",
+		getDurationBuckets(), "outcome",
+	)
 )
