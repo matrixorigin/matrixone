@@ -40,14 +40,14 @@ func canonicalGroupByAstKey(ctx *BindContext, astExpr tree.Expr) string {
 	normalized := cloneTreeExpr(astExpr)
 	var resolvedColumns strings.Builder
 	functionNames := make(map[*tree.UnresolvedName]struct{})
-	walkASTExpressions(normalized, func(expr tree.Expr) bool {
+	normalize := func(expr tree.Expr, allowOuter bool) bool {
 		switch node := expr.(type) {
 		case *tree.UnresolvedName:
 			normalizeGroupByName(node)
 			if _, isFunctionName := functionNames[node]; isFunctionName {
 				return true
 			}
-			if binding, colPos, ok := resolveGroupingColumn(ctx, node); ok {
+			if binding, colPos, ok := resolveGroupingSource(ctx, node, allowOuter); ok {
 				node.NumParts = 1
 				node.CStrParts = tree.CStrParts{}
 				node.CStrParts[0] = tree.NewCStr("__mo_resolved_group_by_column", 0)
@@ -67,13 +67,29 @@ func canonicalGroupByAstKey(ctx *BindContext, astExpr tree.Expr) string {
 			}
 		}
 		return true
+	}
+	allowOuter := ctx != nil && ctx.isCorrelated
+	walkASTExpressions(normalized, func(expr tree.Expr) bool {
+		if sub, ok := expr.(*tree.Subquery); ok && allowOuter {
+			// Preserve local name matching, but a nested query owns its own
+			// captures. Its local column may shadow an enclosing query's key.
+			walkASTExpressions(sub.Select, func(inner tree.Expr) bool {
+				return normalize(inner, false)
+			})
+			return false
+		}
+		return normalize(expr, allowOuter)
 	})
 	return semanticAstKey(normalized) + "\x00resolved-columns" + resolvedColumns.String()
 }
 
 // Correlated grouping keys are registered after binding has identified a
-// parent reference. Never bypass a locally ambiguous name or a SELECT alias.
+// parent reference. Ambiguous names and visible aliases stop the search.
 func resolveGroupingColumn(ctx *BindContext, ref *tree.UnresolvedName) (*Binding, int32, bool) {
+	return resolveGroupingSource(ctx, ref, ctx != nil && ctx.isCorrelated)
+}
+
+func resolveGroupingSource(ctx *BindContext, ref *tree.UnresolvedName, allowOuter bool) (*Binding, int32, bool) {
 	if ctx != nil && ref.NumParts == 1 && !ref.Star && ctx.isRoutineVariable(ref.ColName()) {
 		return nil, 0, false
 	}
@@ -83,12 +99,21 @@ func resolveGroupingColumn(ctx *BindContext, ref *tree.UnresolvedName) (*Binding
 			return nil, 0, false
 		}
 		binding, pos, ok := resolveColumnIdentity(scope, ref)
-		if ok || !ctx.isCorrelated || ref.Star || ref.NumParts == 0 {
+		if ok || !allowOuter || ref.Star || ref.NumParts == 0 {
 			return binding, pos, ok
 		}
 		if ref.TblName() == "" {
-			if _, exists := scope.bindingByCol[ref.ColName()]; exists || scope.aliasMap[ref.ColName()] != nil {
+			col := ref.ColName()
+			if _, exists := scope.bindingByCol[col]; exists {
 				break
+			}
+			if alias := scope.aliasMap[col]; alias != nil {
+				// SELECT registers aliases up front. As in baseBindColRef, only
+				// completed projects are visible in the current projection.
+				_, projecting := scope.binder.(*ProjectionBinder)
+				if !projecting || int(alias.idx) < len(scope.projects) {
+					break
+				}
 			}
 		} else if table, ambiguous := scope.builder.resolveTableBinding(scope, ref.DbName(), ref.TblName()); table != nil || ambiguous {
 			break
