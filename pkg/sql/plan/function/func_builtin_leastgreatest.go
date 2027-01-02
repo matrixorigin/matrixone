@@ -813,36 +813,40 @@ func unsignedTypeForWidth(w int32) types.Type {
 func leastGreatestFnFixed[T types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
-	proc *process.Process,
 	length int,
 	compareFn func(v1, v2 T) bool) error {
 	rs := vector.MustFunctionResult[T](result)
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColWithTypeCheck[T](rsVec)
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
 	for np, pv := range parameters {
 		p := vector.GenerateFunctionFixedTypeParameter[T](pv)
 		if pv.IsConstNull() {
 			return leastGreatestSetNullResult(result, length)
 		}
-		if p.WithAnyNullValue() || rsAnyNull {
+		if p.WithAnyNullValue() {
 			nulls.Or(rsNull, pv.GetNulls(), rsNull)
 		}
 
+		// Flat inputs already have one value per row. The result bitmap
+		// includes this argument's NULLs, so a second lookup is unnecessary.
+		if !pv.IsConst() && !pv.IsDict() {
+			values := p.UnSafeGetAllValue()
+			for i, v := range values[:length] {
+				if !rsNull.Contains(uint64(i)) && (np == 0 || compareFn(v, rss[i])) {
+					rss[i] = v
+				}
+			}
+			continue
+		}
 		for i := 0; i < length; i++ {
 			if rsNull.Contains(uint64(i)) {
 				continue
 			}
-
 			v, _ := p.GetValue(uint64(i))
-			if np == 0 {
+			if np == 0 || compareFn(v, rss[i]) {
 				rss[i] = v
-			} else {
-				if compareFn(v, rss[i]) {
-					rss[i] = v
-				}
 			}
 		}
 	}
@@ -852,7 +856,6 @@ func leastGreatestFnFixed[T types.FixedSizeTExceptStrType](
 func leastGreatestFnVarlen(
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
-	proc *process.Process,
 	length int,
 	compareFn func(v1, v2 []byte) bool) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
@@ -864,27 +867,22 @@ func leastGreatestFnVarlen(
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
-		var v []byte
+		var best []byte
 		var isNull bool
-
-		for _, pv := range parameters {
+		for j, pv := range parameters {
 			if pv.IsNull(i) {
 				isNull = true
 				break
-			} else {
-				vv := pv.GetBytesAt(int(i))
-				if v == nil {
-					v = vv
-				} else {
-					if compareFn(vv, v) {
-						v = vv
-					}
-				}
+			}
+			value := pv.GetBytesAt(int(i))
+			if j == 0 || compareFn(value, best) {
+				best = value
 			}
 		}
-		rs.AppendBytes(v, isNull)
+		if err := rs.AppendBytes(best, isNull); err != nil {
+			return err
+		}
 	}
-
 	return nil
 }
 
@@ -1342,321 +1340,126 @@ func leastGreatestCollatedFn(parameters []*vector.Vector, result vector.Function
 	if !least {
 		compare = func(v1, v2 []byte) bool { return compareTextBytes(paramType, v1, v2) > 0 }
 	}
-	return leastGreatestFnVarlen(parameters, result, proc, length, compare)
+	return leastGreatestFnVarlen(parameters, result, length, compare)
 }
 
-func leastFn(parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	proc *process.Process,
-	length int) error {
+func leastFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+	return leastGreatestFn(parameters, result, length, true)
+}
+
+func greatestFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+	return leastGreatestFn(parameters, result, length, false)
+}
+
+// Select the direction once for ordered scalars. In particular, keep native
+// floating-point comparisons for NaNs and retain the first value on ties.
+func preferOrdered[T leastGreatestOrdered](least bool) func(T, T) bool {
+	return chooseOrder(least,
+		func(a, b T) bool { return a < b },
+		func(a, b T) bool { return a > b })
+}
+
+func chooseOrder[T any](least bool, less, greater func(T, T) bool) func(T, T) bool {
+	if least {
+		return less
+	}
+	return greater
+}
+
+func leastGreatestFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, least bool) error {
 	leastGreatestRestoreTemporalResultType(parameters, result)
-	paramType := leastGreatestParamType(parameters)
-	switch paramType.Oid {
+	// typeswitch:partial Only the scalar and array overloads accepted by leastGreatestExecutorSupportsOid reach this evaluator.
+	switch leastGreatestParamType(parameters).Oid {
 	case types.T_bool:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 bool) bool {
-				return !v1 && v2
-			})
-
-	case types.T_bit:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint64) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
+			func(a, b bool) bool { return !a && b },
+			func(a, b bool) bool { return a && !b }))
+	case types.T_bit, types.T_uint64:
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[uint64](least))
 	case types.T_int8:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int8) bool {
-				return v1 < v2
-			})
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[int8](least))
 	case types.T_int16:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int16) bool {
-				return v1 < v2
-			})
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[int16](least))
 	case types.T_int32:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int32) bool {
-				return v1 < v2
-			})
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[int32](least))
 	case types.T_int64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int64) bool {
-				return v1 < v2
-			})
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[int64](least))
 	case types.T_uint8:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint8) bool {
-				return v1 < v2
-			})
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[uint8](least))
 	case types.T_uint16:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint16) bool {
-				return v1 < v2
-			})
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[uint16](least))
 	case types.T_uint32:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint32) bool {
-				return v1 < v2
-			})
-	case types.T_uint64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint64) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[uint32](least))
 	case types.T_uuid:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Uuid) bool {
-				return types.CompareUuid(v1, v2) < 0
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
+			func(a, b types.Uuid) bool { return types.CompareUuid(a, b) < 0 },
+			func(a, b types.Uuid) bool { return types.CompareUuid(a, b) > 0 }))
 	case types.T_float32:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 float32) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[float32](least))
 	case types.T_float64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 float64) bool {
-				return v1 < v2
-			})
-
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				return bytes.Compare(v1, v2) < 0
-			})
-
-	case types.T_binary, types.T_varbinary:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				return bytes.Compare(v1, v2) < 0
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[float64](least))
+	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink, types.T_binary, types.T_varbinary:
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool { return bytes.Compare(a, b) < 0 },
+			func(a, b []byte) bool { return bytes.Compare(a, b) > 0 }))
 	case types.T_array_float32:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				_v1 := types.BytesToArray[float32](v1)
-				_v2 := types.BytesToArray[float32](v2)
-
-				return types.ArrayCompare[float32](_v1, _v2) < 0
-			})
-
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool {
+				return types.ArrayCompare(types.BytesToArray[float32](a), types.BytesToArray[float32](b)) < 0
+			},
+			func(a, b []byte) bool {
+				return types.ArrayCompare(types.BytesToArray[float32](a), types.BytesToArray[float32](b)) > 0
+			}))
 	case types.T_array_float64:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				_v1 := types.BytesToArray[float64](v1)
-				_v2 := types.BytesToArray[float64](v2)
-				return types.ArrayCompare[float64](_v1, _v2) < 0
-			})
-
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool {
+				return types.ArrayCompare(types.BytesToArray[float64](a), types.BytesToArray[float64](b)) < 0
+			},
+			func(a, b []byte) bool {
+				return types.ArrayCompare(types.BytesToArray[float64](a), types.BytesToArray[float64](b)) > 0
+			}))
 	case types.T_array_bf16:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[types.BF16](v1, v2, false) < 0
-			})
-
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[types.BF16](a, b, false) < 0 },
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[types.BF16](a, b, false) > 0 }))
 	case types.T_array_float16:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[types.Float16](v1, v2, false) < 0
-			})
-
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[types.Float16](a, b, false) < 0 },
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[types.Float16](a, b, false) > 0 }))
 	case types.T_array_int8:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[int8](v1, v2, false) < 0
-			})
-
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[int8](a, b, false) < 0 },
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[int8](a, b, false) > 0 }))
 	case types.T_array_uint8:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[uint8](v1, v2, false) < 0
-			})
-
+		return leastGreatestFnVarlen(parameters, result, length, chooseOrder(least,
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[uint8](a, b, false) < 0 },
+			func(a, b []byte) bool { return types.CompareArrayElementFromBytes[uint8](a, b, false) > 0 }))
 	case types.T_date:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Date) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[types.Date](least))
 	case types.T_datetime:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Datetime) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[types.Datetime](least))
 	case types.T_time:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Time) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[types.Time](least))
 	case types.T_timestamp:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Timestamp) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[types.Timestamp](least))
 	case types.T_year:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.MoYear) bool {
-				return v1 < v2
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, preferOrdered[types.MoYear](least))
 	case types.T_decimal64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Decimal64) bool {
-				return v1.Compare(v2) < 0
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
+			types.Decimal64.Less,
+			func(a, b types.Decimal64) bool { return b.Less(a) }))
 	case types.T_decimal128:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Decimal128) bool {
-				return v1.Compare(v2) < 0
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
+			types.Decimal128.Less,
+			func(a, b types.Decimal128) bool { return b.Less(a) }))
 	case types.T_decimal256:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Decimal256) bool {
-				return v1.Compare(v2) < 0
-			})
-
+		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
+			types.Decimal256.Less,
+			func(a, b types.Decimal256) bool { return b.Less(a) }))
 	case types.T_Rowid:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Rowid) bool {
-				return v1.LT(&v2)
-			})
+		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
+			func(a, b types.Rowid) bool { return a.LT(&b) },
+			func(a, b types.Rowid) bool { return a.GT(&b) }))
 	}
 	panic("unreached code")
 }
@@ -1686,321 +1489,6 @@ func leastYearNumericFn(parameters []*vector.Vector,
 	return leastGreatestYearNumericFn(parameters, result, proc, length, func(comparison int) bool {
 		return comparison < 0
 	})
-}
-
-func greatestFn(parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	proc *process.Process,
-	length int) error {
-	leastGreatestRestoreTemporalResultType(parameters, result)
-	paramType := leastGreatestParamType(parameters)
-	switch paramType.Oid {
-	case types.T_bool:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 bool) bool {
-				return v1 && !v2
-			})
-
-	case types.T_bit:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint64) bool {
-				return v1 > v2
-			})
-
-	case types.T_int8:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int8) bool {
-				return v1 > v2
-			})
-	case types.T_int16:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int16) bool {
-				return v1 > v2
-			})
-	case types.T_int32:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int32) bool {
-				return v1 > v2
-			})
-	case types.T_int64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 int64) bool {
-				return v1 > v2
-			})
-	case types.T_uint8:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint8) bool {
-				return v1 > v2
-			})
-	case types.T_uint16:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint16) bool {
-				return v1 > v2
-			})
-	case types.T_uint32:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint32) bool {
-				return v1 > v2
-			})
-	case types.T_uint64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 uint64) bool {
-				return v1 > v2
-			})
-
-	case types.T_uuid:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Uuid) bool {
-				return types.CompareUuid(v1, v2) > 0
-			})
-
-	case types.T_float32:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 float32) bool {
-				return v1 > v2
-			})
-
-	case types.T_float64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 float64) bool {
-				return v1 > v2
-			})
-
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				return bytes.Compare(v1, v2) > 0
-			})
-
-	case types.T_binary, types.T_varbinary:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				return bytes.Compare(v1, v2) > 0
-			})
-
-	case types.T_array_float32:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				_v1 := types.BytesToArray[float32](v1)
-				_v2 := types.BytesToArray[float32](v2)
-				return types.ArrayCompare[float32](_v1, _v2) > 0
-			})
-
-	case types.T_array_float64:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				_v1 := types.BytesToArray[float64](v1)
-				_v2 := types.BytesToArray[float64](v2)
-				return types.ArrayCompare[float64](_v1, _v2) > 0
-			})
-
-	case types.T_array_bf16:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[types.BF16](v1, v2, false) > 0
-			})
-
-	case types.T_array_float16:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[types.Float16](v1, v2, false) > 0
-			})
-
-	case types.T_array_int8:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[int8](v1, v2, false) > 0
-			})
-
-	case types.T_array_uint8:
-		return leastGreatestFnVarlen(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 []byte) bool {
-				// CompareArrayElementFromBytes covers every element type;
-				// types.ArrayCompare is constrained to RealNumbers.
-				return types.CompareArrayElementFromBytes[uint8](v1, v2, false) > 0
-			})
-
-	case types.T_date:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Date) bool {
-				return v1 > v2
-			})
-
-	case types.T_datetime:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Datetime) bool {
-				return v1 > v2
-			})
-
-	case types.T_time:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Time) bool {
-				return v1 > v2
-			})
-
-	case types.T_timestamp:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Timestamp) bool {
-				return v1 > v2
-			})
-
-	case types.T_year:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.MoYear) bool {
-				return v1 > v2
-			})
-
-	case types.T_decimal64:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Decimal64) bool {
-				return v1.Compare(v2) > 0
-			})
-
-	case types.T_decimal128:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Decimal128) bool {
-				return v1.Compare(v2) > 0
-			})
-
-	case types.T_decimal256:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Decimal256) bool {
-				return v1.Compare(v2) > 0
-			})
-
-	case types.T_Rowid:
-		return leastGreatestFnFixed(
-			parameters,
-			result,
-			proc,
-			length,
-			func(v1, v2 types.Rowid) bool {
-				return v1.GT(&v2)
-			})
-	}
-	panic("unreached code")
 }
 
 func greatestTemporalFn(parameters []*vector.Vector,
