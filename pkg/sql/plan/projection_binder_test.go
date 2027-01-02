@@ -101,116 +101,6 @@ func makeIntervalExprForProjection(valueExpr *plan.Expr, unit string) *plan.Expr
 	}
 }
 
-// TestProjectionBinderResetIntervalDecimal tests that ProjectionBinder.resetInterval correctly handles
-// decimal/float interval values by converting them to microseconds and setting the interval type to MicroSecond.
-// This is critical for SELECT DATE_SUB(a, INTERVAL 1.1 SECOND) FROM t1 scenarios.
-func TestProjectionBinderResetIntervalDecimal(t *testing.T) {
-	// Create a minimal ProjectionBinder setup
-	// Note: This test requires a QueryBuilder and Process, but we'll test the logic directly
-	// by creating the necessary expressions and verifying the conversion logic
-
-	testCases := []struct {
-		name                 string
-		intervalValueExpr    *plan.Expr
-		intervalUnit         string
-		expectedIntervalVal  int64
-		expectedIntervalType types.IntervalType
-		skip                 bool // Skip if requires full ProjectionBinder setup
-	}{
-		{
-			name:                 "INTERVAL 1.1 SECOND (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-			skip:                 true, // Requires executor
-		},
-		{
-			name:                 "INTERVAL 1.000009 SECOND (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.000009),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1000009,
-			expectedIntervalType: types.MicroSecond,
-			skip:                 true, // Requires executor
-		},
-		{
-			name:                 "INTERVAL 1.5 MINUTE (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.5),
-			intervalUnit:         "MINUTE",
-			expectedIntervalVal:  90000000, // 1.5 * 60 * 1000000
-			expectedIntervalType: types.MicroSecond,
-			skip:                 true, // Requires executor
-		},
-		{
-			name:                 "INTERVAL 0.5 HOUR (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(0.5),
-			intervalUnit:         "HOUR",
-			expectedIntervalVal:  1800000000, // 0.5 * 3600 * 1000000
-			expectedIntervalType: types.MicroSecond,
-			skip:                 true, // Requires executor
-		},
-		{
-			name:                 "INTERVAL 1.1 SECOND (decimal64)",
-			intervalValueExpr:    makeDecimal64ConstForProjection(1.1, 1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-			skip:                 true, // Requires executor
-		},
-		{
-			name:                 "INTERVAL 1.1 SECOND (decimal128)",
-			intervalValueExpr:    makeDecimal128ConstForProjection(1.1, 1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-			skip:                 true, // Requires executor
-		},
-		{
-			name: "INTERVAL 1 SECOND (integer, no conversion)",
-			intervalValueExpr: plan.NewLiteralExpr(
-				plan.Type{Id: int32(types.T_int64), NotNullable: true},
-				&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 1}},
-			),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1,
-			expectedIntervalType: types.Second, // Should remain Second, not MicroSecond
-			skip:                 true,         // Requires executor
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			intervalExpr := makeIntervalExprForProjection(tc.intervalValueExpr, tc.intervalUnit)
-
-			// Verify the interval expression structure
-			require.NotNil(t, intervalExpr)
-			require.NotNil(t, intervalExpr.Expr)
-			listExpr, ok := intervalExpr.Expr.(*plan.Expr_List)
-			require.True(t, ok, "Interval expression should be a list")
-			require.Len(t, listExpr.List.List, 2, "Interval expression should have 2 elements")
-
-			// Verify the first element (value)
-			firstExpr := listExpr.List.List[0]
-			require.Equal(t, tc.intervalValueExpr, firstExpr, "First element should match input")
-
-			// Verify the second element (unit)
-			secondExpr := listExpr.List.List[1]
-			require.NotNil(t, secondExpr)
-			litExpr, ok := secondExpr.Expr.(*plan.Expr_Lit)
-			require.True(t, ok, "Second element should be a literal")
-			sval, ok := litExpr.Lit.Value.(*plan.Literal_Sval)
-			require.True(t, ok, "Second element should be a string literal")
-			require.Equal(t, tc.intervalUnit, sval.Sval, "Unit should match")
-
-			// For tests that require executor, verify the structure is correct
-			// The actual conversion will be tested in integration tests
-			if tc.skip {
-				t.Logf("Test case structure verified. Full execution test requires ProjectionBinder with executor.")
-			}
-		})
-	}
-}
-
 // Helper function to create a float32 constant expression
 func makeFloat32ConstForProjection(val float32) *plan.Expr {
 	return plan.NewLiteralExpr(
@@ -311,493 +201,72 @@ func makeNullInt64ConstForProjection() *plan.Expr {
 	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64), NotNullable: false}, &plan.Literal{Isnull: true})
 }
 
-// Helper to extract int64 value from a constant expression
-func extractInt64ValueFromExpr(expr *plan.Expr) int64 {
-	if lit, ok := expr.Expr.(*plan.Expr_Lit); ok {
-		if i64val, ok := lit.Lit.Value.(*plan.Literal_I64Val); ok {
-			return i64val.I64Val
-		}
-	}
-	return 0
-}
-
-// TestProjectionBinderResetIntervalComprehensive tests resetInterval with full ProjectionBinder setup
-// to achieve high code coverage
-func TestProjectionBinderResetIntervalComprehensive(t *testing.T) {
+func TestProjectionBinderResetInterval(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-	bindCtx := NewBindContext(builder, nil)
-	havingBinder := NewHavingBinder(builder, bindCtx)
-	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
-
-	testCases := []struct {
-		name                 string
-		intervalValueExpr    *plan.Expr
-		intervalUnit         string
-		expectedIntervalVal  int64
-		expectedIntervalType types.IntervalType
-		expectError          bool
-		errorContains        string
-		returnsCastExpr      bool // true if returns a cast expression instead of constant
+	cleanupMockProcess(t, builder.compCtx.GetProcess())
+	ctx := NewBindContext(builder, nil)
+	binder := NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx))
+	for _, tc := range []struct {
+		name  string
+		value *plan.Expr
+		unit  string
+		want  int64
+		kind  types.IntervalType
 	}{
-		// Test varchar/char string interval values
-		{
-			name:                 "INTERVAL '1' SECOND (varchar)",
-			intervalValueExpr:    makeVarcharConstForProjection("1"),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1,
-			expectedIntervalType: types.Second,
-		},
-		{
-			name:                 "INTERVAL '1.5' SECOND (varchar)",
-			intervalValueExpr:    makeVarcharConstForProjection("1.5"),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  math.MaxInt64, // "1.5" is invalid format for SECOND, returns MaxInt64
-			expectedIntervalType: types.Second,
-		},
-		{
-			name:                 "INTERVAL '1' DAY (char)",
-			intervalValueExpr:    makeStringConstForProjection("1"),
-			intervalUnit:         "DAY",
-			expectedIntervalVal:  1,
-			expectedIntervalType: types.Day,
-		},
-		{
-			name:                 "INTERVAL 'invalid' SECOND (varchar, invalid string)",
-			intervalValueExpr:    makeVarcharConstForProjection("invalid"),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  math.MaxInt64, // Invalid string returns MaxInt64
-			expectedIntervalType: types.Second,
-		},
-		// Test float64 time units
-		{
-			name:                 "INTERVAL 1.1 SECOND (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 1.000009 SECOND (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.000009),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1000009,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 1.5 MINUTE (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.5),
-			intervalUnit:         "MINUTE",
-			expectedIntervalVal:  90000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 0.5 HOUR (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(0.5),
-			intervalUnit:         "HOUR",
-			expectedIntervalVal:  1800000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 1.1 DAY (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.1),
-			intervalUnit:         "DAY",
-			expectedIntervalVal:  95040000000, // 1.1 * 86400 * 1000000
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test float32 time units
-		{
-			name:                 "INTERVAL 1.1 SECOND (float32)",
-			intervalValueExpr:    makeFloat32ConstForProjection(1.1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 2.5 MINUTE (float32)",
-			intervalValueExpr:    makeFloat32ConstForProjection(2.5),
-			intervalUnit:         "MINUTE",
-			expectedIntervalVal:  150000000, // 2.5 * 60 * 1000000
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test decimal64 time units
-		{
-			name:                 "INTERVAL 1.1 SECOND (decimal64)",
-			intervalValueExpr:    makeDecimal64ConstForProjection(1.1, 1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 1.5 MINUTE (decimal64)",
-			intervalValueExpr:    makeDecimal64ConstForProjection(1.5, 1),
-			intervalUnit:         "MINUTE",
-			expectedIntervalVal:  90000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test decimal128 time units
-		{
-			name:                 "INTERVAL 1.1 SECOND (decimal128)",
-			intervalValueExpr:    makeDecimal128ConstForProjection(1.1, 1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1100000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		{
-			name:                 "INTERVAL 0.5 HOUR (decimal128)",
-			intervalValueExpr:    makeDecimal128ConstForProjection(0.5, 1),
-			intervalUnit:         "HOUR",
-			expectedIntervalVal:  1800000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test int64 (no conversion for time units, returns constant)
-		{
-			name:                 "INTERVAL 1 SECOND (int64)",
-			intervalValueExpr:    makeInt64ConstForProjection(1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1,
-			expectedIntervalType: types.Second,
-		},
-		{
-			name:                 "INTERVAL 2 MINUTE (int64)",
-			intervalValueExpr:    makeInt64ConstForProjection(2),
-			intervalUnit:         "MINUTE",
-			expectedIntervalVal:  2,
-			expectedIntervalType: types.Minute,
-		},
-		// Test non-time units with float64 (converted to int64 via executor)
-		{
-			name:                 "INTERVAL 1.5 MONTH (float64, non-time unit)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.5),
-			intervalUnit:         "MONTH",
-			expectedIntervalVal:  2, // 1.5 cast to int64 = 2
-			expectedIntervalType: types.Month,
-		},
-		{
-			name:                 "INTERVAL 1.5 YEAR (float64, non-time unit)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.5),
-			intervalUnit:         "YEAR",
-			expectedIntervalVal:  2, // 1.5 cast to int64 = 2
-			expectedIntervalType: types.Year,
-		},
-		{
-			name:                 "INTERVAL 1.5 WEEK (float64, non-time unit)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.5),
-			intervalUnit:         "WEEK",
-			expectedIntervalVal:  2, // 1.5 cast to int64 = 2
-			expectedIntervalType: types.Week,
-		},
-		// Test error cases
-		{
-			name:              "Invalid interval unit",
-			intervalValueExpr: makeInt64ConstForProjection(1),
-			intervalUnit:      "INVALID_UNIT",
-			expectError:       true,
-			errorContains:     "invalid interval type",
-		},
-		// Test DAY unit with float64
-		{
-			name:                 "INTERVAL 1.5 DAY (float64)",
-			intervalValueExpr:    makeFloat64ConstForProjection(1.5),
-			intervalUnit:         "DAY",
-			expectedIntervalVal:  129600000000, // 1.5 * 24 * 60 * 60 * 1000000
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test HOUR unit with float32
-		{
-			name:                 "INTERVAL 0.5 HOUR (float32)",
-			intervalValueExpr:    makeFloat32ConstForProjection(0.5),
-			intervalUnit:         "HOUR",
-			expectedIntervalVal:  1800000000, // 0.5 * 60 * 60 * 1000000
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test decimal64 with DAY unit
-		{
-			name:                 "INTERVAL 2.5 DAY (decimal64)",
-			intervalValueExpr:    makeDecimal64ConstForProjection(2.5, 1),
-			intervalUnit:         "DAY",
-			expectedIntervalVal:  216000000000, // 2.5 * 24 * 60 * 60 * 1000000
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test decimal128 with HOUR unit
-		{
-			name:                 "INTERVAL 1.5 HOUR (decimal128)",
-			intervalValueExpr:    makeDecimal128ConstForProjection(1.5, 1),
-			intervalUnit:         "HOUR",
-			expectedIntervalVal:  5400000000, // 1.5 * 60 * 60 * 1000000
-			expectedIntervalType: types.MicroSecond,
-		},
-	}
-
-	for _, tc := range testCases {
+		{"INTERVAL 1.1 SECOND (float64)", makeFloat64ConstForProjection(1.1), "SECOND", 1100000, types.MicroSecond},
+		{"INTERVAL 1.000009 SECOND (float64)", makeFloat64ConstForProjection(1.000009), "SECOND", 1000009, types.MicroSecond},
+		{"INTERVAL 1.5 MINUTE (float64)", makeFloat64ConstForProjection(1.5), "MINUTE", 90000000, types.MicroSecond},
+		{"INTERVAL 0.5 HOUR (float64)", makeFloat64ConstForProjection(0.5), "HOUR", 1800000000, types.MicroSecond},
+		{"INTERVAL 1.1 SECOND (decimal64)", makeDecimal64ConstForProjection(1.1, 1), "SECOND", 1100000, types.MicroSecond},
+		{"INTERVAL 1.1 SECOND (decimal128)", makeDecimal128ConstForProjection(1.1, 1), "SECOND", 1100000, types.MicroSecond},
+		{"INTERVAL 1 SECOND (integer, no conversion)", makeInt64ConstForProjection(1), "SECOND", 1, types.Second},
+		{"INTERVAL '1' SECOND (varchar)", makeVarcharConstForProjection("1"), "SECOND", 1, types.Second},
+		{"INTERVAL '1.5' SECOND (varchar)", makeVarcharConstForProjection("1.5"), "SECOND", math.MaxInt64, types.Second},
+		{"INTERVAL '1' DAY (char)", makeStringConstForProjection("1"), "DAY", 1, types.Day},
+		{"INTERVAL 'invalid' SECOND (varchar, invalid string)", makeVarcharConstForProjection("invalid"), "SECOND", math.MaxInt64, types.Second},
+		{"INTERVAL 1.1 DAY (float64)", makeFloat64ConstForProjection(1.1), "DAY", 95040000000, types.MicroSecond},
+		{"INTERVAL 1.1 SECOND (float32)", makeFloat32ConstForProjection(1.1), "SECOND", 1100000, types.MicroSecond},
+		{"INTERVAL 2.5 MINUTE (float32)", makeFloat32ConstForProjection(2.5), "MINUTE", 150000000, types.MicroSecond},
+		{"INTERVAL 1.5 MINUTE (decimal64)", makeDecimal64ConstForProjection(1.5, 1), "MINUTE", 90000000, types.MicroSecond},
+		{"INTERVAL 0.5 HOUR (decimal128)", makeDecimal128ConstForProjection(0.5, 1), "HOUR", 1800000000, types.MicroSecond},
+		{"INTERVAL 2 MINUTE (int64)", makeInt64ConstForProjection(2), "MINUTE", 2, types.Minute},
+		{"INTERVAL 1.5 MONTH (float64, non-time unit)", makeFloat64ConstForProjection(1.5), "MONTH", 2, types.Month},
+		{"INTERVAL 1.5 YEAR (float64, non-time unit)", makeFloat64ConstForProjection(1.5), "YEAR", 2, types.Year},
+		{"INTERVAL 1.5 WEEK (float64, non-time unit)", makeFloat64ConstForProjection(1.5), "WEEK", 2, types.Week},
+		{"INTERVAL 1.5 DAY (float64)", makeFloat64ConstForProjection(1.5), "DAY", 129600000000, types.MicroSecond},
+		{"INTERVAL 0.5 HOUR (float32)", makeFloat32ConstForProjection(0.5), "HOUR", 1800000000, types.MicroSecond},
+		{"INTERVAL 2.5 DAY (decimal64)", makeDecimal64ConstForProjection(2.5, 1), "DAY", 216000000000, types.MicroSecond},
+		{"INTERVAL 1.5 HOUR (decimal128)", makeDecimal128ConstForProjection(1.5, 1), "HOUR", 5400000000, types.MicroSecond},
+		{"INTERVAL 1 SECOND (decimal64, negative scale -1)", makeDecimal64ConstForProjectionWithNegativeScale(1.0, -1), "SECOND", 1000000, types.MicroSecond},
+		{"INTERVAL 1 SECOND (decimal128, negative scale -1)", makeDecimal128ConstForProjectionWithNegativeScale(1.0, -1), "SECOND", 1000000, types.MicroSecond},
+		{"INTERVAL NULL SECOND (decimal64, null value)", makeNullDecimal64ConstForProjection(), "SECOND", math.MaxInt64, types.Second},
+		{"INTERVAL NULL SECOND (decimal128, null value)", makeNullDecimal128ConstForProjection(), "SECOND", math.MaxInt64, types.Second},
+		{"INTERVAL NULL SECOND (float64, null value)", makeNullFloat64ConstForProjection(), "SECOND", math.MaxInt64, types.Second},
+		{"INTERVAL NULL SECOND (float32, null value)", makeNullFloat32ConstForProjection(), "SECOND", math.MaxInt64, types.Second},
+		{"INTERVAL 1 SECOND (decimal64, fallback to int64)", makeDecimal64ConstForProjection(1.0, 0), "SECOND", 1000000, types.MicroSecond},
+		{"INTERVAL NULL WEEK (int64, null value)", makeNullInt64ConstForProjection(), "WEEK", math.MaxInt64, types.Week},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			intervalExpr := makeIntervalExprForProjection(tc.intervalValueExpr, tc.intervalUnit)
-
-			result, err := projectionBinder.resetInterval(intervalExpr)
-
-			if tc.expectError {
-				require.Error(t, err)
-				if tc.errorContains != "" {
-					require.Contains(t, err.Error(), tc.errorContains)
-				}
-				return
-			}
-
+			in := makeIntervalExprForProjection(tc.value, tc.unit)
+			require.Len(t, in.GetList().List, 2)
+			require.Same(t, tc.value, in.GetList().List[0])
+			require.Equal(t, tc.unit, in.GetList().List[1].GetLit().GetSval())
+			out, err := binder.resetInterval(in)
 			require.NoError(t, err)
-			require.NotNil(t, result)
-
-			// Verify the result structure
-			listExpr, ok := result.Expr.(*plan.Expr_List)
-			require.True(t, ok, "Result should be a list expression")
-			require.Len(t, listExpr.List.List, 2, "Result should have 2 elements")
-
-			if tc.returnsCastExpr {
-				// For cases that return cast expression, verify it's a function (cast)
-				_, isFuncExpr := listExpr.List.List[0].Expr.(*plan.Expr_F)
-				require.True(t, isFuncExpr, "Expected cast expression (Expr_F) for %s", tc.name)
-			} else {
-				// Verify the interval value is a constant
-				intervalValue := extractInt64ValueFromExpr(listExpr.List.List[0])
-				require.Equal(t, tc.expectedIntervalVal, intervalValue,
-					"Interval value mismatch for %s", tc.name)
+			require.Len(t, out.GetList().List, 2)
+			for i, want := range []int64{tc.want, int64(tc.kind)} {
+				lit := out.GetList().List[i].GetLit()
+				require.NotNil(t, lit)
+				require.False(t, lit.Isnull)
+				require.IsType(t, (*plan.Literal_I64Val)(nil), lit.Value)
+				require.Equal(t, want, lit.GetI64Val())
 			}
-
-			// Verify the interval type
-			intervalType := extractInt64ValueFromExpr(listExpr.List.List[1])
-			require.Equal(t, int64(tc.expectedIntervalType), intervalType,
-				"Interval type mismatch for %s", tc.name)
 		})
 	}
+	_, err := binder.resetInterval(makeIntervalExprForProjection(makeInt64ConstForProjection(1), "INVALID_UNIT"))
+	require.ErrorContains(t, err, "invalid interval type")
 }
 
-// TestProjectionBinderResetIntervalAdditionalCoverage tests additional edge cases
-// to improve code coverage for resetInterval function, focusing on uncovered branches
-func TestProjectionBinderResetIntervalAdditionalCoverage(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-	bindCtx := NewBindContext(builder, nil)
-	havingBinder := NewHavingBinder(builder, bindCtx)
-	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
-
-	testCases := []struct {
-		name                 string
-		intervalValueExpr    *plan.Expr
-		intervalUnit         string
-		expectedIntervalVal  int64
-		expectedIntervalType types.IntervalType
-		expectError          bool
-		errorContains        string
-	}{
-		// Test decimal64 with negative scale (should handle scale < 0 by setting to 0)
-		// This covers the branch: if scale < 0 { scale = 0 }
-		{
-			name:                 "INTERVAL 1 SECOND (decimal64, negative scale -1)",
-			intervalValueExpr:    makeDecimal64ConstForProjectionWithNegativeScale(1.0, -1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test decimal128 with negative scale (should handle scale < 0 by setting to 0)
-		// This covers the branch: if scale < 0 { scale = 0 }
-		{
-			name:                 "INTERVAL 1 SECOND (decimal128, negative scale -1)",
-			intervalValueExpr:    makeDecimal128ConstForProjectionWithNegativeScale(1.0, -1),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test null decimal64 constant - goes through fallback executor path
-		// NULL values return MaxInt64 marker for consistent handling at execution time
-		{
-			name:                 "INTERVAL NULL SECOND (decimal64, null value)",
-			intervalValueExpr:    makeNullDecimal64ConstForProjection(),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  math.MaxInt64, // NULL marker
-			expectedIntervalType: types.Second,
-		},
-		// Test null decimal128 constant - goes through fallback executor path
-		{
-			name:                 "INTERVAL NULL SECOND (decimal128, null value)",
-			intervalValueExpr:    makeNullDecimal128ConstForProjection(),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  math.MaxInt64, // NULL marker
-			expectedIntervalType: types.Second,
-		},
-		// Test null float64 constant - goes through fallback executor path
-		{
-			name:                 "INTERVAL NULL SECOND (float64, null value)",
-			intervalValueExpr:    makeNullFloat64ConstForProjection(),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  math.MaxInt64, // NULL marker
-			expectedIntervalType: types.Second,
-		},
-		// Test null float32 constant - goes through fallback executor path
-		{
-			name:                 "INTERVAL NULL SECOND (float32, null value)",
-			intervalValueExpr:    makeNullFloat32ConstForProjection(),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  math.MaxInt64, // NULL marker
-			expectedIntervalType: types.Second,
-		},
-		// Test fallback branch: when cast to float64 returns unexpected type
-		// This tests the else branch at line 387-409
-		// We create a decimal64 expression that, when cast to float64, might return an unexpected type
-		// However, in practice, cast from decimal64 to float64 should always return Dval or Fval
-		// This test case attempts to trigger the fallback branch by using a special scenario
-		{
-			name:                 "INTERVAL 1 SECOND (decimal64, fallback to int64)",
-			intervalValueExpr:    makeDecimal64ConstForProjection(1.0, 0),
-			intervalUnit:         "SECOND",
-			expectedIntervalVal:  1000000,
-			expectedIntervalType: types.MicroSecond,
-		},
-		// Test fallback path with null decimal64 - returns MaxInt64 marker
-		{
-			name:                 "INTERVAL NULL SECOND (decimal64, fallback returns null marker)",
-			intervalValueExpr:    makeNullDecimal64ConstForProjection(),
-			intervalUnit:         "SECOND",
-			expectError:          false,
-			expectedIntervalVal:  math.MaxInt64, // NULL marker
-			expectedIntervalType: types.Second,
-		},
-		// Test NULL handling for non-time units: returns MaxInt64 marker
-		// The MaxInt64 marker will be detected at execution time and return NULL
-		{
-			name:                 "INTERVAL NULL WEEK (int64, null value)",
-			intervalValueExpr:    makeNullInt64ConstForProjection(),
-			intervalUnit:         "WEEK",
-			expectError:          false,
-			expectedIntervalVal:  math.MaxInt64, // NULL marker
-			expectedIntervalType: types.Week,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			intervalExpr := makeIntervalExprForProjection(tc.intervalValueExpr, tc.intervalUnit)
-
-			result, err := projectionBinder.resetInterval(intervalExpr)
-
-			if tc.expectError {
-				require.Error(t, err)
-				if tc.errorContains != "" {
-					require.Contains(t, err.Error(), tc.errorContains)
-				}
-				return
-			}
-
-			require.NoError(t, err)
-			require.NotNil(t, result)
-
-			// Verify the result structure
-			listExpr, ok := result.Expr.(*plan.Expr_List)
-			require.True(t, ok, "Result should be a list expression")
-			require.Len(t, listExpr.List.List, 2, "Result should have 2 elements")
-
-			// Verify the interval value
-			intervalValue := extractInt64ValueFromExpr(listExpr.List.List[0])
-			require.Equal(t, tc.expectedIntervalVal, intervalValue,
-				"Interval value mismatch for %s", tc.name)
-
-			// Verify the interval type
-			intervalType := extractInt64ValueFromExpr(listExpr.List.List[1])
-			require.Equal(t, int64(tc.expectedIntervalType), intervalType,
-				"Interval type mismatch for %s", tc.name)
-		})
-	}
-}
-
-// TestProjectionBinderResetIntervalDecimalTypeCheck tests that the type checking logic
-// in resetInterval correctly identifies decimal/float types that need microsecond conversion.
-func TestProjectionBinderResetIntervalDecimalTypeCheck(t *testing.T) {
-	testCases := []struct {
-		name                       string
-		intervalValueType          types.T
-		intervalUnit               string
-		shouldConvertToMicrosecond bool
-	}{
-		{
-			name:                       "float64 SECOND should convert",
-			intervalValueType:          types.T_float64,
-			intervalUnit:               "SECOND",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "decimal64 SECOND should convert",
-			intervalValueType:          types.T_decimal64,
-			intervalUnit:               "SECOND",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "decimal128 SECOND should convert",
-			intervalValueType:          types.T_decimal128,
-			intervalUnit:               "SECOND",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "float32 SECOND should convert",
-			intervalValueType:          types.T_float32,
-			intervalUnit:               "SECOND",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "float64 MINUTE should convert",
-			intervalValueType:          types.T_float64,
-			intervalUnit:               "MINUTE",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "float64 HOUR should convert",
-			intervalValueType:          types.T_float64,
-			intervalUnit:               "HOUR",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "float64 DAY should convert",
-			intervalValueType:          types.T_float64,
-			intervalUnit:               "DAY",
-			shouldConvertToMicrosecond: true,
-		},
-		{
-			name:                       "int64 SECOND should NOT convert",
-			intervalValueType:          types.T_int64,
-			intervalUnit:               "SECOND",
-			shouldConvertToMicrosecond: false,
-		},
-		{
-			name:                       "float64 MONTH should NOT convert",
-			intervalValueType:          types.T_float64,
-			intervalUnit:               "MONTH",
-			shouldConvertToMicrosecond: false,
-		},
-		{
-			name:                       "float64 YEAR should NOT convert",
-			intervalValueType:          types.T_float64,
-			intervalUnit:               "YEAR",
-			shouldConvertToMicrosecond: false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Simulate the type checking logic from resetInterval
-			intervalType, err := types.IntervalTypeOf(tc.intervalUnit)
-			require.NoError(t, err)
-
-			isTimeUnit := intervalType == types.Second || intervalType == types.Minute ||
-				intervalType == types.Hour || intervalType == types.Day
-			isDecimalOrFloat := tc.intervalValueType == types.T_decimal64 ||
-				tc.intervalValueType == types.T_decimal128 ||
-				tc.intervalValueType == types.T_float32 ||
-				tc.intervalValueType == types.T_float64
-
-			needsMicrosecondConversion := isTimeUnit && isDecimalOrFloat
-
-			require.Equal(t, tc.shouldConvertToMicrosecond, needsMicrosecondConversion,
-				"Type check should correctly identify if microsecond conversion is needed")
-		})
-	}
-}
-
-// TestProjectionBinderBindExpr tests BindExpr with various context lookups
 func TestProjectionBinderBindExpr(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 	bindCtx := NewBindContext(builder, nil)

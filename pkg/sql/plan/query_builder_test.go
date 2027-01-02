@@ -4146,9 +4146,50 @@ func TestParseRankOption(t *testing.T) {
 	})
 }
 
-// TestBaseBinder_bindComparisonExpr tests bindComparisonExpr with various comparison operators
+type binderCase struct {
+	name, sql string
+	setup     func() (*QueryBuilder, *BindContext)
+	check     func(*testing.T, *plan.Expr, error)
+}
+
+func wantOperator(name string) func(*testing.T, *plan.Expr, error) {
+	return func(t *testing.T, expr *plan.Expr, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		require.NotNil(t, expr.GetF())
+		require.Equal(t, name, expr.GetF().Func.ObjName)
+	}
+}
+
+func wantLogicalOperator(t *testing.T, expr *plan.Expr, err error) {
+	t.Helper()
+	require.NoError(t, err)
+	require.NotNil(t, expr.GetF())
+	require.Contains(t, []string{"and", "or"}, expr.GetF().Func.ObjName)
+}
+
+func wantBoundExpr(t *testing.T, expr *plan.Expr, err error) {
+	t.Helper()
+	require.NoError(t, err)
+	require.NotNil(t, expr)
+}
+
+func stringColumnContext() (*QueryBuilder, *BindContext) {
+	return genBuilderAndCtxWithColumnType(types.T_varchar, "string_col")
+}
+
+func newTestWhereBinder(t *testing.T, setup func() (*QueryBuilder, *BindContext)) *WhereBinder {
+	t.Helper()
+	if setup == nil {
+		setup = genBuilderAndCtx
+	}
+	builder, bindCtx := setup()
+	cleanupMockProcess(t, builder.compCtx.GetProcess())
+	return NewWhereBinder(builder, bindCtx)
+}
+
 func TestBaseBinder_bindComparisonExpr(t *testing.T) {
-	checkOperandColumns := func(t *testing.T, err error) {
+	checkOperandColumns := func(t *testing.T, _ *plan.Expr, err error) {
 		t.Helper()
 		var operandErr *moerr.Error
 		require.ErrorAs(t, err, &operandErr)
@@ -4157,561 +4198,102 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 		require.Equal(t, "Operand should contain 2 column(s)", operandErr.Error())
 	}
 
-	testCases := []struct {
-		name      string
-		sql       string
-		expectErr bool
-		setupFunc func() (*QueryBuilder, *BindContext) // Optional custom setup
-		checkFunc func(t *testing.T, expr *plan.Expr, err error)
-	}{
+	testCases := []binderCase{
 		// Basic comparison operators
-		{
-			name:      "EQUAL: a = 1",
-			sql:       "a = 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "=", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "LESS_THAN: a < 1",
-			sql:       "a < 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "<", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "LESS_THAN_EQUAL: a <= 1",
-			sql:       "a <= 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "<=", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "GREAT_THAN: a > 1",
-			sql:       "a > 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, ">", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "GREAT_THAN_EQUAL: a >= 1",
-			sql:       "a >= 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, ">=", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NOT_EQUAL: a <> 1",
-			sql:       "a <> 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "<>", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NULL_SAFE_EQUAL: a <=> 1",
-			sql:       "a <=> 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "<=>", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "LIKE: a LIKE 'test%'",
-			sql:       "a LIKE 'test%'",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "like", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "LIKE ESCAPE: a LIKE 'test#%' ESCAPE '#'",
-			sql:       "a LIKE 'test#%' ESCAPE '#'",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "like", funcExpr.F.Func.ObjName)
-				require.Len(t, funcExpr.F.Args, 3)
-			},
-		},
-		{
-			name:      "LIKE ESCAPE prepared parameters",
-			sql:       "a LIKE ? ESCAPE ?",
-			expectErr: false,
-			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder, bindCtx := genBuilderAndCtx()
-				builder.isPrepareStatement = true
-				return builder, bindCtx
-			},
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				funcExpr := expr.GetF()
-				require.NotNil(t, funcExpr)
-				require.Equal(t, "like", funcExpr.Func.ObjName)
-				require.Len(t, funcExpr.Args, 3)
-				paramPos := func(arg *plan.Expr) int32 {
-					if param := arg.GetP(); param != nil {
-						return param.Pos
-					}
-					castExpr := arg.GetF()
-					require.NotNil(t, castExpr)
-					require.Equal(t, "cast", castExpr.Func.ObjName)
-					require.NotEmpty(t, castExpr.Args)
-					require.NotNil(t, castExpr.Args[0].GetP())
-					return castExpr.Args[0].GetP().Pos
+		{name: "EQUAL: a = 1", sql: "a = 1", check: wantOperator("=")},
+		{name: "LESS_THAN: a < 1", sql: "a < 1", check: wantOperator("<")},
+		{name: "LESS_THAN_EQUAL: a <= 1", sql: "a <= 1", check: wantOperator("<=")},
+		{name: "GREAT_THAN: a > 1", sql: "a > 1", check: wantOperator(">")},
+		{name: "GREAT_THAN_EQUAL: a >= 1", sql: "a >= 1", check: wantOperator(">=")},
+		{name: "NOT_EQUAL: a <> 1", sql: "a <> 1", check: wantOperator("<>")},
+		{name: "NULL_SAFE_EQUAL: a <=> 1", sql: "a <=> 1", check: wantOperator("<=>")},
+		{name: "LIKE: a LIKE 'test%'", sql: "a LIKE 'test%'", check: wantOperator("like")},
+		{name: "LIKE ESCAPE: a LIKE 'test#%' ESCAPE '#'", sql: "a LIKE 'test#%' ESCAPE '#'", check: func(t *testing.T, expr *plan.Expr, err error) {
+			require.NoError(t, err)
+			require.NotNil(t, expr)
+			funcExpr, ok := expr.Expr.(*plan.Expr_F)
+			require.True(t, ok)
+			require.Equal(t, "like", funcExpr.F.Func.ObjName)
+			require.Len(t, funcExpr.F.Args, 3)
+		}},
+		{name: "LIKE ESCAPE prepared parameters", sql: "a LIKE ? ESCAPE ?", setup: func() (*QueryBuilder, *BindContext) {
+			builder, bindCtx := genBuilderAndCtx()
+			builder.isPrepareStatement = true
+			return builder, bindCtx
+		}, check: func(t *testing.T, expr *plan.Expr, err error) {
+			require.NoError(t, err)
+			funcExpr := expr.GetF()
+			require.NotNil(t, funcExpr)
+			require.Equal(t, "like", funcExpr.Func.ObjName)
+			require.Len(t, funcExpr.Args, 3)
+			paramPos := func(arg *plan.Expr) int32 {
+				if param := arg.GetP(); param != nil {
+					return param.Pos
 				}
-				require.Equal(t, int32(1), paramPos(funcExpr.Args[1]))
-				require.Equal(t, int32(2), paramPos(funcExpr.Args[2]))
-			},
-		},
-		{
-			name:      "NOT_LIKE: a NOT LIKE 'test%'",
-			sql:       "a NOT LIKE 'test%'",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// NOT_LIKE should be converted to NOT(LIKE(...))
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "not", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NOT LIKE ESCAPE: a NOT LIKE 'test#%' ESCAPE '#'",
-			sql:       "a NOT LIKE 'test#%' ESCAPE '#'",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				notExpr := expr.GetF()
-				require.NotNil(t, notExpr)
-				require.Equal(t, "not", notExpr.Func.ObjName)
-				require.Len(t, notExpr.Args, 1)
-				likeExpr := notExpr.Args[0].GetF()
-				require.NotNil(t, likeExpr)
-				require.Equal(t, "like", likeExpr.Func.ObjName)
-				require.Len(t, likeExpr.Args, 3)
-			},
-		},
+				castExpr := arg.GetF()
+				require.NotNil(t, castExpr)
+				require.Equal(t, "cast", castExpr.Func.ObjName)
+				require.NotEmpty(t, castExpr.Args)
+				require.NotNil(t, castExpr.Args[0].GetP())
+				return castExpr.Args[0].GetP().Pos
+			}
+			require.Equal(t, int32(1), paramPos(funcExpr.Args[1]))
+			require.Equal(t, int32(2), paramPos(funcExpr.Args[2]))
+		}},
+		{name: "NOT_LIKE: a NOT LIKE 'test%'", sql: "a NOT LIKE 'test%'", check: wantOperator("not")},
+		{name: "NOT LIKE ESCAPE: a NOT LIKE 'test#%' ESCAPE '#'", sql: "a NOT LIKE 'test#%' ESCAPE '#'", check: func(t *testing.T, expr *plan.Expr, err error) {
+			require.NoError(t, err)
+			notExpr := expr.GetF()
+			require.NotNil(t, notExpr)
+			require.Equal(t, "not", notExpr.Func.ObjName)
+			require.Len(t, notExpr.Args, 1)
+			likeExpr := notExpr.Args[0].GetF()
+			require.NotNil(t, likeExpr)
+			require.Equal(t, "like", likeExpr.Func.ObjName)
+			require.Len(t, likeExpr.Args, 3)
+		}},
 		// Note: ILIKE requires string types, but 'a' column is BIGINT in genBuilderAndCtx
 		// So we'll test ILIKE with a string column setup
-		{
-			name:      "ILIKE: string_col ILIKE 'test%'",
-			sql:       "string_col ILIKE 'test%'",
-			expectErr: false,
-			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-				bindCtx := NewBindContext(builder, nil)
-				typ := types.T_varchar.ToType()
-				plan2Type := makePlan2Type(&typ)
-				bind := &Binding{
-					tag:            1,
-					nodeId:         0,
-					db:             "select_test",
-					table:          "bind_select",
-					tableID:        0,
-					cols:           []string{"string_col"},
-					colIsHidden:    []bool{false},
-					types:          []*plan.Type{&plan2Type},
-					refCnts:        []uint{0},
-					colIdByName:    map[string]int32{"string_col": 0},
-					isClusterTable: false,
-				}
-				bindCtx.bindings = append(bindCtx.bindings, bind)
-				bindCtx.bindingByTable[bind.table] = bind
-				bindCtx.bindingByCol["string_col"] = bind
-				bindCtx.bindingByTag[bind.tag] = bind
-				return builder, bindCtx
-			},
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "ilike", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NOT_ILIKE: string_col NOT ILIKE 'test%'",
-			sql:       "string_col NOT ILIKE 'test%'",
-			expectErr: false,
-			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-				bindCtx := NewBindContext(builder, nil)
-				typ := types.T_varchar.ToType()
-				plan2Type := makePlan2Type(&typ)
-				bind := &Binding{
-					tag:            1,
-					nodeId:         0,
-					db:             "select_test",
-					table:          "bind_select",
-					tableID:        0,
-					cols:           []string{"string_col"},
-					colIsHidden:    []bool{false},
-					types:          []*plan.Type{&plan2Type},
-					refCnts:        []uint{0},
-					colIdByName:    map[string]int32{"string_col": 0},
-					isClusterTable: false,
-				}
-				bindCtx.bindings = append(bindCtx.bindings, bind)
-				bindCtx.bindingByTable[bind.table] = bind
-				bindCtx.bindingByCol["string_col"] = bind
-				bindCtx.bindingByTag[bind.tag] = bind
-				return builder, bindCtx
-			},
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// NOT_ILIKE should be converted to NOT(ILIKE(...))
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "not", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "IN: a IN (1, 2, 3)",
-			sql:       "a IN (1, 2, 3)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "in", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NOT_IN: a NOT IN (1, 2, 3)",
-			sql:       "a NOT IN (1, 2, 3)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "not_in", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple IN: (a, b) IN ((1, 2), (3, 4))",
-			sql:       "(a, b) IN ((1, 2), (3, 4))",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "or", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple IN with Paren: ((a, b)) IN (((1, 2)), ((3, 4)))",
-			sql:       "((a, b)) IN (((1, 2)), ((3, 4)))",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "or", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple NOT IN: (a, b) NOT IN ((1, 2), (3, 4))",
-			sql:       "(a, b) NOT IN ((1, 2), (3, 4))",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "not", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple IN length mismatch: (a, b) IN ((1, 2, 3))",
-			sql:       "(a, b) IN ((1, 2, 3))",
-			expectErr: true,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.Error(t, err)
-				checkOperandColumns(t, err)
-			},
-		},
-		{
-			name:      "Tuple IN with a scalar member",
-			sql:       "(a, b) IN ((1, 2), 3)",
-			expectErr: true,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				checkOperandColumns(t, err)
-			},
-		},
-		{
-			name:      "Tuple IN with a subquery member",
-			sql:       "(a, b) IN ((1, 2), (SELECT 1, 2))",
-			expectErr: true,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				var subqueryErr *moerr.Error
-				require.ErrorAs(t, err, &subqueryErr)
-				require.Equal(t, moerr.ErrNYI, subqueryErr.ErrorCode())
-				require.NotEqual(t, moerr.ER_OPERAND_COLUMNS, subqueryErr.MySQLCode())
-			},
-		},
-		{
-			name:      "Tuple NOT IN with a wider member",
-			sql:       "(a, b) NOT IN ((1, 2), (3, 4, 5))",
-			expectErr: true,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				checkOperandColumns(t, err)
-			},
-		},
+		{name: "ILIKE: string_col ILIKE 'test%'", sql: "string_col ILIKE 'test%'", setup: stringColumnContext, check: wantOperator("ilike")},
+		{name: "NOT_ILIKE: string_col NOT ILIKE 'test%'", sql: "string_col NOT ILIKE 'test%'", setup: stringColumnContext, check: wantOperator("not")},
+		{name: "IN: a IN (1, 2, 3)", sql: "a IN (1, 2, 3)", check: wantOperator("in")},
+		{name: "NOT_IN: a NOT IN (1, 2, 3)", sql: "a NOT IN (1, 2, 3)", check: wantOperator("not_in")},
+		{name: "Tuple IN: (a, b) IN ((1, 2), (3, 4))", sql: "(a, b) IN ((1, 2), (3, 4))", check: wantOperator("or")},
+		{name: "Tuple IN with Paren: ((a, b)) IN (((1, 2)), ((3, 4)))", sql: "((a, b)) IN (((1, 2)), ((3, 4)))", check: wantOperator("or")},
+		{name: "Tuple NOT IN: (a, b) NOT IN ((1, 2), (3, 4))", sql: "(a, b) NOT IN ((1, 2), (3, 4))", check: wantOperator("not")},
+		{name: "Tuple IN length mismatch: (a, b) IN ((1, 2, 3))", sql: "(a, b) IN ((1, 2, 3))", check: checkOperandColumns},
+		{name: "Tuple IN with a scalar member", sql: "(a, b) IN ((1, 2), 3)", check: checkOperandColumns},
+		{name: "Tuple IN with a subquery member", sql: "(a, b) IN ((1, 2), (SELECT 1, 2))", check: func(t *testing.T, expr *plan.Expr, err error) {
+			var subqueryErr *moerr.Error
+			require.ErrorAs(t, err, &subqueryErr)
+			require.Equal(t, moerr.ErrNYI, subqueryErr.ErrorCode())
+			require.NotEqual(t, moerr.ER_OPERAND_COLUMNS, subqueryErr.MySQLCode())
+		}},
+		{name: "Tuple NOT IN with a wider member", sql: "(a, b) NOT IN ((1, 2), (3, 4, 5))", check: checkOperandColumns},
 		// Tuple comparisons
-		{
-			name:      "Tuple EQUAL: (a, b) = (1, 2)",
-			sql:       "(a, b) = (1, 2)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple comparison should result in AND of individual comparisons
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "and", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple EQUAL different lengths: (a, b) = (1, 2, 3)",
-			sql:       "(a, b) = (1, 2, 3)",
-			expectErr: true,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.Error(t, err)
-				checkOperandColumns(t, err)
-			},
-		},
-		{
-			name:      "Tuple LESS_THAN: (a, b) < (1, 2)",
-			sql:       "(a, b) < (1, 2)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple < should result in complex expression with AND/OR
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				// Should be either "and" or "or" depending on the logic
-				require.Contains(t, []string{"and", "or"}, funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple NOT_EQUAL: (a, b) <> (1, 2)",
-			sql:       "(a, b) <> (1, 2)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple <> should result in OR of individual comparisons
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "or", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple LESS_THAN_EQUAL: (a, b) <= (1, 2)",
-			sql:       "(a, b) <= (1, 2)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple <= should result in complex expression with AND/OR
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Contains(t, []string{"and", "or"}, funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple GREAT_THAN: (a, b) > (1, 2)",
-			sql:       "(a, b) > (1, 2)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple > should result in complex expression with AND/OR
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Contains(t, []string{"and", "or"}, funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple GREAT_THAN_EQUAL: (a, b) >= (1, 2)",
-			sql:       "(a, b) >= (1, 2)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple >= should result in complex expression with AND/OR
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Contains(t, []string{"and", "or"}, funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "Tuple LESS_THAN different lengths: (a, b) < (1, 2, 3)",
-			sql:       "(a, b) < (1, 2, 3)",
-			expectErr: true,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.Error(t, err)
-				checkOperandColumns(t, err)
-			},
-		},
+		{name: "Tuple EQUAL: (a, b) = (1, 2)", sql: "(a, b) = (1, 2)", check: wantOperator("and")},
+		{name: "Tuple EQUAL different lengths: (a, b) = (1, 2, 3)", sql: "(a, b) = (1, 2, 3)", check: checkOperandColumns},
+		{name: "Tuple LESS_THAN: (a, b) < (1, 2)", sql: "(a, b) < (1, 2)", check: wantLogicalOperator},
+		{name: "Tuple NOT_EQUAL: (a, b) <> (1, 2)", sql: "(a, b) <> (1, 2)", check: wantOperator("or")},
+		{name: "Tuple LESS_THAN_EQUAL: (a, b) <= (1, 2)", sql: "(a, b) <= (1, 2)", check: wantLogicalOperator},
+		{name: "Tuple GREAT_THAN: (a, b) > (1, 2)", sql: "(a, b) > (1, 2)", check: wantLogicalOperator},
+		{name: "Tuple GREAT_THAN_EQUAL: (a, b) >= (1, 2)", sql: "(a, b) >= (1, 2)", check: wantLogicalOperator},
+		{name: "Tuple LESS_THAN different lengths: (a, b) < (1, 2, 3)", sql: "(a, b) < (1, 2, 3)", check: checkOperandColumns},
 		// REG_MATCH and NOT_REG_MATCH
-		{
-			name:      "REG_MATCH: string_col REGEXP 'pattern'",
-			sql:       "string_col REGEXP 'pattern'",
-			expectErr: false,
-			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-				bindCtx := NewBindContext(builder, nil)
-				typ := types.T_varchar.ToType()
-				plan2Type := makePlan2Type(&typ)
-				bind := &Binding{
-					tag:            1,
-					nodeId:         0,
-					db:             "select_test",
-					table:          "bind_select",
-					tableID:        0,
-					cols:           []string{"string_col"},
-					colIsHidden:    []bool{false},
-					types:          []*plan.Type{&plan2Type},
-					refCnts:        []uint{0},
-					colIdByName:    map[string]int32{"string_col": 0},
-					isClusterTable: false,
-				}
-				bindCtx.bindings = append(bindCtx.bindings, bind)
-				bindCtx.bindingByTable[bind.table] = bind
-				bindCtx.bindingByCol["string_col"] = bind
-				bindCtx.bindingByTag[bind.tag] = bind
-				return builder, bindCtx
-			},
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "reg_match", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NOT_REG_MATCH: string_col NOT REGEXP 'pattern'",
-			sql:       "string_col NOT REGEXP 'pattern'",
-			expectErr: false,
-			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-				bindCtx := NewBindContext(builder, nil)
-				typ := types.T_varchar.ToType()
-				plan2Type := makePlan2Type(&typ)
-				bind := &Binding{
-					tag:            1,
-					nodeId:         0,
-					db:             "select_test",
-					table:          "bind_select",
-					tableID:        0,
-					cols:           []string{"string_col"},
-					colIsHidden:    []bool{false},
-					types:          []*plan.Type{&plan2Type},
-					refCnts:        []uint{0},
-					colIdByName:    map[string]int32{"string_col": 0},
-					isClusterTable: false,
-				}
-				bindCtx.bindings = append(bindCtx.bindings, bind)
-				bindCtx.bindingByTable[bind.table] = bind
-				bindCtx.bindingByCol["string_col"] = bind
-				bindCtx.bindingByTag[bind.tag] = bind
-				return builder, bindCtx
-			},
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "not_reg_match", funcExpr.F.Func.ObjName)
-			},
-		},
+		{name: "REG_MATCH: string_col REGEXP 'pattern'", sql: "string_col REGEXP 'pattern'", setup: stringColumnContext, check: wantOperator("reg_match")},
+		{name: "NOT_REG_MATCH: string_col NOT REGEXP 'pattern'", sql: "string_col NOT REGEXP 'pattern'", setup: stringColumnContext, check: wantOperator("not_reg_match")},
 		// Single element tuple comparisons (edge case)
-		{
-			name:      "Single element tuple EQUAL: (a) = (1)",
-			sql:       "(a) = (1)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Single element tuple should still work
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				// For single element, it should be just "="
-				require.Equal(t, "=", funcExpr.F.Func.ObjName)
-			},
-		},
+		{name: "Single element tuple EQUAL: (a) = (1)", sql: "(a) = (1)", check: wantOperator("=")},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Use custom setup if provided, otherwise use default
-			var builder *QueryBuilder
-			var bindCtx *BindContext
-			if tc.setupFunc != nil {
-				builder, bindCtx = tc.setupFunc()
-			} else {
-				builder, bindCtx = genBuilderAndCtx()
-			}
-			whereBinder := NewWhereBinder(builder, bindCtx)
+			whereBinder := newTestWhereBinder(t, tc.setup)
 
 			// Parse SQL to get comparison expression
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select * from bind_select where "+tc.sql, 1)
-			if err != nil {
-				if tc.expectErr {
-					return
-				}
-				t.Fatalf("Failed to parse SQL: %v", err)
-			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
 
 			selectStmt := stmts[0].(*tree.Select)
 			whereClause := selectStmt.Select.(*tree.SelectClause).Where
@@ -4728,69 +4310,19 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			// Bind the comparison expression
 			expr, err := whereBinder.bindComparisonExpr(compExpr, 0, false)
 
-			if tc.expectErr {
-				require.Error(t, err)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			}
+			tc.check(t, expr, err)
 		})
 	}
 }
 
 // TestBaseBinder_bindUnaryExpr tests bindUnaryExpr with various unary operators
 func TestBaseBinder_bindUnaryExpr(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
-	testCases := []struct {
-		name      string
-		sql       string
-		expectErr bool
-		checkFunc func(t *testing.T, expr *plan.Expr, err error)
-	}{
-		{
-			name:      "UNARY_MINUS: -a",
-			sql:       "-a",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "unary_minus", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "UNARY_PLUS: +a",
-			sql:       "+a",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "unary_plus", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "UNARY_TILDE: ~a",
-			sql:       "~a",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "unary_tilde", funcExpr.F.Func.ObjName)
-			},
-		},
+	testCases := []binderCase{
+		{name: "UNARY_MINUS: -a", sql: "-a", check: wantOperator("unary_minus")},
+		{name: "UNARY_PLUS: +a", sql: "+a", check: wantOperator("unary_plus")},
+		{name: "UNARY_TILDE: ~a", sql: "~a", check: wantOperator("unary_tilde")},
 		// Note: UNARY_MARK (?a) is not a standard SQL syntax and may not be parseable
 		// Skipping this test case as it's not a valid SQL expression
 	}
@@ -4799,12 +4331,8 @@ func TestBaseBinder_bindUnaryExpr(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Parse SQL to get unary expression
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select "+tc.sql+" from bind_select", 1)
-			if err != nil {
-				if tc.expectErr {
-					return
-				}
-				t.Fatalf("Failed to parse SQL: %v", err)
-			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
 
 			selectStmt := stmts[0].(*tree.Select)
 			selectClause := selectStmt.Select.(*tree.SelectClause)
@@ -4821,177 +4349,35 @@ func TestBaseBinder_bindUnaryExpr(t *testing.T) {
 			// Bind the unary expression
 			expr, err := whereBinder.bindUnaryExpr(unaryExpr, 0, false)
 
-			if tc.expectErr {
-				require.Error(t, err)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			}
+			tc.check(t, expr, err)
 		})
 	}
 }
 
 // TestBaseBinder_bindBinaryExpr tests bindBinaryExpr with various binary operators
 func TestBaseBinder_bindBinaryExpr(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
-	testCases := []struct {
-		name      string
-		sql       string
-		expectErr bool
-		checkFunc func(t *testing.T, expr *plan.Expr, err error)
-	}{
-		{
-			name:      "PLUS: a + 1",
-			sql:       "a + 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "+", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "MINUS: a - 1",
-			sql:       "a - 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "-", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "MULTI: a * 1",
-			sql:       "a * 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "*", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "MOD: a % 1",
-			sql:       "a % 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "%", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "DIV: a / 1",
-			sql:       "a / 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "/", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "INTEGER_DIV: a div 1",
-			sql:       "a div 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "div", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "BIT_XOR: a ^ 1",
-			sql:       "a ^ 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "^", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "BIT_OR: a | 1",
-			sql:       "a | 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "|", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "BIT_AND: a & 1",
-			sql:       "a & 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "&", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "LEFT_SHIFT: a << 1",
-			sql:       "a << 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "<<", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "RIGHT_SHIFT: a >> 1",
-			sql:       "a >> 1",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, ">>", funcExpr.F.Func.ObjName)
-			},
-		},
+	testCases := []binderCase{
+		{name: "PLUS: a + 1", sql: "a + 1", check: wantOperator("+")},
+		{name: "MINUS: a - 1", sql: "a - 1", check: wantOperator("-")},
+		{name: "MULTI: a * 1", sql: "a * 1", check: wantOperator("*")},
+		{name: "MOD: a % 1", sql: "a % 1", check: wantOperator("%")},
+		{name: "DIV: a / 1", sql: "a / 1", check: wantOperator("/")},
+		{name: "INTEGER_DIV: a div 1", sql: "a div 1", check: wantOperator("div")},
+		{name: "BIT_XOR: a ^ 1", sql: "a ^ 1", check: wantOperator("^")},
+		{name: "BIT_OR: a | 1", sql: "a | 1", check: wantOperator("|")},
+		{name: "BIT_AND: a & 1", sql: "a & 1", check: wantOperator("&")},
+		{name: "LEFT_SHIFT: a << 1", sql: "a << 1", check: wantOperator("<<")},
+		{name: "RIGHT_SHIFT: a >> 1", sql: "a >> 1", check: wantOperator(">>")},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Parse SQL to get binary expression
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select "+tc.sql+" from bind_select", 1)
-			if err != nil {
-				if tc.expectErr {
-					return
-				}
-				t.Fatalf("Failed to parse SQL: %v", err)
-			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
 
 			selectStmt := stmts[0].(*tree.Select)
 			selectClause := selectStmt.Select.(*tree.SelectClause)
@@ -5008,83 +4394,27 @@ func TestBaseBinder_bindBinaryExpr(t *testing.T) {
 			// Bind the binary expression
 			expr, err := whereBinder.bindBinaryExpr(binaryExpr, 0, false)
 
-			if tc.expectErr {
-				require.Error(t, err)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			}
+			tc.check(t, expr, err)
 		})
 	}
 }
 
 // TestBaseBinder_bindRangeCond tests bindRangeCond with BETWEEN and NOT BETWEEN
 func TestBaseBinder_bindRangeCond(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
-	testCases := []struct {
-		name      string
-		sql       string
-		expectErr bool
-		checkFunc func(t *testing.T, expr *plan.Expr, err error)
-	}{
-		{
-			name:      "BETWEEN: a BETWEEN 1 AND 10",
-			sql:       "a BETWEEN 1 AND 10",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "between", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NOT BETWEEN: a NOT BETWEEN 1 AND 10",
-			sql:       "a NOT BETWEEN 1 AND 10",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// NOT BETWEEN should be converted to OR of two comparisons
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "or", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "BETWEEN with tuple: (a, b) BETWEEN (1, 2) AND (10, 20)",
-			sql:       "(a, b) BETWEEN (1, 2) AND (10, 20)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				// Tuple BETWEEN should be converted to AND of two comparisons
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "and", funcExpr.F.Func.ObjName)
-			},
-		},
+	testCases := []binderCase{
+		{name: "BETWEEN: a BETWEEN 1 AND 10", sql: "a BETWEEN 1 AND 10", check: wantOperator("between")},
+		{name: "NOT BETWEEN: a NOT BETWEEN 1 AND 10", sql: "a NOT BETWEEN 1 AND 10", check: wantOperator("or")},
+		{name: "BETWEEN with tuple: (a, b) BETWEEN (1, 2) AND (10, 20)", sql: "(a, b) BETWEEN (1, 2) AND (10, 20)", check: wantOperator("and")},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Parse SQL to get range condition
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select * from bind_select where "+tc.sql, 1)
-			if err != nil {
-				if tc.expectErr {
-					return
-				}
-				t.Fatalf("Failed to parse SQL: %v", err)
-			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
 
 			selectStmt := stmts[0].(*tree.Select)
 			whereClause := selectStmt.Select.(*tree.SelectClause).Where
@@ -5101,123 +4431,31 @@ func TestBaseBinder_bindRangeCond(t *testing.T) {
 			// Bind the range condition
 			expr, err := whereBinder.bindRangeCond(rangeCond, 0, false)
 
-			if tc.expectErr {
-				require.Error(t, err)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			}
+			tc.check(t, expr, err)
 		})
 	}
 }
 
 // TestBaseBinder_baseBindExpr tests baseBindExpr with various expression types
 func TestBaseBinder_baseBindExpr(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
-	testCases := []struct {
-		name      string
-		sql       string
-		expectErr bool
-		checkFunc func(t *testing.T, expr *plan.Expr, err error)
-	}{
-		{
-			name:      "ParenExpr: (a)",
-			sql:       "(a)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-			},
-		},
-		{
-			name:      "OrExpr: a OR b",
-			sql:       "a OR b",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "or", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "AndExpr: a AND b",
-			sql:       "a AND b",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "and", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "NotExpr: NOT a",
-			sql:       "NOT a",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "not", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "IsNullExpr: a IS NULL",
-			sql:       "a IS NULL",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "isnull", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "IsNotNullExpr: a IS NOT NULL",
-			sql:       "a IS NOT NULL",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				funcExpr, ok := expr.Expr.(*plan.Expr_F)
-				require.True(t, ok)
-				require.Equal(t, "isnotnull", funcExpr.F.Func.ObjName)
-			},
-		},
-		{
-			name:      "CastExpr: CAST(a AS INT)",
-			sql:       "CAST(a AS INT)",
-			expectErr: false,
-			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-			},
-		},
+	testCases := []binderCase{
+		{name: "ParenExpr: (a)", sql: "(a)", check: wantBoundExpr},
+		{name: "OrExpr: a OR b", sql: "a OR b", check: wantOperator("or")},
+		{name: "AndExpr: a AND b", sql: "a AND b", check: wantOperator("and")},
+		{name: "NotExpr: NOT a", sql: "NOT a", check: wantOperator("not")},
+		{name: "IsNullExpr: a IS NULL", sql: "a IS NULL", check: wantOperator("isnull")},
+		{name: "IsNotNullExpr: a IS NOT NULL", sql: "a IS NOT NULL", check: wantOperator("isnotnull")},
+		{name: "CastExpr: CAST(a AS INT)", sql: "CAST(a AS INT)", check: wantBoundExpr},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Parse SQL to get expression
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select "+tc.sql+" from bind_select", 1)
-			if err != nil {
-				if tc.expectErr {
-					return
-				}
-				t.Fatalf("Failed to parse SQL: %v", err)
-			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
 
 			selectStmt := stmts[0].(*tree.Select)
 			selectClause := selectStmt.Select.(*tree.SelectClause)
@@ -5228,21 +4466,14 @@ func TestBaseBinder_baseBindExpr(t *testing.T) {
 			// Bind the expression using baseBindExpr
 			expr, err := whereBinder.baseBindExpr(selectClause.Exprs[0].Expr, 0, false)
 
-			if tc.expectErr {
-				require.Error(t, err)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, expr)
-				if tc.checkFunc != nil {
-					tc.checkFunc(t, expr, err)
-				}
-			}
+			tc.check(t, expr, err)
 		})
 	}
 }
+
+// TestAppendGroupingSetOrderByProjectsOrdinalWithinVisibleLen verifies that a
+// positional ORDER BY reference within the visible select list passes through,
+// while a grouping key is tracked as a hidden column.
 
 // TestAppendGroupingSetOrderByProjectsOrdinalWithinVisibleLen verifies that a
 // positional ORDER BY reference within the visible select list passes through,
