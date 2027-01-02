@@ -232,9 +232,10 @@ func DistanceTransformHnsw(dist float64, origMetricType MetricType, metricType u
 // (index_base.hpp search path, distance.hpp / distance_c.cpp pairwise) before it reaches
 // Go. Within usearch only inner product differs — its IP metric is 1 - a·b against MO's
 // -a·b, so an untranslated score is exactly 1 too high; ordering stays correct, which is
-// why only a value comparison catches it. Cosine is deliberately not repaired here:
-// usearch's cosine score can be wrong for zero and subnormal vectors, and this function
-// has neither the vectors nor the candidate set needed to recompute a correct score;
+// why only a value comparison catches it. Finite cosine scores are bounded to [0,2]
+// to repair floating-point overshoot; NaN and infinities pass through so existing error
+// handling cannot be masked. This does not repair zero or subnormal vectors: this function
+// has neither the vectors nor the candidate set needed to recompute a correct score, and
 // hnsw/search.go rejects a zero or subnormal cosine query vector before the search.
 func DistanceTransformHnsw64(dist float64, origMetricType MetricType, metricType usearch.Metric) float64 {
 	if origMetricType == Metric_L2Distance && metricType == usearch.L2sq {
@@ -243,6 +244,9 @@ func DistanceTransformHnsw64(dist float64, origMetricType MetricType, metricType
 	}
 	if metricType == usearch.InnerProduct {
 		return dist - 1
+	}
+	if metricType == usearch.Cosine && !math.IsNaN(dist) && !math.IsInf(dist, 0) {
+		dist = min(max(dist, 0), 2)
 	}
 	return dist
 }

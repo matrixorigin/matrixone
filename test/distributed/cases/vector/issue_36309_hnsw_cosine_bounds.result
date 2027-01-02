@@ -1,0 +1,414 @@
+drop database if exists issue_36309_hnsw_cosine_bounds;
+create database issue_36309_hnsw_cosine_bounds;
+use issue_36309_hnsw_cosine_bounds;
+set experimental_hnsw_index=1;
+create table single_32(id bigint primary key,v vecf32(2));
+insert into single_32 values (1,normalize_l2(cast('[1,2]' as vecf32(2))));
+create index ix_32 using hnsw on single_32(v) op_type 'vector_cosine_ops';
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1;
+-- @regex("Vector Index Scan on ix_32 \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (single_32.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_32  𝄀
+                    Filter Cond: (single_32.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: single_32.id  𝄀
+              ->  Vector Index Scan on ix_32 [cosine_distance]  𝄀
+                    Vector Index: ix_32, Metric: cosine_distance, Candidate Limit: 1
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force';
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: cosine_distance(single_32.v, normalize_l2(cast([1,2] as vecf32(2)))) INTERNAL, #[0,2] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_32  𝄀
+                    Filter Cond: (single_32.v IS NOT NULL)
+select id,(d=0) as default_self_zero,(d>=0 and d<=2) as default_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u;
+➤ id[-5,64,0]  ¦  default_self_zero[-6,8,0]  ¦  default_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as default_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u where d>=0;
+➤ default_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as default_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u;
+➤ default_sqrt_zero[-6,8,0]  𝄀
+1
+select count(*) as default_equality_join from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u join single_32 t on u.id=t.id and u.d=cosine_distance(t.v,t.v);
+➤ default_equality_join[-5,64,0]  𝄀
+1
+select id,(d=0) as force_self_zero,(d>=0 and d<=2) as force_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force') u;
+➤ id[-5,64,0]  ¦  force_self_zero[-6,8,0]  ¦  force_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as force_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force') u where d>=0;
+➤ force_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as force_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force') u;
+➤ force_sqrt_zero[-6,8,0]  𝄀
+1
+alter table single_32 alter reindex ix_32 hnsw force_sync;
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1;
+-- @regex("Vector Index Scan on ix_32 \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (single_32.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_32  𝄀
+                    Filter Cond: (single_32.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: single_32.id  𝄀
+              ->  Vector Index Scan on ix_32 [cosine_distance]  𝄀
+                    Vector Index: ix_32, Metric: cosine_distance, Candidate Limit: 1
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force';
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: cosine_distance(single_32.v, normalize_l2(cast([1,2] as vecf32(2)))) INTERNAL, #[0,2] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_32  𝄀
+                    Filter Cond: (single_32.v IS NOT NULL)
+select id,(d=0) as default_self_zero,(d>=0 and d<=2) as default_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u;
+➤ id[-5,64,0]  ¦  default_self_zero[-6,8,0]  ¦  default_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as default_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u where d>=0;
+➤ default_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as default_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u;
+➤ default_sqrt_zero[-6,8,0]  𝄀
+1
+select count(*) as default_equality_join from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1) u join single_32 t on u.id=t.id and u.d=cosine_distance(t.v,t.v);
+➤ default_equality_join[-5,64,0]  𝄀
+1
+select id,(d=0) as force_self_zero,(d>=0 and d<=2) as force_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force') u;
+➤ id[-5,64,0]  ¦  force_self_zero[-6,8,0]  ¦  force_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as force_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force') u where d>=0;
+➤ force_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as force_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf32(2)))) as d from single_32 order by d limit 1 by rank with option 'mode=force') u;
+➤ force_sqrt_zero[-6,8,0]  𝄀
+1
+create table single_64(id bigint primary key,v vecf64(2));
+insert into single_64 values (1,normalize_l2(cast('[1,2]' as vecf64(2))));
+create index ix_64 using hnsw on single_64(v) op_type 'vector_cosine_ops';
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1;
+-- @regex("Vector Index Scan on ix_64 \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (single_64.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_64  𝄀
+                    Filter Cond: (single_64.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: single_64.id  𝄀
+              ->  Vector Index Scan on ix_64 [cosine_distance]  𝄀
+                    Vector Index: ix_64, Metric: cosine_distance, Candidate Limit: 1
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force';
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: cosine_distance(single_64.v, normalize_l2(cast([1,2] as vecf64(2)))) INTERNAL, #[0,2] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_64  𝄀
+                    Filter Cond: (single_64.v IS NOT NULL)
+select id,(d=0) as default_self_zero,(d>=0 and d<=2) as default_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u;
+➤ id[-5,64,0]  ¦  default_self_zero[-6,8,0]  ¦  default_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as default_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u where d>=0;
+➤ default_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as default_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u;
+➤ default_sqrt_zero[-6,8,0]  𝄀
+1
+select count(*) as default_equality_join from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u join single_64 t on u.id=t.id and u.d=cosine_distance(t.v,t.v);
+➤ default_equality_join[-5,64,0]  𝄀
+1
+select id,(d=0) as force_self_zero,(d>=0 and d<=2) as force_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force') u;
+➤ id[-5,64,0]  ¦  force_self_zero[-6,8,0]  ¦  force_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as force_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force') u where d>=0;
+➤ force_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as force_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force') u;
+➤ force_sqrt_zero[-6,8,0]  𝄀
+1
+alter table single_64 alter reindex ix_64 hnsw force_sync;
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1;
+-- @regex("Vector Index Scan on ix_64 \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (single_64.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_64  𝄀
+                    Filter Cond: (single_64.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: single_64.id  𝄀
+              ->  Vector Index Scan on ix_64 [cosine_distance]  𝄀
+                    Vector Index: ix_64, Metric: cosine_distance, Candidate Limit: 1
+explain select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force';
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: cosine_distance(single_64.v, normalize_l2(cast([1,2] as vecf64(2)))) INTERNAL, #[0,2] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.single_64  𝄀
+                    Filter Cond: (single_64.v IS NOT NULL)
+select id,(d=0) as default_self_zero,(d>=0 and d<=2) as default_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u;
+➤ id[-5,64,0]  ¦  default_self_zero[-6,8,0]  ¦  default_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as default_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u where d>=0;
+➤ default_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as default_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u;
+➤ default_sqrt_zero[-6,8,0]  𝄀
+1
+select count(*) as default_equality_join from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1) u join single_64 t on u.id=t.id and u.d=cosine_distance(t.v,t.v);
+➤ default_equality_join[-5,64,0]  𝄀
+1
+select id,(d=0) as force_self_zero,(d>=0 and d<=2) as force_in_domain from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force') u;
+➤ id[-5,64,0]  ¦  force_self_zero[-6,8,0]  ¦  force_in_domain[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+select count(*) as force_d_ge_0 from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force') u where d>=0;
+➤ force_d_ge_0[-5,64,0]  𝄀
+1
+select (sqrt(d)=0) as force_sqrt_zero from (select id,cosine_distance(v,normalize_l2(cast('[1,2]' as vecf64(2)))) as d from single_64 order by d limit 1 by rank with option 'mode=force') u;
+➤ force_sqrt_zero[-6,8,0]  𝄀
+1
+create table three_rows(id bigint primary key,v vecf32(2));
+insert into three_rows values (1,'[0.6891381,0.72463]'),(2,'[1,0]'),(3,'[0,1]');
+create index ix_three using hnsw on three_rows(v) op_type 'vector_cosine_ops';
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3;
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as default_n,sum(id) as default_id_sum,round(min(d),6) as default_min_d,round(max(d),6) as default_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1) u where d>=0;
+➤ default_n[-5,64,0]  ¦  default_id_sum[3,38,0]  ¦  default_min_d[8,53,31]  ¦  default_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as default_n,sum(id) as default_id_sum,round(min(d),6) as default_min_d,round(max(d),6) as default_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3) u where d>=0;
+➤ default_n[-5,64,0]  ¦  default_id_sum[3,38,0]  ¦  default_min_d[8,53,31]  ¦  default_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=auto';
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as auto_n,sum(id) as auto_id_sum,round(min(d),6) as auto_min_d,round(max(d),6) as auto_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=auto') u where d>=0;
+➤ auto_n[-5,64,0]  ¦  auto_id_sum[3,38,0]  ¦  auto_min_d[8,53,31]  ¦  auto_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as auto_n,sum(id) as auto_id_sum,round(min(d),6) as auto_min_d,round(max(d),6) as auto_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=auto') u where d>=0;
+➤ auto_n[-5,64,0]  ¦  auto_id_sum[3,38,0]  ¦  auto_min_d[8,53,31]  ¦  auto_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as pre_n,sum(id) as pre_id_sum,round(min(d),6) as pre_min_d,round(max(d),6) as pre_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=pre') u where d>=0;
+➤ pre_n[-5,64,0]  ¦  pre_id_sum[3,38,0]  ¦  pre_min_d[8,53,31]  ¦  pre_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as pre_n,sum(id) as pre_id_sum,round(min(d),6) as pre_min_d,round(max(d),6) as pre_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=pre') u where d>=0;
+➤ pre_n[-5,64,0]  ¦  pre_id_sum[3,38,0]  ¦  pre_min_d[8,53,31]  ¦  pre_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=iterative';
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as iterative_n,sum(id) as iterative_id_sum,round(min(d),6) as iterative_min_d,round(max(d),6) as iterative_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=iterative') u where d>=0;
+➤ iterative_n[-5,64,0]  ¦  iterative_id_sum[3,38,0]  ¦  iterative_min_d[8,53,31]  ¦  iterative_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as iterative_n,sum(id) as iterative_id_sum,round(min(d),6) as iterative_min_d,round(max(d),6) as iterative_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=iterative') u where d>=0;
+➤ iterative_n[-5,64,0]  ¦  iterative_id_sum[3,38,0]  ¦  iterative_min_d[8,53,31]  ¦  iterative_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=force';
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: cosine_distance(three_rows.v, cast([0.6891381,0.72463] as vecf32(2))) INTERNAL, #[0,2] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)
+select count(*) as force_n,sum(id) as force_id_sum,round(min(d),6) as force_min_d,round(max(d),6) as force_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=force') u where d>=0;
+➤ force_n[-5,64,0]  ¦  force_id_sum[3,38,0]  ¦  force_min_d[8,53,31]  ¦  force_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as force_n,sum(id) as force_id_sum,round(min(d),6) as force_min_d,round(max(d),6) as force_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=force') u where d>=0;
+➤ force_n[-5,64,0]  ¦  force_id_sum[3,38,0]  ¦  force_min_d[8,53,31]  ¦  force_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+alter table three_rows alter reindex ix_three hnsw force_sync;
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3;
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as default_n,sum(id) as default_id_sum,round(min(d),6) as default_min_d,round(max(d),6) as default_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1) u where d>=0;
+➤ default_n[-5,64,0]  ¦  default_id_sum[3,38,0]  ¦  default_min_d[8,53,31]  ¦  default_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as default_n,sum(id) as default_id_sum,round(min(d),6) as default_min_d,round(max(d),6) as default_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3) u where d>=0;
+➤ default_n[-5,64,0]  ¦  default_id_sum[3,38,0]  ¦  default_min_d[8,53,31]  ¦  default_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=auto';
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as auto_n,sum(id) as auto_id_sum,round(min(d),6) as auto_min_d,round(max(d),6) as auto_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=auto') u where d>=0;
+➤ auto_n[-5,64,0]  ¦  auto_id_sum[3,38,0]  ¦  auto_min_d[8,53,31]  ¦  auto_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as auto_n,sum(id) as auto_id_sum,round(min(d),6) as auto_min_d,round(max(d),6) as auto_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=auto') u where d>=0;
+➤ auto_n[-5,64,0]  ¦  auto_id_sum[3,38,0]  ¦  auto_min_d[8,53,31]  ¦  auto_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as pre_n,sum(id) as pre_id_sum,round(min(d),6) as pre_min_d,round(max(d),6) as pre_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=pre') u where d>=0;
+➤ pre_n[-5,64,0]  ¦  pre_id_sum[3,38,0]  ¦  pre_min_d[8,53,31]  ¦  pre_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as pre_n,sum(id) as pre_id_sum,round(min(d),6) as pre_min_d,round(max(d),6) as pre_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=pre') u where d>=0;
+➤ pre_n[-5,64,0]  ¦  pre_id_sum[3,38,0]  ¦  pre_min_d[8,53,31]  ¦  pre_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=iterative';
+-- @regex("Vector Index Scan on ix_three \[cosine_distance\]", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (three_rows.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: three_rows.id  𝄀
+              ->  Vector Index Scan on ix_three [cosine_distance]  𝄀
+                    Vector Index: ix_three, Metric: cosine_distance, Candidate Limit: 3
+select count(*) as iterative_n,sum(id) as iterative_id_sum,round(min(d),6) as iterative_min_d,round(max(d),6) as iterative_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=iterative') u where d>=0;
+➤ iterative_n[-5,64,0]  ¦  iterative_id_sum[3,38,0]  ¦  iterative_min_d[8,53,31]  ¦  iterative_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as iterative_n,sum(id) as iterative_id_sum,round(min(d),6) as iterative_min_d,round(max(d),6) as iterative_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=iterative') u where d>=0;
+➤ iterative_n[-5,64,0]  ¦  iterative_id_sum[3,38,0]  ¦  iterative_min_d[8,53,31]  ¦  iterative_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+explain select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=force';
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: cosine_distance(three_rows.v, cast([0.6891381,0.72463] as vecf32(2))) INTERNAL, #[0,2] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on issue_36309_hnsw_cosine_bounds.three_rows  𝄀
+                    Filter Cond: (three_rows.v IS NOT NULL)
+select count(*) as force_n,sum(id) as force_id_sum,round(min(d),6) as force_min_d,round(max(d),6) as force_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 1 by rank with option 'mode=force') u where d>=0;
+➤ force_n[-5,64,0]  ¦  force_id_sum[3,38,0]  ¦  force_min_d[8,53,31]  ¦  force_max_d[8,53,31]  𝄀
+1  ¦  1  ¦  0.0  ¦  0.0
+select count(*) as force_n,sum(id) as force_id_sum,round(min(d),6) as force_min_d,round(max(d),6) as force_max_d from (select id,cosine_distance(v,cast('[0.6891381,0.72463]' as vecf32(2))) as d from three_rows order by d limit 3 by rank with option 'mode=force') u where d>=0;
+➤ force_n[-5,64,0]  ¦  force_id_sum[3,38,0]  ¦  force_min_d[8,53,31]  ¦  force_max_d[8,53,31]  𝄀
+3  ¦  6  ¦  0.0  ¦  0.310862
+set experimental_hnsw_index=0;
+drop database issue_36309_hnsw_cosine_bounds;

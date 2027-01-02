@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,11 +73,97 @@ type HnswSearch[T types.ArrayElement] struct {
 	superseded bool
 }
 
+// hnswSearchResult keeps the model that produced each candidate. The heap still compares only
+// the embedded raw Distance; the owner is used only after the final top-k order is fixed.
+type hnswSearchResult[T types.ArrayElement] struct {
+	vectorindex.SearchResult
+	model *HnswModel[T]
+}
+
 func NewHnswSearch[T types.ArrayElement](idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig) *HnswSearch[T] {
 	nthread := vectorindex.GetConcurrency(tblcfg.ThreadsSearch)
 	s := &HnswSearch[T]{Idxcfg: idxcfg, Tblcfg: tblcfg, ThreadsSearch: nthread}
 	s.Cond = sync.NewCond(&s.Mutex)
 	return s
+}
+
+// hasExactFloat32CosineIdentity proves input identity only when both sides are float32 values
+// stored without narrowing. Equality of quantized or narrowed values cannot prove that the
+// original inputs were identical, and usearch Get exposes float32 rather than lossless float64.
+func (s *HnswSearch[T]) hasExactFloat32CosineIdentity(query []T, model *HnswModel[T], key int64) (bool, error) {
+	if s.Idxcfg.Usearch.Metric != usearch.Cosine {
+		return false, nil
+	}
+	q, ok := any(query).([]float32)
+	if !ok || model.Index.GetConfig().Quantization != usearch.F32 {
+		return false, nil
+	}
+	native, belongs := model.nativeKey(key)
+	if !belongs {
+		return false, nil
+	}
+	stored, err := model.Index.Get(usearch.Key(native), 1)
+	if err != nil {
+		return false, err
+	}
+	if len(stored) != len(q) {
+		return false, nil
+	}
+	for i := range q {
+		if math.Float32bits(stored[i]) != math.Float32bits(q[i]) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// transformHnswResults applies the selected float32 or wide-score metric transform and
+// exact-identity repair after the raw heap has fixed the selected candidates and their raw
+// order. Keeping this boundary separate also makes raw-score edge cases deterministic without
+// depending on a host kernel.
+func (s *HnswSearch[T]) transformHnswResults(
+	ctx context.Context,
+	query []T,
+	results []*hnswSearchResult[T],
+	origFuncName string,
+	transform func(float64, metric.MetricType, usearch.Metric) float64,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	origMetric := metric.DistFuncNameToMetricType[origFuncName]
+	reordered := false
+	for _, sr := range results {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		identical := false
+		// Nonfinite scores must reach the metric transform unchanged; an identity
+		// probe could otherwise rewrite them to a false exact zero.
+		if sr.Distance != 0 && !math.IsNaN(sr.Distance) && !math.IsInf(sr.Distance, 0) && s.Idxcfg.Usearch.Metric == usearch.Cosine {
+			var err error
+			identical, err = s.hasExactFloat32CosineIdentity(query, sr.model, sr.Id)
+			if err != nil {
+				return err
+			}
+			// The executor's child context is canceled on normal return, so use the
+			// request context here and stop before another identity read.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		sr.Distance = transform(sr.Distance, origMetric, s.Idxcfg.Usearch.Metric)
+		if identical && sr.Distance != 0 {
+			sr.Distance = 0
+			reordered = true
+		}
+	}
+	if reordered {
+		// Correcting an exact identity can move it across a raw-score near tie. Preserve the
+		// selected entries and stable raw order among ties, but publish nearest-first distances.
+		sort.SliceStable(results, func(i, j int) bool { return results[i].Distance < results[j].Distance })
+	}
+	return ctx.Err()
 }
 
 // acquire lock from a usearch threads
@@ -235,7 +322,10 @@ func (s *HnswSearch[T]) searchOnce(
 				}
 
 				for k := range keys {
-					heap.Push(&vectorindex.SearchResult{Id: int64(keys[k]), Distance: scores.at(k)})
+					heap.Push(&hnswSearchResult[T]{
+						SearchResult: vectorindex.SearchResult{Id: int64(keys[k]), Distance: scores.at(k)},
+						model:        subindex[j],
+					})
 				}
 			}
 			return
@@ -248,21 +338,33 @@ func (s *HnswSearch[T]) searchOnce(
 	// results. It is a max-heap: Pop returns the worst (largest distance) first, so fill the
 	// buffers back-to-front to produce ascending (nearest-first) order.
 	n := heap.Len()
-	reskeys := make([]int64, n)
-	origMetric := metric.DistFuncNameToMetricType[origFuncName]
+	results := make([]*hnswSearchResult[T], n)
 	transform := metric.DistanceTransformHnsw
 	if precision != floatScores {
 		transform = metric.DistanceTransformHnsw64
 	}
-	resdistances := make([]float64, n)
 	for i := n - 1; i >= 0; i-- {
 		srif := heap.Pop()
-		sr, ok := srif.(*vectorindex.SearchResult)
+		sr, ok := srif.(*hnswSearchResult[T])
 		if !ok {
 			return nil, nil, moerr.NewInternalError(sqlproc.GetContext(), "heap return key is not int64")
 		}
+		results[i] = sr
+	}
+	if cfg.Metric == usearch.Cosine {
+		if err := s.transformHnswResults(sqlproc.GetContext(), query, results, origFuncName, transform); err != nil {
+			return nil, nil, err
+		}
+	}
+	origMetric := metric.DistFuncNameToMetricType[origFuncName]
+	reskeys := make([]int64, n)
+	resdistances := make([]float64, n)
+	for i, sr := range results {
 		reskeys[i] = sr.Id
 		switch {
+		case cfg.Metric == usearch.Cosine:
+			// Cosine was projected once, with exact-identity repair, above.
+			resdistances[i] = sr.Distance
 		case floatIP:
 			// Keep -dot wide through the global top-k, then match scalar inner_product.
 			resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
@@ -277,6 +379,11 @@ func (s *HnswSearch[T]) searchOnce(
 	if _, f64 := any(query).([]float64); f64 && metric.HasFloat64DistanceOverflow[float64](resdistances) {
 		return nil, nil, moerr.NewInternalError(sqlproc.GetContext(),
 			"vector distance exceeds the float32 range the vector index computes in; a float64 vector of this magnitude is unsupported -- use a smaller-magnitude/normalized column or the exact scalar path")
+	}
+	if cfg.Metric == usearch.Cosine {
+		if err := sqlproc.GetContext().Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return reskeys, resdistances, nil
