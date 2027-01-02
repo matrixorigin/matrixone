@@ -50,9 +50,14 @@ func freeKeys(mp *mpool.MPool, keys []*vector.Vector) {
 	}
 }
 
-func fixedKeys[T types.FixedSizeT](t testing.TB, mp *mpool.MPool, oid types.T, values []T) *vector.Vector {
+func fixedKeys[T types.FixedSizeT](t testing.TB, mp *mpool.MPool, oid types.T, values []T) (key *vector.Vector) {
 	t.Helper()
 	v := vector.NewVec(oid.ToType(), mp)
+	defer func() {
+		if key == nil {
+			v.Free(mp)
+		}
+	}()
 	require.NoError(t, vector.AppendFixedList(v, values, nil, mp))
 	require.Equal(t, values, vector.MustFixedColWithTypeCheck[T](v))
 	return v
@@ -67,12 +72,17 @@ func randomNullableKeys(t testing.TB, ts []types.Type, n int, mp *mpool.MPool) [
 	return makeKeys(t, ts, true, n, mp, func(int) int { return rng.Int() })
 }
 
-func makeKeys(t testing.TB, ts []types.Type, nullable bool, n int, mp *mpool.MPool, value func(int) int) []*vector.Vector {
+func makeKeys(t testing.TB, ts []types.Type, nullable bool, n int, mp *mpool.MPool, value func(int) int) (keys []*vector.Vector) {
 	t.Helper()
-	vecs := make([]*vector.Vector, len(ts))
-	for i, typ := range ts {
+	vecs := make([]*vector.Vector, 0, len(ts))
+	defer func() {
+		if keys == nil {
+			freeKeys(mp, vecs)
+		}
+	}()
+	for _, typ := range ts {
 		v := generatedKey(t, mp, typ, n, value)
-		vecs[i] = v
+		vecs = append(vecs, v)
 		ns := v.GetNulls()
 		require.NoError(t, ns.InitWithSize(n, mp))
 		if nullable {

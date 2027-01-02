@@ -444,11 +444,11 @@ func TestIntHashMap_Iterator(t *testing.T) {
 		mp, err := NewIntHashMap(false, m)
 		require.NoError(t, err)
 		defer mp.Free()
-		vecs := []*vector.Vector{
-			fixedKeys(t, m, types.T_int32, []int32{-1, -1, -1, 2, 2, 2, 3, 3, 3, 4}),
-			fixedKeys(t, m, types.T_uint32, []uint32{1, 1, 1, 2, 2, 2, 3, 3, 3, 4}),
-		}
-		defer freeKeys(m, vecs)
+		signed := fixedKeys(t, m, types.T_int32, []int32{-1, -1, -1, 2, 2, 2, 3, 3, 3, 4})
+		defer signed.Free(m)
+		unsigned := fixedKeys(t, m, types.T_uint32, []uint32{1, 1, 1, 2, 2, 2, 3, 3, 3, 4})
+		defer unsigned.Free(m)
+		vecs := []*vector.Vector{signed, unsigned}
 		checkIterator(t, mp.NewIterator(), vecs, []uint64{1, 1, 1, 2, 2, 2, 3, 3, 3, 4})
 	})
 	char := []types.Type{types.New(types.T_char, 1, 0)}
