@@ -31,17 +31,12 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 				t.Run(typ.String(), func(t *testing.T) {
 					for _, count := range []int{0, 1, 255, 256} {
 						t.Run(fmt.Sprintf("rows-%d", count), func(t *testing.T) {
-							m := mpool.MustNewZero()
+							m := newKeyPool(t)
 							mp, err := NewIntHashMap(hasNull, m)
 							require.NoError(t, err)
 							defer mp.Free()
 
-							vecs := newVectorsWithNull([]types.Type{typ}, false, max(count, 1), m)
-							defer func() {
-								for _, vec := range vecs {
-									vec.Free(m)
-								}
-							}()
+							vecs := newVectors(t, []types.Type{typ}, true, max(count, 1), m)
 
 							itr := mp.NewIterator()
 							assertIntIteratorCapacity(t, itr, 0, hasNull)
@@ -93,7 +88,7 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 	})
 
 	t.Run("owner-change-adds-null-guard", func(t *testing.T) {
-		m := mpool.MustNewZero()
+		m := newKeyPool(t)
 		nonNullable, err := NewIntHashMap(false, m)
 		require.NoError(t, err)
 		defer nonNullable.Free()
@@ -101,13 +96,8 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 		require.NoError(t, err)
 		defer nullable.Free()
 
-		nonNullVecs := newVectors([]types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
-		nullVecs := newVectorsWithNull([]types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
-		defer func() {
-			for _, vec := range append(nonNullVecs, nullVecs...) {
-				vec.Free(m)
-			}
-		}()
+		nonNullVecs := newVectors(t, []types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
+		nullVecs := newVectors(t, []types.Type{types.T_int64.ToType()}, true, UnitLimit, m)
 
 		itr := nonNullable.NewIterator()
 		_, _, err = itr.Insert(0, UnitLimit, nonNullVecs)
@@ -244,25 +234,19 @@ func BenchmarkIntHashMapEncodeFlatFixed(b *testing.B) {
 	for _, typ := range []types.T{types.T_int32, types.T_int64} {
 		for _, mode := range []string{"flat", "null-outside-range", "composite"} {
 			b.Run(typ.String()+"/"+mode, func(b *testing.B) {
-				mp := mpool.MustNewZero()
+				mp := newKeyPool(b)
 				owner, err := NewIntHashMap(false, mp)
 				if err != nil {
 					b.Fatal(err)
 				}
-				b.Cleanup(func() {
-					owner.Free()
-					if mp.CurrNB() != 0 {
-						b.Fatalf("retained hash memory: %d", mp.CurrNB())
-					}
-				})
+				b.Cleanup(owner.Free)
 				vecType, columns := typ, 1
 				if mode == "composite" {
 					vecType, columns = types.T_int32, 2
 				}
 				vecs := make([]*vector.Vector, columns)
 				for i := range vecs {
-					vec := newVector(UnitLimit+1, vecType.ToType(), mp, false, nil)
-					b.Cleanup(func() { vec.Free(mp) })
+					vec := generatedKey(b, mp, vecType.ToType(), UnitLimit+1, rowNumber)
 					if mode == "null-outside-range" {
 						vec.GetNulls().Add(UnitLimit)
 					}
@@ -286,15 +270,14 @@ func BenchmarkIntHashMapEncodeFlatFixed(b *testing.B) {
 func BenchmarkIntHashMapIteratorFirstInsert(b *testing.B) {
 	for _, count := range []int{1, 255, 256} {
 		b.Run(fmt.Sprintf("rows-%d", count), func(b *testing.B) {
-			m := mpool.MustNewZero()
+			m := newKeyPool(b)
 			mp, err := NewIntHashMap(false, m)
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer mp.Free()
 
-			vec := newVector(count, types.T_int64.ToType(), m, false, nil)
-			defer vec.Free(m)
+			vec := generatedKey(b, m, types.T_int64.ToType(), count, rowNumber)
 			vecs := []*vector.Vector{vec}
 
 			b.ReportAllocs()
