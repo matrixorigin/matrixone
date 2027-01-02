@@ -4569,3 +4569,64 @@ func TestDedupDiagnosticExpressionsRemoteRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, restored.(*dedupjoin.DedupJoin).DedupKeyExprs)
 }
+
+func TestRemoteBatchTerminalBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fragment []byte
+		fail     bool
+	}{
+		{"unsequenced", nil, false},
+		{"partial", []byte("partial"), false},
+		{"remote failure", []byte("partial"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &messageSenderOnClient{ctx: context.Background(), receiveCh: make(chan morpc.Message, 2), expectedEnd: pipeline.Method_PipelineMessage}
+			fragment := &pipeline.Message{Sid: pipeline.Status_WaitingNext, Data: tc.fragment}
+			if tc.fragment != nil {
+				fragment.BatchSequence = 1
+			}
+			sender.receiveCh <- fragment
+			end := &pipeline.Message{Cmd: pipeline.Method_PipelineMessage, Sid: pipeline.Status_MessageEnd, Analyse: []byte("{}"), AcceptedTeardownMode: pipeline.StreamTeardownMode_FinishAck}
+			if tc.fail {
+				end.SetMoError(sender.ctx, moerr.NewInternalErrorNoCtx("source stopped"))
+			}
+			sender.receiveCh <- end
+			bat, over, err := sender.receiveBatch()
+			require.Nil(t, bat)
+			require.False(t, over)
+			require.True(t, sender.safeToClose)
+			require.False(t, sender.reuseEligible)
+			require.Zero(t, sender.pendingBatchAck)
+			if tc.fail {
+				require.ErrorContains(t, err, "source stopped")
+			} else {
+				require.ErrorContains(t, err, "incomplete batch")
+				require.False(t, sender.terminalSeen)
+			}
+		})
+	}
+}
+
+func TestRemoteBatchCompleteBeforeTerminal(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sender := &messageSenderOnClient{ctx: context.Background(), mp: mp, streamSender: &fakeStreamSender{}, receiveCh: make(chan morpc.Message, 3), expectedEnd: pipeline.Method_PipelineMessage}
+	data, err := batch.EmptyForConstFoldBatch.MarshalBinary()
+	require.NoError(t, err)
+	sender.receiveCh <- &pipeline.Message{Sid: pipeline.Status_WaitingNext, Data: data[:1:1], BatchSequence: 5}
+	sender.receiveCh <- &pipeline.Message{Sid: pipeline.Status_Last, Data: data[1:], BatchSequence: 5}
+	sender.receiveCh <- &pipeline.Message{Cmd: pipeline.Method_PipelineMessage, Sid: pipeline.Status_MessageEnd, Analyse: []byte("{}"), AcceptedTeardownMode: pipeline.StreamTeardownMode_FinishAck}
+	bat, over, err := sender.receiveBatch()
+	require.NoError(t, err)
+	require.False(t, over)
+	require.NotNil(t, bat)
+	defer bat.Clean(mp)
+	require.Equal(t, 1, bat.RowCount())
+	require.Equal(t, uint64(5), sender.pendingBatchAck)
+	require.NoError(t, sender.acknowledgeRemoteBatch())
+	_, over, err = sender.receiveBatch()
+	require.NoError(t, err)
+	require.True(t, over)
+	require.True(t, sender.reuseEligible)
+}
