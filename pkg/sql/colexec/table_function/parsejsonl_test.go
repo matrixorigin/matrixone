@@ -152,7 +152,7 @@ func jsonlCell(vec *vector.Vector, r int) string {
 }
 
 func newJsonlProc(t testing.TB) *process.Process {
-	return testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	return testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 }
 
 func TestParseJsonlArray(t *testing.T) {
