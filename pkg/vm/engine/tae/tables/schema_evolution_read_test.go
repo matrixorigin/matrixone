@@ -15,6 +15,7 @@
 package tables
 
 import (
+	"context"
 	"testing"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
@@ -529,22 +530,21 @@ func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 	}
 }
 
-func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
-	_, schema := evolutionSchemas(t)
+func persistedOracleNode(t *testing.T, schema *catalog.Schema, tableID uint64) (*persistedNode, *mpool.MPool) {
+	t.Helper()
 	ctx := t.Context()
 	fs, err := fileservice.NewLocalFS(ctx, "oracle", t.TempDir(), fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
-	defer fs.Close(ctx)
+	t.Cleanup(func() { fs.Close(ctx) })
 	mp := mpool.MustNewZero()
-	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) })
 	rt := dbutils.NewRuntime(dbutils.WithRuntimeObjectFS(fs), dbutils.WithRuntimeTransientPool(
 		vector.NewVectorPool("oracle", 0, vector.WithMPool(mp))))
 	cat := catalog.MockCatalog(nil)
-	defer cat.Close()
+	t.Cleanup(func() { require.NoError(t, cat.Close()) })
 	db, err := cat.CreateDBEntry("db", "", "", nil)
 	require.NoError(t, err)
-	tbl, err := db.CreateTableEntry(schema, nil, nil)
-	require.NoError(t, err)
+	tbl := catalog.NewTableEntryWithTableId(db, schema, nil, nil, tableID)
 	input := batch.NewWithSize(1)
 	input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 	defer input.Clean(mp)
@@ -552,6 +552,13 @@ func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
 	input.SetRowCount(1)
 	writer := ioutil.ConstructWriter(0, []uint16{0}, -1, false, false, fs)
 	_, err = writer.WriteBatch(input)
+	require.NoError(t, err)
+	second := batch.NewWithSize(1)
+	second.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	defer second.Clean(mp)
+	require.NoError(t, vector.AppendFixed(second.Vecs[0], int64(2), false, mp))
+	second.SetRowCount(1)
+	_, err = writer.WriteBatch(second)
 	require.NoError(t, err)
 	_, _, err = writer.Sync(ctx)
 	require.NoError(t, err)
@@ -561,6 +568,13 @@ func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
 	base := &baseObject{rt: rt}
 	base.meta.Store(obj)
 	node := newPersistedNode(base)
+	return node, mp
+}
+
+func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
+	_, schema := evolutionSchemas(t)
+	node, mp := persistedOracleNode(t, schema, 1000)
+	ctx := t.Context()
 	for _, mode := range []struct {
 		name     string
 		borrowed bool
@@ -576,6 +590,49 @@ func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
 			require.Equal(t, 1, out.Length())
 			require.Equal(t, int64(1), out.Vecs[0].GetValue(0))
 			require.True(t, out.Vecs[1].IsNull(0))
+		})
+	}
+}
+
+func TestPersistedLogicalIDProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tableID uint64
+		key     string
+	}{
+		{"user", 1000, "id"},
+		{"user with rel_id", 1000, pkgcatalog.SystemRelAttr_ID},
+		{"legacy mo_tables", pkgcatalog.MO_TABLES_ID, pkgcatalog.SystemRelAttr_ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := catalog.NewEmptySchema("oracle")
+			require.NoError(t, schema.AppendCol(tc.key, types.T_int64.ToType()))
+			require.NoError(t, schema.AppendCol(pkgcatalog.SystemRelAttr_LogicalID, types.T_int64.ToType()))
+			require.NoError(t, schema.Finalize(false))
+			node, mp := persistedOracleNode(t, schema, tc.tableID)
+			for _, cols := range [][]int{{1}, {1, 0}, {0, 1}} {
+				for _, ctx := range []context.Context{t.Context(), WithScanNoCopy(t.Context()), withScanBorrow(t.Context())} {
+					func() {
+						var out *batch.BatchWithDeletes
+						defer func() {
+							if out != nil {
+								out.Close()
+							}
+						}()
+						for block := range 2 {
+							require.NoError(t, node.Scan(ctx, &out, nil, schema, uint16(block), cols, mp))
+							require.Equal(t, block+1, out.Length())
+							for i, col := range cols {
+								if col == 1 && tc.tableID != pkgcatalog.MO_TABLES_ID {
+									require.True(t, out.Vecs[i].IsNull(uint64(block)))
+								} else {
+									require.Equal(t, int64(block+1), out.Vecs[i].GetValue(block))
+								}
+							}
+						}
+					}()
+				}
+			}
 		})
 	}
 }
