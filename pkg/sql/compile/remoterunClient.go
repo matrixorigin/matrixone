@@ -811,11 +811,11 @@ func (sender *messageSenderOnClient) markReceiveClosed() {
 	sender.reuseEligible = false
 }
 
-func (sender *messageSenderOnClient) markTerminal(message *pipeline.Message, successful, valid bool) {
+func (sender *messageSenderOnClient) markTerminal(message *pipeline.Message, successful bool) {
 	sender.stateMu.Lock()
 	defer sender.stateMu.Unlock()
 	sender.safeToClose = true
-	sender.reuseEligible = successful && valid && message.GetCmd() == sender.expectedEnd &&
+	sender.reuseEligible = successful && message.GetCmd() == sender.expectedEnd &&
 		message.GetAcceptedTeardownMode() == pipeline.StreamTeardownMode_FinishAck
 }
 
@@ -825,16 +825,13 @@ func (sender *messageSenderOnClient) markTerminal(message *pipeline.Message, suc
 func (sender *messageSenderOnClient) finishRemoteTerminal(message *pipeline.Message) error {
 	analysisErr := sender.dealRemoteTerminalWithResult(message.GetAnalyse(), len(message.GetErr()) == 0 && (sender.ctx == nil || sender.ctx.Err() == nil || context.Cause(sender.ctx) == process.ErrPipelineStopped))
 	var remoteErr error
-	valid := analysisErr == nil
 	if data := message.GetErr(); len(data) > 0 {
 		decoded := new(moerr.Error)
-		if remoteErr = decoded.UnmarshalBinary(data); remoteErr != nil {
-			valid = false
-		} else {
+		if remoteErr = decoded.UnmarshalBinary(data); remoteErr == nil {
 			remoteErr = decoded
 		}
 	}
-	sender.markTerminal(message, remoteErr == nil && valid, valid)
+	sender.markTerminal(message, remoteErr == nil && analysisErr == nil)
 	if remoteErr != nil {
 		return process.MarkPipelineFailure(remoteErr)
 	}
@@ -860,6 +857,7 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 	var m *pipeline.Message
 	var dataBuffer []byte
 	var batchSequence uint64
+	var fragmented bool
 
 	for {
 		val, err = sender.receiveMessage()
@@ -874,6 +872,16 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 		}
 
 		m = val.(*pipeline.Message)
+		if m.IsEndMessage() || len(m.GetErr()) > 0 {
+			// A remote failure can interrupt a batch. Success requires a Last
+			// fragment, even when the preceding WaitingNext carried no bytes.
+			if fragmented && len(m.GetErr()) == 0 {
+				sender.markTerminal(m, false)
+				return nil, false, moerr.NewInvalidStateNoCtx("remote stream ended with an incomplete batch")
+			}
+			err = sender.finishRemoteTerminal(m)
+			return nil, err == nil, err
+		}
 		if sequence := m.GetBatchSequence(); sequence != 0 {
 			if batchSequence != 0 && batchSequence != sequence {
 				return nil, false, moerr.NewInvalidStateNoCtxf(
@@ -881,10 +889,6 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 					batchSequence, sequence)
 			}
 			batchSequence = sequence
-		}
-		if m.IsEndMessage() || len(m.GetErr()) > 0 {
-			err = sender.finishRemoteTerminal(m)
-			return nil, err == nil, err
 		}
 
 		if dataBuffer == nil {
@@ -894,15 +898,11 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 		}
 
 		if m.WaitingNextToMerge() {
+			fragmented = true
 			continue
 		}
 
 		bat, err = decodeBatch(sender.mp, dataBuffer)
-		/* 		bat := batch.NewWithSize(0)
-		   		if err := bat.UnmarshalBinary(dataBuffer); err != nil {
-		   			bat.Clean(sender.mp)
-		   			return bat, false, err
-		   		} */
 		if err == nil {
 			if sender.pendingBatchAck != 0 {
 				bat.Clean(sender.mp)
