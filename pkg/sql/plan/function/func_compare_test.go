@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -28,6 +29,82 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFloatArrayComparisonSignedZero(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	neg := math.Copysign(0, -1)
+	for _, inputs := range [][]FunctionTestInput{
+		{inputColumn(types.T_array_float32, [][]float32{{float32(neg), 1}, {0, 1}, {1}, {0}}, 3),
+			inputColumn(types.T_array_float32, [][]float32{{0, 1}, {float32(neg), 1}, {2}, {0}})},
+		{inputColumn(types.T_array_float64, [][]float64{{neg, 1}, {0, 1}, {1}, {0}}, 3),
+			inputColumn(types.T_array_float64, [][]float64{{0, 1}, {neg, 1}, {2}, {0}})},
+		{inputColumn(types.T_array_float64, [][]float64{{neg, 1, 2}, {0, 1, 2}, {1}, {0}}, 3),
+			inputColumn(types.T_array_float64, [][]float64{{0, 1, 2}, {neg, 1, 2}, {2}, {0}})},
+	} {
+		for _, tc := range []struct {
+			op          fEvalFn
+			equal, less bool
+		}{
+			{equalFn, true, false}, {notEqualFn, false, true},
+			{lessThanFn, false, true}, {lessEqualFn, true, true},
+			{greatThanFn, false, false}, {greatEqualFn, true, false},
+		} {
+			want := wantColumn(types.T_bool, []bool{tc.equal, tc.equal, tc.less, false}, 3)
+			requireFunction(t, proc, tc.op, want, inputs...)
+		}
+		requireFunction(t, proc, nullSafeEqualFn, wantColumn(types.T_bool, []bool{true, true, false, false}), inputs...)
+	}
+}
+
+func testInlineFloatEquality[T float32 | float64](t *testing.T, oid types.T, maxDim int) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	neg := T(math.Copysign(0, -1))
+	for dim := 1; dim <= maxDim; dim++ {
+		zero := make([]T, dim)
+		left, right := [][]T{zero}, [][]T{zero}
+		want := []bool{true}
+		for i := range zero {
+			signed := make([]T, dim)
+			signed[i] = neg
+			pos, minus := make([]T, dim), make([]T, dim)
+			pos[i], minus[i] = 1, -1
+			left = append(left, signed, pos, zero)
+			right = append(right, zero, minus, pos)
+			want = append(want, true, false, false)
+		}
+		a, b := inputColumn(oid, left), inputColumn(oid, right)
+		expected := wantColumn(types.T_bool, want)
+		requireFunction(t, proc, equalFn, expected, a, b)
+		c := NewFunctionTestCase(proc, []FunctionTestInput{a, b}, expected, equalFn).WithSelectList(&FunctionSelectList{})
+		ok, why := c.RunAndFree()
+		require.True(t, ok, why)
+		values := inputColumn(oid, [][]T{left[1], right[2], zero}, 2)
+		// Only row zero of a broadcast constant contributes to its NULL state.
+		constant := constColumn(oid, [][]T{zero, zero}, 1)
+		expect := wantColumn(types.T_bool, []bool{true, false, false}, 2)
+		requireFunction(t, proc, equalFn, expect, values, constant)
+		requireFunction(t, proc, equalFn, expect, constant, values)
+	}
+}
+
+func TestInlineFloatArrayEquality(t *testing.T) {
+	testInlineFloatEquality[float32](t, types.T_array_float32, types.VarlenaInlineSize/4)
+	testInlineFloatEquality[float64](t, types.T_array_float64, types.VarlenaInlineSize/8)
+}
+
+func TestBitNotEqual(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	requireFunction(t, proc, notEqualFn, wantColumn(types.T_bool, []bool{false, true, false}, 2),
+		inputColumn(types.T_bit, []uint64{0, math.MaxUint64, 1}, 2),
+		inputColumn(types.T_bit, []uint64{0, 1, 0}))
+}
 
 func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 	proc := testutil.NewProcess(t)
