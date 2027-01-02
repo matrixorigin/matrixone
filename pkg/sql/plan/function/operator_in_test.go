@@ -17,6 +17,7 @@ package function
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -193,6 +194,7 @@ func TestMembershipPlanSlots(t *testing.T) {
 
 func TestMembershipExecutorsKeepSeparateLists(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	for _, tc := range []struct {
 		slot                 int32
