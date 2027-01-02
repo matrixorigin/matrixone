@@ -357,15 +357,13 @@ func buildTableExistenceMap(snapshotMeta *logtail.SnapshotMeta, checkpointCli ch
 	for ; it.Valid(); it.Next() {
 		db := it.Get().GetPayload()
 
-		itTable := db.MakeTableIt(true)
-		for itTable.Valid() {
+		for itTable := db.MakeTableIt(true); itTable.Valid(); itTable.Next() {
 			table := itTable.Get().GetPayload()
-			drop := table.GetDeleteAtLocked()
-			if drop.IsEmpty() {
-				tableID := table.GetID()
-				tableExistenceMap[tableID] = true
+			id := table.GetID()
+			// A pending DROP can roll back. Keep the table protected until commit.
+			if !tableExistenceMap[id] && !table.HasDropCommitted() {
+				tableExistenceMap[id] = true
 			}
-			itTable.Next()
 		}
 	}
 

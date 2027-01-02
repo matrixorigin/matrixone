@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1146,12 +1147,86 @@ func TestCheckpointRecoveryAfterPrefixGC(t *testing.T) {
 	require.True(t, gc)
 	require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1040))
 	require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1030))
-	row := droppedPITRObject(t, mp, 1030, 31, 38)
+	row := gcObjectRow(t, mp, 1030, 31, 38)
 	defer row.Clean(mp)
 	checkPITRReclaimBoundary(t, c, rebuilt, row, mp)
 }
 
-func droppedPITRObject(t *testing.T, mp *mpool.MPool, tid uint64, create, drop int64) *batch.Batch {
+func TestGCFineFilterRequiresCommittedTableDrop(t *testing.T) {
+	runner := &compactedScanRunner{}
+	cat := runner.GetCatalog()
+	defer cat.Close()
+	db, err := cat.CreateDBEntry("gc_drop", "", "", nil)
+	require.NoError(t, err)
+	create := txnbase.MockTxnReaderWithStartTS(types.BuildTS(1, 0))
+	table, err := db.CreateTableEntry(catalog.MockSchema(2, 0), create, nil)
+	require.NoError(t, err)
+	require.NoError(t, create.SetCommitTS(types.BuildTS(2, 0)))
+	require.NoError(t, table.ApplyCommit(create.GetID()))
+
+	// The catalog is the only protection for this object: neither snapshot
+	// metadata nor an object-level deletion record is present.
+	mp := common.DebugAllocator
+	tid := table.GetID()
+	row := gcObjectRow(t, mp, tid, 3, 0)
+	defer row.Clean(mp)
+	stats := objectio.ObjectStats(row.Vecs[0].GetRawBytesAt(0))
+	candidates := map[string]map[uint64]*ObjectEntry{
+		stats.ObjectName().UnsafeString(): {
+			tid: {stats: &stats, table: tid, createTS: types.BuildTS(3, 0)},
+		},
+	}
+	horizon := types.BuildTS(10, 0)
+	canReclaim := func() (bool, error) {
+		filter, err := MakeSnapshotAndPitrFineFilter(
+			&horizon, logtail.NewSnapshotInfo(), logtail.NewPitrInfo(),
+			logtail.NewSnapshotMeta(), candidates, nil, runner,
+		)
+		if err != nil {
+			return false, err
+		}
+		var reclaim bitmap.Bitmap
+		reclaim.InitWithSize(1)
+		err = filter(t.Context(), &reclaim, row, mp)
+		return reclaim.Contains(0), err
+	}
+	checkReclaim := func(want bool, phase string) {
+		t.Helper()
+		got, err := canReclaim()
+		require.NoError(t, err, phase)
+		require.Equal(t, want, got, phase)
+	}
+
+	// GC can observe either side of publishing the intent. Neither permits reclamation.
+	deadline := time.After(10 * time.Second)
+	done := make(chan error, 1)
+	go func() {
+		drop := txnbase.MockTxnReaderWithStartTS(types.BuildTS(4, 0))
+		_, _, err := db.DropTableEntryByID(tid, drop)
+		done <- err
+	}()
+	duringDrop, filterErr := canReclaim()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-deadline:
+		t.Fatal("timed out waiting for concurrent DROP")
+	}
+	require.NoError(t, filterErr)
+	require.False(t, duringDrop)
+	checkReclaim(false, "uncommitted drop")
+	require.NoError(t, table.PrepareRollback())
+	checkReclaim(false, "rolled back drop")
+
+	drop := txnbase.MockTxnReaderWithStartTS(types.BuildTS(5, 0))
+	_, _, err = db.DropTableEntryByID(tid, drop)
+	require.NoError(t, err)
+	require.NoError(t, drop.SetCommitTS(types.BuildTS(6, 0)))
+	require.NoError(t, table.ApplyCommit(drop.GetID()))
+	checkReclaim(true, "committed drop")
+}
+
+func gcObjectRow(t *testing.T, mp *mpool.MPool, tid uint64, create, drop int64) *batch.Batch {
 	t.Helper()
 	row := NewObjectTableBatch()
 	id := objectio.NewObjectid()
@@ -1229,7 +1304,7 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 				runner.global.SetLocation(last.GetLocation(), last.GetLocation())
 				runner.entries = runner.entries[1:]
 			}
-			row := droppedPITRObject(t, mp, 1030, 31, 38)
+			row := gcObjectRow(t, mp, 1030, 31, 38)
 			defer row.Clean(mp)
 			writer := ioutil.ConstructWriter(ObjectTableVersion, ObjectTableSeqnums, ObjectTablePrimaryKeyIdx, true, false, fs)
 			_, err = writer.WriteBatch(row)
@@ -1328,7 +1403,7 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			if tc.flushed {
 				meta := c.mutation.snapshotMeta
 				for _, tid := range []uint64{1010, 1020} {
-					historical := droppedPITRObject(t, mp, tid, 11, 28)
+					historical := gcObjectRow(t, mp, tid, 11, 28)
 					defer historical.Clean(mp)
 					checkPITRReclaimBoundary(t, c, runner, historical, mp)
 				}
@@ -1797,7 +1872,7 @@ func checkCatalogReplacement(t *testing.T, fs fileservice.FileService, mp *mpool
 		global:    checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(40, 1), checkpoint.ET_Global)}
 	runner.compacted.SetLocation(first.GetLocation(), first.GetLocation())
 	runner.global.SetLocation(last.GetLocation(), last.GetLocation())
-	row := droppedPITRObject(t, mp, tid, 31, 38)
+	row := gcObjectRow(t, mp, tid, 31, 38)
 	defer row.Clean(mp)
 	writer := ioutil.ConstructWriter(ObjectTableVersion, ObjectTableSeqnums, ObjectTablePrimaryKeyIdx, true, false, fs)
 	_, err := writer.WriteBatch(row)
