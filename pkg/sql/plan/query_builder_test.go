@@ -3547,13 +3547,24 @@ func TestQueryBuilder_bindTimeWindowRejectsUnsupportedUnitsBeforeCompile(t *test
 	}
 }
 
-func TestQueryBuilder_bindTimeWindowRejectsNonPositiveValuesBeforeCompile(t *testing.T) {
+func TestQueryBuilder_bindTimeWindowRejectsInvalidValuesBeforeCompile(t *testing.T) {
 	tests := []struct {
 		name          string
 		intervalValue int64
 		slidingValue  *int64
 		errorContains string
 	}{
+		{
+			name:          "interval overflows microseconds",
+			intervalValue: 153722867281,
+			errorContains: "invalid argument interval, bad value 153722867281",
+		},
+		{
+			name:          "sliding overflows microseconds",
+			intervalValue: 5,
+			slidingValue:  ptrTo[int64](153722867281),
+			errorContains: "invalid argument interval, bad value 153722867281",
+		},
 		{
 			name:          "zero interval",
 			intervalValue: 0,
@@ -3614,6 +3625,20 @@ func TestQueryBuilder_bindTimeWindowRejectsNonPositiveValuesBeforeCompile(t *tes
 	}
 }
 
+func TestTimeWindowProjectedBoundaryNullability(t *testing.T) {
+	mock := newTestOptimizer(t)
+	mockTimeWindowScaleTable(t, mock, types.T_datetime.ToType())
+	logicPlan := mustPlan(t, mock, "select * from ("+
+		"select _wstart, _wend, max(v) as peak, _wend as repeated_end from tw_scale "+
+		"interval(ts, 106751991, day) sliding(500000, day) limit 3) w order by _wstart")
+	query := logicPlan.GetQuery()
+	root := query.Nodes[query.Steps[0]]
+	require.Len(t, root.ProjectList, 4)
+	require.True(t, root.ProjectList[0].Typ.NotNullable)
+	require.False(t, root.ProjectList[1].Typ.NotNullable)
+	require.False(t, root.ProjectList[3].Typ.NotNullable)
+}
+
 func TestQueryBuilderTimeWindowMicrosecondBoundaryTypes(t *testing.T) {
 	tests := []struct {
 		name string
@@ -3640,6 +3665,8 @@ func TestQueryBuilderTimeWindowMicrosecondBoundaryTypes(t *testing.T) {
 			require.Equal(t, plan.Node_PROJECT, root.NodeType)
 			require.GreaterOrEqual(t, len(root.ProjectList), 2)
 
+			require.Equal(t, tt.typ.Oid == types.T_datetime, root.ProjectList[0].Typ.NotNullable)
+			require.False(t, root.ProjectList[1].Typ.NotNullable)
 			require.Equal(t, int32(tt.typ.Oid), root.ProjectList[0].Typ.Id)
 			require.Equal(t, int32(6), root.ProjectList[0].Typ.Scale)
 			require.Equal(t, int32(6), root.ProjectList[0].Typ.Width)
@@ -3908,7 +3935,7 @@ func TestInferGapFillBoundsAcceptsReversedHalfOpenEdges(t *testing.T) {
 }
 
 func TestValidateTimeWindowIntervalUnitRejectsInvalidUnit(t *testing.T) {
-	err := validateTimeWindowIntervalUnit(context.Background(), "century")
+	err := validateTimeWindowInterval(context.Background(), "century", nil, timeWindowIntervalMustBePositive)
 	require.ErrorContains(t, err, "invalid interval type 'century'")
 }
 

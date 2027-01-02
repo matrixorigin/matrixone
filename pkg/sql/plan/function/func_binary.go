@@ -2101,7 +2101,7 @@ func calendarArithmeticTimestamp(dt types.Datetime, loc *time.Location) (types.T
 func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	diff, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
 	unit, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
-	num, err := getIntervalNum(diff, unit, proc)
+	num, err := TimeWindowIntervalMicros(diff, types.IntervalType(unit))
 	if err != nil {
 		return err
 	}
@@ -2138,7 +2138,7 @@ func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 func TruncateTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	diff, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
 	unit, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
-	num, err := getIntervalNum(diff, unit, proc)
+	num, err := TimeWindowIntervalMicros(diff, types.IntervalType(unit))
 	if err != nil {
 		return err
 	}
@@ -2214,8 +2214,8 @@ func NormalizeTimestampWindowStart(value types.Timestamp, interval int64, loc *t
 // boundary that falls inside a spring-forward gap is canonicalized to the
 // first valid instant after the gap.
 func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
-	if value == types.ZeroTimestamp {
-		return types.ZeroTimestamp
+	if value == types.ZeroTimestamp || value == math.MaxInt64 {
+		return value
 	}
 	civilValue := value.ToDatetime(loc)
 	baseCivil := civilValue
@@ -2230,22 +2230,21 @@ func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *
 			gapAdjusted = true
 		}
 	}
-	civil := baseCivil + types.Datetime(interval)
-	resolve := func(candidateCivil types.Datetime) types.Timestamp {
-		boundary := candidateCivil.ToTimestamp(loc)
-		roundTrip := boundary.ToDatetime(loc)
-		if roundTrip < candidateCivil {
-			boundary += types.Timestamp(candidateCivil - roundTrip)
-		}
-		return boundary
+	// Add on the civil grid, since the UTC offset can change. Preserve
+	// out-of-domain instants for cursor ordering until result projection.
+	// Only an arithmetic overflow saturates the forward cursor.
+	target, ok := safeTimestampWindowSum(int64(baseCivil), interval)
+	if !ok {
+		return math.MaxInt64
 	}
-	boundary := resolve(civil)
+	civil := types.Datetime(target)
+	boundary := resolveTimestampWindowBoundary(civil, loc)
 	if gapAdjusted && boundary <= value {
 		// A one-hour interval can map both the nonexistent and the first
 		// valid civil labels to the same instant. Skip the duplicate label.
 		if nextCivil, ok := safeTimestampWindowSum(int64(civil), interval); ok {
 			civil = types.Datetime(nextCivil)
-			boundary = resolve(civil)
+			boundary = resolveTimestampWindowBoundary(civil, loc)
 		}
 	}
 	// A repeated civil hour contains two distinct aligned instants.  Resolving
@@ -2255,12 +2254,10 @@ func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *
 	// the fold occurrence in the same grid sequence while retaining civil-day
 	// behavior across ordinary DST transitions.
 	if interval != 0 {
-		candidateRaw := int64(value)
-		if (interval > 0 && candidateRaw <= math.MaxInt64-interval) ||
-			(interval < 0 && candidateRaw >= math.MinInt64-interval) {
-			candidate := types.Timestamp(candidateRaw + interval)
+		if raw, ok := safeTimestampWindowSum(int64(value), interval); ok {
+			candidate := types.Timestamp(raw)
 			candidateCivil := candidate.ToDatetime(loc)
-			sourceCivil := value.ToDatetime(loc)
+			sourceCivil := civilValue
 			grid := interval
 			if grid < 0 {
 				grid = -grid
@@ -2609,7 +2606,17 @@ func TimestampWindowBoundarySteps(start, end types.Timestamp, interval int64, lo
 }
 
 func resolveTimestampWindowBoundary(value types.Datetime, loc *time.Location) types.Timestamp {
-	boundary := value.ToTimestamp(loc)
+	if value == types.ZeroDatetime {
+		return types.ZeroTimestamp
+	}
+	// A negative UTC offset can overflow the year-1 epoch even if the
+	// civil sum fits. Resolve in Unix microseconds before rebasing.
+	instant := value.ConvertToGoTime(loc)
+	raw, ok := safeTimestampWindowSum(instant.UnixMicro(), int64(types.UnixToTimestamp(0)))
+	if !ok {
+		return math.MaxInt64
+	}
+	boundary := types.Timestamp(raw)
 	roundTrip := boundary.ToDatetime(loc)
 	if roundTrip < value {
 		boundary += types.Timestamp(value - roundTrip)
@@ -2637,40 +2644,41 @@ func safeTimestampWindowSum(left, right int64) (int64, bool) {
 	return left + right, true
 }
 
-func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
-	var num int64
-	if diff <= 0 {
-		return num, moerr.NewInvalidInput(proc.Ctx, "time window interval must be greater than zero")
+// TimeWindowIntervalMicros converts a positive window width or sliding step
+// before either the grouping function or the window operator uses it.
+func TimeWindowIntervalMicros(count int64, unit types.IntervalType) (int64, error) {
+	if count <= 0 {
+		return 0, moerr.NewInvalidInputNoCtx("time window interval must be greater than zero")
 	}
-	iTyp := types.IntervalType(unit)
-	err := types.JudgeIntervalNumOverflow(diff, iTyp)
-	if err != nil {
-		return num, err
+	if err := types.JudgeIntervalNumOverflow(count, unit); err != nil {
+		return 0, err
 	}
-	switch iTyp {
+	var factor int64
+	switch unit {
 	case types.MicroSecond:
-		num = diff
+		return count, nil
 	case types.Second:
-		num = diff * types.MicroSecsPerSec
+		factor = types.MicroSecsPerSec
 	case types.Minute:
-		num = diff * types.SecsPerMinute * types.MicroSecsPerSec
+		factor = types.SecsPerMinute * types.MicroSecsPerSec
 	case types.Hour:
-		num = diff * types.SecsPerHour * types.MicroSecsPerSec
+		factor = types.SecsPerHour * types.MicroSecsPerSec
 	case types.Day:
-		num = diff * types.SecsPerDay * types.MicroSecsPerSec
+		factor = types.SecsPerDay * types.MicroSecsPerSec
 	default:
-		return num, moerr.NewNotSupported(proc.Ctx, "now support MICROSECOND, SECOND, MINUTE, HOUR, DAY as the time unit")
+		return 0, moerr.NewNotSupportedNoCtx("Time Window aggregate only support MICROSECOND, SECOND, MINUTE, HOUR, DAY as the time unit")
 	}
-	return num, nil
+	// JudgeIntervalNumOverflow bounds the count, not its product with the unit.
+	if count > math.MaxInt64/factor {
+		return 0, moerr.NewInvalidArgNoCtx("interval", count)
+	}
+	return count * factor, nil
 }
 
 func Divisor(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	diff1, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[0]).GetValue(0)
-	if diff1 <= 0 {
-		return moerr.NewInvalidInput(proc.Ctx, "time window interval must be greater than zero")
-	}
 	unit1, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
-	num1, err := getIntervalNum(diff1, unit1, proc)
+	num1, err := TimeWindowIntervalMicros(diff1, types.IntervalType(unit1))
 	if err != nil {
 		return err
 	}
@@ -2679,7 +2687,7 @@ func Divisor(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 		return moerr.NewInvalidInput(proc.Ctx, "time window sliding value must be greater than zero")
 	}
 	unit2, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[3]).GetValue(0)
-	num2, err := getIntervalNum(diff2, unit2, proc)
+	num2, err := TimeWindowIntervalMicros(diff2, types.IntervalType(unit2))
 	if err != nil {
 		return err
 	}
