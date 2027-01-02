@@ -347,7 +347,9 @@ func (r resident) deviceBytesOn(device int) int64 {
 // gone, and could veto a load that in fact fits.
 //
 // Called with NO entry lock held -- see VectorIndexSearch.Preload for why that matters.
-func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, entry *VectorIndexSearch) (func(), error) {
+//
+// done is the caller's second cancellation signal, or nil.
+func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, entry *VectorIndexSearch, done <-chan struct{}) (func(), error) {
 	// Preload published its estimate to these atomics under the entry lock; never call
 	// GetIndexSize from here, where no lock is held and Destroy may be nilling algo state.
 	host, device := entry.hostBytes.Load(), entry.deviceBytes.Load()
@@ -412,7 +414,7 @@ func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, 
 	//
 	// The check is deliberately AFTER the reclaim: a cache merely full of cold entries admits
 	// the newcomer normally. Only genuine overload -- nothing idle left to give -- refuses.
-	if over := g.overBudget(account, tenant, sys, key, incoming, self); over != nil {
+	if over := g.overBudget(account, tenant, sys, key, incoming, self, false); over != nil {
 		return nil, over
 	}
 	// And the same question per GPU. The arena check above is an aggregate across every card,
@@ -420,8 +422,170 @@ func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, 
 	if over := g.enforceDevicePlacement(entry.deviceResidency(), key, self); over != nil {
 		return nil, over
 	}
+	// The arrival fits beside the resident entries. Evicted ones that searches still use
+	// have memory too.
+	if err := g.awaitRetiring(searchCtx(sqlproc), done, entry, func() error {
+		if over := g.overBudget(account, tenant, sys, key, incoming, self, true); over != nil {
+			return over
+		}
+		return g.overCardWithRetiring(entry.deviceResidency(), key, self)
+	}); err != nil {
+		return nil, err
+	}
 	handedOff = true
 	return release, nil
+}
+
+// retiringWait limits how long a load waits for the last searches on evicted entries. It
+// must end: such a search can belong to the same query as the load and wait for it.
+var retiringWait = 5 * time.Second
+
+// awaitRetiring waits until over reports that the arrival fits, counting the evicted entries
+// that searches still use. No new search starts on such an entry, so its memory comes back
+// soon, and no resident entry has to go for it. After retiringWait the load is refused, like
+// any other that does not fit.
+func (g *VectorIndexGovernor) awaitRetiring(
+	ctx context.Context, done <-chan struct{}, entry *VectorIndexSearch, over func() error,
+) error {
+	err := over()
+	if err == nil {
+		return nil
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	timeout := time.NewTimer(retiringWait)
+	defer timeout.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for err != nil {
+		select {
+		case <-poll.C:
+			err = over()
+		case <-entry.evictingCh:
+			return nil // the load finds out and retries
+		case <-ctxDone:
+			return ctx.Err()
+		case <-done:
+			if cerr := cancelErr(ctx, done); cerr != nil {
+				return cerr
+			}
+			return context.Canceled
+		case <-timeout.C:
+			return err
+		}
+	}
+	return nil
+}
+
+// makeRoomBeside makes room for another index of the size of entry, for the same account,
+// while searches still use entry. It returns false, and evicts nothing, if the idle entries
+// are not enough. It runs on the search path, so it uses the last known limits and does not read the catalog.
+func (g *VectorIndexGovernor) makeRoomBeside(key string, entry *VectorIndexSearch) bool {
+	account := entry.accountID.Load()
+	g.sysLimit.mu.Lock()
+	sys := g.sysLimit.value
+	g.sysLimit.mu.Unlock()
+	var tenant caps
+	if v, ok := g.acctLimits.Load(account); ok {
+		tenant = v.(acctLimitEntry).value
+	}
+	auto, hostErr, deviceErr := g.defaultLimits()
+	want := caps{host: entry.hostBytes.Load(), device: entry.deviceBytes.Load()}
+	for _, a := range []arena{arenaHost, arenaDevice} {
+		if want.of(a) > 0 && sys.of(a) <= 0 && (sizingErrs{host: hostErr, device: deviceErr}).of(a) != nil {
+			return false // makeRoom refuses it
+		}
+	}
+	if sys.host <= 0 {
+		sys.host = auto.host
+	}
+	if sys.device <= 0 {
+		sys.device = auto.device
+	}
+
+	// Loads that are not resident yet, then the entries in use, as in overBudget.
+	perAccount, total := g.pendingAhead(&arrival{seq: math.MaxUint64})
+	add := func(e *VectorIndexSearch) {
+		u := perAccount[e.accountID.Load()]
+		u.host += e.hostBytes.Load()
+		u.device += e.deviceBytes.Load()
+		perAccount[e.accountID.Load()] = u
+		total.host += e.hostBytes.Load()
+		total.device += e.deviceBytes.Load()
+	}
+	g.cache.IndexMap.Range(func(_, v any) bool {
+		e, ok := v.(*VectorIndexSearch)
+		if !ok || e.evicting.Load() || e.Status.Load() != STATUS_LOADED {
+			return true
+		}
+		if e != entry && e.tryClaimIdle() {
+			e.releaseClaim()
+			return true
+		}
+		add(e)
+		return true
+	})
+	for e := range g.retiringEntries() {
+		add(e)
+	}
+	for _, a := range []arena{arenaHost, arenaDevice} {
+		if want.of(a) <= 0 {
+			continue
+		}
+		if limit := tenant.of(a); limit > 0 && perAccount[account].of(a)+want.of(a) > limit {
+			return false
+		}
+		if limit := sys.of(a); limit > 0 && total.of(a)+want.of(a) > limit {
+			return false
+		}
+	}
+	// entry still counts as resident here. makeRoom does not evict for a retiring entry.
+	g.enforce(account, tenant.less(want), sys.less(want), key)
+	return true
+}
+
+// retiringEntries returns the loaded entries that are evicted but not destroyed.
+func (g *VectorIndexGovernor) retiringEntries() map[*VectorIndexSearch]struct{} {
+	entries := make(map[*VectorIndexSearch]struct{})
+	add := func(v any) {
+		if entry, ok := v.(*VectorIndexSearch); ok && entry.evicting.Load() && entry.Status.Load() == STATUS_LOADED {
+			entries[entry] = struct{}{}
+		}
+	}
+	// IndexMap first: an eviction adds the entry to retiring before it leaves IndexMap.
+	g.cache.IndexMap.Range(func(_, v any) bool { add(v); return true })
+	g.cache.retiring.Range(func(k, _ any) bool { add(k); return true })
+	return entries
+}
+
+// overCardWithRetiring reports why an arrival does not fit on a GPU, counting the evicted
+// entries that searches still use. enforceDevicePlacement has checked the resident ones.
+func (g *VectorIndexGovernor) overCardWithRetiring(incoming map[int]int64, key string, self *arrival) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	limits := g.devicePerCardCaps()
+	for device, want := range incoming {
+		limit := limits[device]
+		if want <= 0 || limit <= 0 {
+			continue
+		}
+		used := g.pendingAheadOnDevice(self, device)
+		_, _, _, perDevice := g.snapshotResidentsByDevice(key)
+		used += perDevice[device]
+		var retiring int64
+		for entry := range g.retiringEntries() {
+			retiring += entry.deviceResidency()[device]
+		}
+		if retiring > 0 && used+retiring+want > limit {
+			return moerr.NewInternalErrorNoCtxf(
+				"index cache is full: loading %q needs %d more bytes on GPU %d, but evicted indexes that "+
+					"searches still use hold %d of its %d byte capacity -- retry", key, want, device, retiring, limit)
+		}
+	}
+	return nil
 }
 
 // overBudget reports why an arrival cannot be seated, or nil when it can.
@@ -440,7 +604,11 @@ func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, 
 // indexes stay resident TOGETHER. Without this an operator's index would become unloadable the
 // moment it outgrew a number derived from the machine, which is a capacity limit dressed up as
 // a cache policy.
-func (g *VectorIndexGovernor) overBudget(account uint32, tenant, sys caps, key string, incoming caps, self *arrival) error {
+//
+// With retiring, evicted entries that searches still use count as well.
+func (g *VectorIndexGovernor) overBudget(
+	account uint32, tenant, sys caps, key string, incoming caps, self *arrival, retiring bool,
+) error {
 	// PENDING IS READ FIRST, and the order is load-bearing. A finishing load becomes resident
 	// and only then drops its reservation (Load publishes STATUS_LOADED before the deferred
 	// release runs). Reading residents first would let a load that completes between the two
@@ -450,6 +618,19 @@ func (g *VectorIndexGovernor) overBudget(account uint32, tenant, sys caps, key s
 	// into counting it TWICE, which only ever refuses too early.
 	pendingAcct, pendingTotal := g.pendingAhead(self)
 	_, perAccount, total := g.snapshotResidents(key)
+	if retiring {
+		// After the residents: an entry that is evicted in between counts twice, which only
+		// makes the caller look again.
+		for entry := range g.retiringEntries() {
+			acct, host, device := entry.accountID.Load(), entry.hostBytes.Load(), entry.deviceBytes.Load()
+			cur := perAccount[acct]
+			cur.host += host
+			cur.device += device
+			perAccount[acct] = cur
+			total.host += host
+			total.device += device
+		}
+	}
 	// Arrivals ahead in line hold room that is spoken for but not yet occupied; counting them
 	// is what stops N concurrent cold misses from each admitting against an empty arena.
 	if self != nil {
@@ -858,7 +1039,7 @@ func (g *VectorIndexGovernor) sysCacheLimit(sqlproc *sqlexec.SqlProcess) caps {
 
 // snapshotResidents lists every charged, live entry with its account and coldness. Entries
 // mid-load or already claimed for eviction are skipped: they hold no charged bytes yet, or
-// their bytes are already on their way back.
+// their bytes are already on their way back (awaitRetiring counts these until they are back).
 func (g *VectorIndexGovernor) snapshotResidents(protect string) (list []resident, perAccount map[uint32]usage, total usage) {
 	list, perAccount, total, _ = g.snapshotResidentsByDevice(protect)
 	return list, perAccount, total

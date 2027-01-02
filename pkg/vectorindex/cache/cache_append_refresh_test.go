@@ -16,6 +16,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,8 @@ type appendStore struct {
 	// hold blocks the searches that find it, after they signal entered.
 	hold    chan struct{}
 	entered chan struct{}
+	// size is what each generation needs in memory.
+	size int64
 }
 
 type appendSearch struct {
@@ -47,6 +50,8 @@ type appendSearch struct {
 }
 
 func (*appendSearch) RefreshesAfterAppend() {}
+
+func (s *appendSearch) GetIndexSize() (int64, int64) { return s.store.size, 0 }
 
 func (s *appendSearch) Load(proc *sqlexec.SqlProcess) error {
 	s.store.loads.Add(1)
@@ -80,9 +85,36 @@ func (s *appendSearch) Destroy() {
 
 func at(ts int64) timestamp.Timestamp { return timestamp.Timestamp{PhysicalTime: ts} }
 
-func procAt(ts int64) *sqlexec.SqlProcess {
-	return sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(context.Background(), "",
+func procAt(ts int64) *sqlexec.SqlProcess { return procWith(context.Background(), ts) }
+
+func procWith(ctx context.Context, ts int64) *sqlexec.SqlProcess {
+	return sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, "gov-test-cn",
 		refillSnapshotTxn{snapshot: at(ts)}, 0, nil))
+}
+
+const appendTestTimeout = 10 * time.Second
+
+// within returns the result of f, and fails the test if f takes too long. Only the test
+// goroutine may call it.
+func within[T any](t *testing.T, f func() (T, error)) T {
+	t.Helper()
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := f()
+		done <- result{value, err}
+	}()
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		return r.value
+	case <-time.After(appendTestTimeout):
+		require.FailNow(t, "timeout")
+		panic("unreachable")
+	}
 }
 
 type appendFixture struct {
@@ -97,16 +129,34 @@ func newAppendFixture(t *testing.T) *appendFixture {
 	f := &appendFixture{t: t, c: NewVectorIndexCache(), store: &appendStore{
 		hold: make(chan struct{}), entered: make(chan struct{}),
 	}}
+	stubSysLimit(t, f.c, caps{})
 	t.Cleanup(f.c.Destroy)
 	return f
+}
+
+func (f *appendFixture) trySearch(ctx context.Context, snapshot int64) (int64, error) {
+	keys, _, err := f.c.Search(procWith(ctx, snapshot), appendKey, &appendSearch{store: f.store}, nil, vectorindex.RuntimeConfig{})
+	if err != nil {
+		return 0, err
+	}
+	return keys.(int64), nil
 }
 
 // search returns what a transaction with the snapshot finds.
 func (f *appendFixture) search(snapshot int64) int64 {
 	f.t.Helper()
-	keys, _, err := f.c.Search(procAt(snapshot), appendKey, &appendSearch{store: f.store}, nil, vectorindex.RuntimeConfig{})
-	require.NoError(f.t, err)
-	return keys.(int64)
+	return within(f.t, func() (int64, error) { return f.trySearch(f.t.Context(), snapshot) })
+}
+
+func (f *appendFixture) searchInto(snapshot int64) float32 {
+	f.t.Helper()
+	return within(f.t, func() (float32, error) {
+		var out vectorindex.SearchOutput
+		if err := f.c.SearchInto(procAt(snapshot), appendKey, &appendSearch{store: f.store}, nil, vectorindex.RuntimeConfig{}, &out); err != nil {
+			return 0, err
+		}
+		return out.Dists[0], nil
+	})
 }
 
 func (f *appendFixture) commit(ts int64) bool {
@@ -139,7 +189,7 @@ func (f *appendFixture) startHeld(snapshot int64) func() int64 {
 	case <-time.After(10 * time.Second):
 		f.t.Fatal("the search did not start")
 	}
-	return func() int64 {
+	return sync.OnceValue(func() int64 {
 		release()
 		select {
 		case r := <-done:
@@ -149,7 +199,7 @@ func (f *appendFixture) startHeld(snapshot int64) func() int64 {
 			f.t.Fatal("the search did not finish")
 			return 0
 		}
-	}
+	})
 }
 
 // A search that runs during the commit must not hide the append from later searches
@@ -177,11 +227,7 @@ func TestAppendDuringSearchIsVisibleToTheNextSearch(t *testing.T) {
 func TestAppendDuringSearchIsVisibleToSearchInto(t *testing.T) {
 	f := newAppendFixture(t)
 	f.store.commits.Store(1)
-	searchInto := func(snapshot int64) float32 {
-		var out vectorindex.SearchOutput
-		require.NoError(t, f.c.SearchInto(procAt(snapshot), appendKey, &appendSearch{store: f.store}, nil, vectorindex.RuntimeConfig{}, &out))
-		return out.Dists[0]
-	}
+	searchInto := f.searchInto
 	require.EqualValues(t, 1, searchInto(1))
 	finish := f.startHeld(1)
 	require.False(t, f.commit(2))
@@ -262,31 +308,200 @@ func TestConcurrentAppendsAndSearches(t *testing.T) {
 	f.store.commits.Store(1)
 	var clock atomic.Int64
 	clock.Store(1)
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				_, _, err := f.c.Search(procAt(clock.Load()), appendKey, &appendSearch{store: f.store}, nil, vectorindex.RuntimeConfig{})
-				if err != nil {
-					t.Errorf("search: %v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	workers := make(chan error, 8)
+	running := cap(workers)
+	// join stops the workers and returns their errors. It also runs if an assertion fails.
+	join := sync.OnceValue(func() (err error) {
+		cancel()
+		timeout := time.After(appendTestTimeout)
+		for ; running > 0; running-- {
+			select {
+			case werr := <-workers:
+				err = errors.Join(err, werr)
+			case <-timeout:
+				return errors.Join(err, errors.New("a worker did not stop"))
+			}
+		}
+		return err
+	})
+	t.Cleanup(func() { _ = join() })
+	for range running {
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := f.trySearch(ctx, clock.Load()); err != nil && ctx.Err() == nil {
+					workers <- err
 					return
 				}
 			}
-		})
+			workers <- nil
+		}()
 	}
 	for ts := int64(2); ts <= 200; ts++ {
 		f.commit(ts)
 		clock.Store(ts)
 	}
-	require.Eventually(t, func() bool { return f.search(200) == 200 }, 30*time.Second, time.Millisecond)
-	close(stop)
-	wg.Wait()
+	var got int64
+	var err error
+	for deadline := time.Now().Add(appendTestTimeout); got != 200 && err == nil && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		got, err = f.trySearch(ctx, 200)
+	}
+	require.NoError(t, join())
+	require.NoError(t, err)
+	require.EqualValues(t, 200, got)
 	f.c.Destroy()
-	require.Eventually(t, func() bool { return f.store.live.Load() == 0 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return f.store.live.Load() == 0 }, appendTestTimeout, time.Millisecond)
+}
+
+// Another key of the bucket with a newer commit must not hide the commit of this key from a
+// search between the two.
+func TestBucketCollisionDoesNotHideAnAppend(t *testing.T) {
+	for name, search := range map[string]func(*appendFixture, int64) int64{
+		"Search":     func(f *appendFixture, ts int64) int64 { return f.search(ts) },
+		"SearchInto": func(f *appendFixture, ts int64) int64 { return int64(f.searchInto(ts)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAppendFixture(t)
+			f.store.commits.Store(10)
+			require.EqualValues(t, 10, search(f, 10))
+			require.True(t, f.commit(20))
+			raiseTS(&f.c.appendedAt[appendBucket(appendKey)], at(30)) // the other key
+
+			require.EqualValues(t, 10, search(f, 10), "an old transaction loads the old generation")
+			f.served()
+			require.EqualValues(t, 10, search(f, 10))
+			require.EqualValues(t, 2, f.store.loads.Load(), "the same snapshot does not load it again")
+			require.EqualValues(t, 20, search(f, 20))
+			f.served()
+			require.EqualValues(t, 20, search(f, 25))
+			f.served()
+			require.EqualValues(t, 20, search(f, 30))
+			loads := f.store.loads.Load()
+			for range 3 {
+				f.served()
+				require.EqualValues(t, 20, search(f, 31))
+			}
+			require.Equal(t, loads, f.store.loads.Load(), "no more reloads after the newest commit")
+		})
+	}
+}
+
+// A search can see the first of two commits that a busy entry does not have.
+func TestSearchBetweenTwoAppends(t *testing.T) {
+	f := newAppendFixture(t)
+	f.store.commits.Store(1)
+	require.EqualValues(t, 1, f.search(1))
+	finish := f.startHeld(1)
+	require.False(t, f.commit(20))
+	require.False(t, f.commit(30))
+	f.served()
+	require.EqualValues(t, 1, f.search(19))
+	require.EqualValues(t, 25, f.search(25), "the store returns its snapshot, which is after commit 20")
+	f.served()
+	require.EqualValues(t, 30, f.search(30))
+	require.EqualValues(t, 1, finish())
+}
+
+// Two generations must not exceed the limit together. The searches keep the old one, and do
+// not fail, until it can be replaced.
+func TestAppendRefreshStaysInTheMemoryLimit(t *testing.T) {
+	f := newAppendFixture(t)
+	f.store.size = 60
+	stubSysLimit(t, f.c, hostCap(100))
+	f.store.commits.Store(1)
+	require.EqualValues(t, 1, f.search(1))
+	finish := f.startHeld(1)
+	require.False(t, f.commit(2))
+	f.served()
+	for range 3 {
+		require.EqualValues(t, 1, f.search(2))
+		entryOf(t, f.c, appendKey).refreshAt.Store(0)
+	}
+	require.EqualValues(t, 1, f.store.loads.Load())
+	require.EqualValues(t, 1, finish())
+	require.EqualValues(t, 2, f.search(2), "the entry is idle now")
+	require.EqualValues(t, 1, f.store.live.Load())
+}
+
+// An idle index is no reason to keep an old generation.
+func TestAppendRefreshEvictsIdleEntries(t *testing.T) {
+	f := newAppendFixture(t)
+	f.store.size = 60
+	stubSysLimit(t, f.c, hostCap(130))
+	loadInto(t, f.c, procAt(1), "idle", 50, 0)
+	f.store.commits.Store(1)
+	require.EqualValues(t, 1, f.search(1))
+	finish := f.startHeld(1)
+	require.False(t, f.commit(2))
+	f.served()
+	require.EqualValues(t, 2, f.search(2))
+	require.False(t, isResident(f.c, "idle"))
+	require.EqualValues(t, 1, finish())
+}
+
+// An evicted entry counts until the last search on it ends, for every reason of the
+// eviction.
+func TestLoadWaitsForTheMemoryOfAnEvictedEntry(t *testing.T) {
+	setup := func(t *testing.T, limit int64) (*appendFixture, func() int64) {
+		f := newAppendFixture(t)
+		f.store.size = 60
+		stubSysLimit(t, f.c, hostCap(limit))
+		f.store.commits.Store(1)
+		require.EqualValues(t, 1, f.search(1))
+		finish := f.startHeld(1)
+		entry := entryOf(t, f.c, appendKey)
+		evicted := make(chan struct{})
+		go func() {
+			defer close(evicted)
+			f.c.evictEntry(appendKey, entry, "ddl")
+		}()
+		t.Cleanup(func() {
+			finish()
+			<-evicted
+		})
+		require.Eventually(t, func() bool { return !isResident(f.c, appendKey) }, appendTestTimeout, time.Millisecond)
+		return f, finish
+	}
+	load := func(f *appendFixture, ctx context.Context) chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.trySearch(ctx, 2)
+			done <- err
+		}()
+		return done
+	}
+	t.Run("waits", func(t *testing.T) {
+		f, finish := setup(t, 100)
+		done := load(f, t.Context())
+		select {
+		case err := <-done:
+			require.FailNow(t, "the load did not wait", "%v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		require.EqualValues(t, 1, f.store.loads.Load())
+		finish()
+		within(t, func() (struct{}, error) { return struct{}{}, <-done })
+		require.EqualValues(t, 2, f.store.loads.Load())
+	})
+	t.Run("fits", func(t *testing.T) {
+		f, _ := setup(t, 120)
+		require.EqualValues(t, 1, f.search(2))
+		require.EqualValues(t, 2, f.store.live.Load())
+	})
+	t.Run("canceled", func(t *testing.T) {
+		f, _ := setup(t, 100)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := load(f, ctx)
+		cancel()
+		require.ErrorIs(t, within(t, func() (error, error) { return <-done, nil }), context.Canceled)
+	})
+	t.Run("timeout", func(t *testing.T) {
+		wait := retiringWait
+		retiringWait = 20 * time.Millisecond
+		t.Cleanup(func() { retiringWait = wait })
+		f, _ := setup(t, 100)
+		err := within(t, func() (error, error) { return <-load(f, t.Context()), nil })
+		require.ErrorContains(t, err, "index cache is full")
+		require.EqualValues(t, 1, f.store.loads.Load())
+	})
 }
