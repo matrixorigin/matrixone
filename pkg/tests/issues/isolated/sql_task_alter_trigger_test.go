@@ -94,6 +94,7 @@ func TestSQLTaskAlterAfterTriggerOnRealStorage(t *testing.T) {
 			observed := tasks[0]
 			trigger := observed
 			trigger.TriggerCount++
+			trigger.NextFireTime = time.UnixMilli(trigger.NextFireTime).AddDate(1, 0, 0).UnixMilli()
 			spec := &pbtask.SQLTaskContext{TaskId: observed.TaskID, TaskName: observed.TaskName, AccountId: observed.AccountID, TriggerType: taskservice.SQLTaskTriggerScheduled, TriggerCount: trigger.TriggerCount, DatabaseName: observed.DatabaseName, SQLBody: observed.SQLBody}
 			async := pbtask.AsyncTask{Metadata: taskservice.BuildSQLTaskMetadata(spec), ParentTaskID: fmt.Sprintf("sql-task:%d", observed.TaskID), Status: pbtask.TaskStatus_Created}
 			n, err := second.GetStorage().TriggerSQLTask(ctx, trigger, async)
@@ -103,6 +104,19 @@ func TestSQLTaskAlterAfterTriggerOnRealStorage(t *testing.T) {
 			updated.CronExpr, updated.Timezone, updated.NextFireTime = "0 0 0 2 1 *", "UTC", time.Now().Add(24*time.Hour).UnixMilli()
 			n, err = first.GetStorage().AlterSQLTask(ctx, observed, updated, tc.action)
 			require.NoError(t, err)
+			if tc.action == taskservice.SQLTaskSetSchedule {
+				// The firing advanced the deadline without changing the generation.
+				require.Zero(t, n)
+				fresh, err := first.GetStorage().QuerySQLTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, observed.TaskID))
+				require.NoError(t, err)
+				require.Len(t, fresh, 1)
+				require.Equal(t, trigger.TriggerCount, fresh[0].TriggerCount)
+				require.Equal(t, observed.ScheduleGeneration, fresh[0].ScheduleGeneration)
+				require.Equal(t, trigger.NextFireTime, fresh[0].NextFireTime)
+				require.Equal(t, observed.CronExpr, fresh[0].CronExpr)
+				n, err = first.GetStorage().AlterSQLTask(ctx, fresh[0], updated, tc.action)
+				require.NoError(t, err)
+			}
 			require.Equal(t, 1, n)
 			tasks, err = first.GetStorage().QuerySQLTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, observed.TaskID))
 			require.NoError(t, err)
@@ -113,6 +127,7 @@ func TestSQLTaskAlterAfterTriggerOnRealStorage(t *testing.T) {
 				require.False(t, tasks[0].Enabled)
 			} else {
 				require.Equal(t, updated.CronExpr, tasks[0].CronExpr)
+				require.Equal(t, updated.NextFireTime, tasks[0].NextFireTime)
 			}
 			n, err = first.GetStorage().AlterSQLTask(ctx, observed, updated, tc.action)
 			require.NoError(t, err)
