@@ -203,6 +203,7 @@ func makeNullInt64ConstForProjection() *plan.Expr {
 
 func TestProjectionBinderResetInterval(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
+	cleanupMockProcess(t, builder.compCtx.GetProcess())
 	ctx := NewBindContext(builder, nil)
 	binder := NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx))
 	for _, tc := range []struct {

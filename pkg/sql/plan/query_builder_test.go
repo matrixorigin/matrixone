@@ -4175,28 +4175,17 @@ func wantBoundExpr(t *testing.T, expr *plan.Expr, err error) {
 }
 
 func stringColumnContext() (*QueryBuilder, *BindContext) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
-	bindCtx := NewBindContext(builder, nil)
-	typ := types.T_varchar.ToType()
-	plan2Type := makePlan2Type(&typ)
-	bind := &Binding{
-		tag:            1,
-		nodeId:         0,
-		db:             "select_test",
-		table:          "bind_select",
-		tableID:        0,
-		cols:           []string{"string_col"},
-		colIsHidden:    []bool{false},
-		types:          []*plan.Type{&plan2Type},
-		refCnts:        []uint{0},
-		colIdByName:    map[string]int32{"string_col": 0},
-		isClusterTable: false,
+	return genBuilderAndCtxWithColumnType(types.T_varchar, "string_col")
+}
+
+func newTestWhereBinder(t *testing.T, setup func() (*QueryBuilder, *BindContext)) *WhereBinder {
+	t.Helper()
+	if setup == nil {
+		setup = genBuilderAndCtx
 	}
-	bindCtx.bindings = append(bindCtx.bindings, bind)
-	bindCtx.bindingByTable[bind.table] = bind
-	bindCtx.bindingByCol["string_col"] = bind
-	bindCtx.bindingByTag[bind.tag] = bind
-	return builder, bindCtx
+	builder, bindCtx := setup()
+	cleanupMockProcess(t, builder.compCtx.GetProcess())
+	return NewWhereBinder(builder, bindCtx)
 }
 
 func TestBaseBinder_bindComparisonExpr(t *testing.T) {
@@ -4299,15 +4288,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Use custom setup if provided, otherwise use default
-			var builder *QueryBuilder
-			var bindCtx *BindContext
-			if tc.setup != nil {
-				builder, bindCtx = tc.setup()
-			} else {
-				builder, bindCtx = genBuilderAndCtx()
-			}
-			whereBinder := NewWhereBinder(builder, bindCtx)
+			whereBinder := newTestWhereBinder(t, tc.setup)
 
 			// Parse SQL to get comparison expression
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select * from bind_select where "+tc.sql, 1)
@@ -4336,8 +4317,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 
 // TestBaseBinder_bindUnaryExpr tests bindUnaryExpr with various unary operators
 func TestBaseBinder_bindUnaryExpr(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
 	testCases := []binderCase{
 		{name: "UNARY_MINUS: -a", sql: "-a", check: wantOperator("unary_minus")},
@@ -4376,8 +4356,7 @@ func TestBaseBinder_bindUnaryExpr(t *testing.T) {
 
 // TestBaseBinder_bindBinaryExpr tests bindBinaryExpr with various binary operators
 func TestBaseBinder_bindBinaryExpr(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
 	testCases := []binderCase{
 		{name: "PLUS: a + 1", sql: "a + 1", check: wantOperator("+")},
@@ -4422,8 +4401,7 @@ func TestBaseBinder_bindBinaryExpr(t *testing.T) {
 
 // TestBaseBinder_bindRangeCond tests bindRangeCond with BETWEEN and NOT BETWEEN
 func TestBaseBinder_bindRangeCond(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
 	testCases := []binderCase{
 		{name: "BETWEEN: a BETWEEN 1 AND 10", sql: "a BETWEEN 1 AND 10", check: wantOperator("between")},
@@ -4460,8 +4438,7 @@ func TestBaseBinder_bindRangeCond(t *testing.T) {
 
 // TestBaseBinder_baseBindExpr tests baseBindExpr with various expression types
 func TestBaseBinder_baseBindExpr(t *testing.T) {
-	builder, bindCtx := genBuilderAndCtx()
-	whereBinder := NewWhereBinder(builder, bindCtx)
+	whereBinder := newTestWhereBinder(t, nil)
 
 	testCases := []binderCase{
 		{name: "ParenExpr: (a)", sql: "(a)", check: wantBoundExpr},
