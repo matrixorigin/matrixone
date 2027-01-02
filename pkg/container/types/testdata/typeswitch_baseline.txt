@@ -291,12 +291,8 @@ pkg/sql/plan/function/func_builtin.go	intervalTypeSupported	decimal chain	1	T_de
 pkg/sql/plan/function/func_builtin.go	makeIntervalParam	decimal	1	T_decimal256
 pkg/sql/plan/function/func_builtin.go	makeIntervalParam	decimal chain	2	T_decimal256
 pkg/sql/plan/function/func_builtin_json.go	convertKeyToAny	temporal	1	T_date
-pkg/sql/plan/function/func_builtin_leastgreatest.go	greatestFn	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/plan/function/func_builtin_leastgreatest.go	greatestFn	vector	1	T_array_float4,T_array_float8
 pkg/sql/plan/function/func_builtin_leastgreatest.go	isLeastGreatestDateBearingTemporal	temporal chain	1	T_time,T_year
 pkg/sql/plan/function/func_builtin_leastgreatest.go	isLeastGreatestTemporal	temporal chain	1	T_date,T_datetime,T_timestamp
-pkg/sql/plan/function/func_builtin_leastgreatest.go	leastFn	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/plan/function/func_builtin_leastgreatest.go	leastFn	vector	1	T_array_float4,T_array_float8
 pkg/sql/plan/function/func_builtin_leastgreatest.go	leastGreatestAppendPackedDateResult	temporal	1	T_time,T_year
 pkg/sql/plan/function/func_builtin_leastgreatest.go	leastGreatestExecutorSupportsOid	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/func_builtin_leastgreatest.go	leastGreatestExecutorSupportsOid	vector	1	T_array_float4,T_array_float8

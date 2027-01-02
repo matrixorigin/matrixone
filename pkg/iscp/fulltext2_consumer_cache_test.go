@@ -122,6 +122,8 @@ func (*cacheFlushProbe) GetIndexSize() (int64, int64) { return 0, 0 }
 
 func (*cacheFlushProbe) BuildTS() int64 { return 0 }
 
+func (*cacheFlushProbe) RefreshesAfterAppend() {}
+
 func (p *cacheFlushProbe) Destroy() { p.destroys.Add(1) }
 
 var _ veccache.VectorIndexSearchIf = (*cacheFlushProbe)(nil)
@@ -222,7 +224,8 @@ func TestRunFulltext2RefreshesIdleCacheAfterNonEmptyCDCFlush(t *testing.T) {
 	cnEngine := mock_frontend.NewMockEngine(ctrl)
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic})
+	commitTS := timestamp.Timestamp{PhysicalTime: 20}
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic, CommitTS: commitTS}).AnyTimes()
 	cnEngine.EXPECT().LatestLogtailAppliedTime().Return(timestamp.Timestamp{})
 	txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txnOp, nil)
 	cnEngine.EXPECT().New(gomock.Any(), txnOp).Return(nil)
@@ -369,12 +372,25 @@ func TestRunFulltext2RefreshesIdleCacheAfterNonEmptyCDCFlush(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, replacement, replacementEntry.Algo)
 
+	// The flush passed its commit timestamp to the cache: the replacement was loaded
+	// without a known snapshot, so a search that can see the commit loads again (#37329).
+	readTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	readTxn.EXPECT().SnapshotTS().Return(commitTS).AnyTimes()
+	readTxn.EXPECT().Txn().Return(txn.TxnMeta{SnapshotTS: commitTS}).AnyTimes()
+	current := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(runCtx, serviceID, readTxn, 0, nil))
+	fresh := &cacheFlushProbe{committed: &committed}
+	require.Eventually(t, func() bool {
+		_, _, err := testCache.Search(current, indexKey, fresh, nil, vectorindex.RuntimeConfig{})
+		return err == nil && fresh.loads.Load() == 1
+	}, phaseWait, time.Millisecond)
+
 	// Final cleanup destroys each loaded generation exactly once, including if
 	// teardown is repeated; unused candidates were never loaded or destroyed.
 	testCache.Destroy()
 	testCache.Destroy()
 	require.Equal(t, int32(1), warm.destroys.Load())
-	require.Equal(t, int32(1), replacement.destroys.Load())
+	require.Eventually(t, func() bool { return replacement.destroys.Load() == 1 }, phaseWait, time.Millisecond)
+	require.Equal(t, int32(1), fresh.destroys.Load())
 	require.Zero(t, candidate.loads.Load())
 	require.Zero(t, candidate.destroys.Load())
 }

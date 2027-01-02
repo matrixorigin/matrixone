@@ -55,7 +55,7 @@ func TestAppendFromEntryLowPrecisionFloat(t *testing.T) {
 		require.NoError(t, vector.AppendAny(src, nil, true, mp))
 		dst := vector.NewVec(oid.ToType(), mp)
 		for i := 0; i < 3; i++ {
-			appendFromEntry(src, dst, i, mp)
+			require.NoError(t, appendFromEntry(src, dst, i, mp))
 		}
 		f, _ := vector.GetLowPrecisionFloatAt(dst, 1)
 		require.Equal(t, float32(2), f, oid.String())
