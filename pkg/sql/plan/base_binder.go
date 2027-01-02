@@ -5264,6 +5264,12 @@ func foldBoundFunction(ctx context.Context, proc *process.Process, retExpr *Expr
 			return nil, moerr.NewInvalidInput(ctx, "3rd argument of in_range must be constant")
 		}
 
+		// Only valid flags describe an interval. Keep the strict call for
+		// other flags so NULL operands propagate even with reversed bounds.
+		if flagLit.Isnull || flag > 3 {
+			return retExpr, nil
+		}
+
 		fnName := "<="
 		if flag != 0 {
 			fnName = "<"

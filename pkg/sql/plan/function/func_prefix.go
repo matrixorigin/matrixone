@@ -74,12 +74,55 @@ func PrefixEq(parameters []*vector.Vector, result vector.FunctionResultWrapper, 
 	return nil
 }
 
-func PrefixBetween(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opBetweenBytesWithFunc(parameters, result, proc, length, selectList, types.PrefixCompare)
+func PrefixBetween(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return evalPrefixRange(parameters, result, length)
 }
 
-func PrefixInRange(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return inRangeBytesWithFunc(parameters, result, proc, length, selectList, types.PrefixCompare)
+func PrefixInRange(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return evalPrefixRange(parameters, result, length)
+}
+
+func evalPrefixRange(args []*vector.Vector, result vector.FunctionResultWrapper, length int) error {
+	// Index plans use scalar bounds and flags. Direct SQL calls can vary
+	// any of them by row, which rules out binary search on sorted keys.
+	for _, arg := range args[1:] {
+		if !arg.IsConst() && arg.Length() > 1 {
+			return prefixRangeRows(args, result, length)
+		}
+	}
+	return evalConstantRange(args, result, length, true)
+}
+
+func prefixRangeRows(args []*vector.Vector, result vector.FunctionResultWrapper, length int) error {
+	index := func(v *vector.Vector, row int) int {
+		if v.Length() == 1 {
+			return 0
+		}
+		return row
+	}
+	values, lower, upper := args[0], args[1], args[2]
+	vec := result.GetResultVector()
+	out := vector.MustFixedColWithTypeCheck[bool](vec)
+	for i := range length {
+		l, u := index(lower, i), index(upper, i)
+		if values.IsNull(uint64(i)) || lower.IsNull(uint64(l)) || upper.IsNull(uint64(u)) {
+			vec.GetNulls().Add(uint64(i))
+			continue
+		}
+		var flag uint8
+		if len(args) == 4 {
+			j := index(args[3], i)
+			if args[3].IsNull(uint64(j)) {
+				vec.GetNulls().Add(uint64(i))
+				continue
+			}
+			flag = vector.GetFixedAtWithTypeCheck[uint8](args[3], j)
+		}
+		v := values.GetBytesAt(i)
+		out[i] = flag <= 3 && types.PrefixCompare(v, lower.GetBytesAt(l)) >= int(flag&1) &&
+			types.PrefixCompare(v, upper.GetBytesAt(u)) <= -int(flag>>1)
+	}
+	return nil
 }
 
 type implPrefixIn struct {

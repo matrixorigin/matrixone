@@ -31,64 +31,12 @@ func betweenImpl(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	if isMixedDatetimeTimestampTypes(parameters) {
 		return opBetweenDatetimeTimestamp(parameters, vector.MustFunctionResult[bool](result), proc, length, true)
 	}
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	switch paramType.Oid {
-	case types.T_bool:
-		return opBetweenBool(parameters, rs, proc, length)
-
-	case types.T_bit:
-		return opBetweenFixed[uint64](parameters, rs, proc, length)
-	case types.T_int8:
-		return opBetweenFixed[int8](parameters, rs, proc, length)
-	case types.T_int16:
-		return opBetweenFixed[int16](parameters, rs, proc, length)
-	case types.T_int32:
-		return opBetweenFixed[int32](parameters, rs, proc, length)
-	case types.T_int64:
-		return opBetweenFixed[int64](parameters, rs, proc, length)
-	case types.T_uint8:
-		return opBetweenFixed[uint8](parameters, rs, proc, length)
-	case types.T_uint16:
-		return opBetweenFixed[uint16](parameters, rs, proc, length)
-	case types.T_uint32:
-		return opBetweenFixed[uint32](parameters, rs, proc, length)
-	case types.T_uint64:
-		return opBetweenFixed[uint64](parameters, rs, proc, length)
-	case types.T_float32:
-		return opBetweenFixed[float32](parameters, rs, proc, length)
-	case types.T_float64:
-		return opBetweenFixed[float64](parameters, rs, proc, length)
-	case types.T_date:
-		return opBetweenFixed[types.Date](parameters, rs, proc, length)
-	case types.T_datetime:
-		return opBetweenFixed[types.Datetime](parameters, rs, proc, length)
-	case types.T_time:
-		return opBetweenFixed[types.Time](parameters, rs, proc, length)
-	case types.T_timestamp:
-		return opBetweenFixed[types.Timestamp](parameters, rs, proc, length)
-
-	case types.T_uuid:
-		return opBetweenFixedWithFn(parameters, rs, proc, length, types.CompareUuid)
-	case types.T_decimal64:
-		return opBetweenFixedWithFn(parameters, rs, proc, length, types.CompareDecimal64)
-	case types.T_decimal128:
-		return opBetweenFixedWithFn(parameters, rs, proc, length, types.CompareDecimal128)
-	case types.T_decimal256:
-		return opBetweenFixedWithFn(parameters, rs, proc, length, types.CompareDecimal256)
-	case types.T_Rowid:
-		return opBetweenFixedWithFn(parameters, rs, proc, length, func(lhs, rhs types.Rowid) int {
-			return lhs.Compare(&rhs)
-		})
-
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-		if !parameters[1].IsConst() || !parameters[2].IsConst() || parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-			return betweenStringRows(parameters, rs, length, selectList, bytes.Compare)
-		}
-		return opBetweenBytesWithFunc(parameters, rs, proc, length, selectList, bytes.Compare)
+	oid := parameters[0].GetType().Oid
+	if (oid.IsMySQLString() || oid == types.T_datalink) &&
+		(!parameters[1].IsConst() || !parameters[2].IsConst() || parameters[1].IsConstNull() || parameters[2].IsConstNull()) {
+		return betweenStringRows(parameters, result, length, selectList, bytes.Compare)
 	}
-
-	panic("unreached code")
+	return evalConstantRange(parameters, result, length, false)
 }
 
 func isMixedDatetimeTimestampTypes(parameters []*vector.Vector) bool {
@@ -266,223 +214,6 @@ func opBetweenTemporal[
 	return nil
 }
 
-func opBetweenBool(
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
-	}
-	ivec := parameters[0]
-	icol := vector.MustFixedColWithTypeCheck[bool](ivec)
-	lval := vector.GetFixedAtWithTypeCheck[bool](parameters[1], 0)
-	rval := vector.GetFixedAtWithTypeCheck[bool](parameters[2], 0)
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	alwaysTrue := !lval && rval
-	alwaysFalse := lval && !rval
-
-	if ivec.IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-	} else if ivec.IsConst() {
-		if alwaysFalse {
-			for i := range length {
-				res[i] = false
-			}
-		} else if alwaysTrue {
-			for i := range length {
-				res[i] = true
-			}
-		} else {
-			r := icol[0] == lval
-			for i := range length {
-				res[i] = r
-			}
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		if alwaysFalse {
-			for i := range length {
-				if iNulls.Contains(uint64(i)) {
-					rNulls.Add(uint64(i))
-				}
-				res[i] = false
-			}
-		} else if alwaysTrue {
-			for i := range length {
-				if iNulls.Contains(uint64(i)) {
-					res[i] = false
-					rNulls.Add(uint64(i))
-				} else {
-					res[i] = true
-				}
-			}
-		} else {
-			for i := range length {
-				if iNulls.Contains(uint64(i)) {
-					res[i] = false
-					rNulls.Add(uint64(i))
-				} else {
-					res[i] = icol[i] == lval
-				}
-			}
-		}
-	} else if alwaysFalse {
-		for i := range length {
-			res[i] = false
-		}
-	} else if alwaysTrue {
-		for i := range length {
-			res[i] = true
-		}
-	} else {
-		for i := range length {
-			res[i] = icol[i] == lval
-		}
-	}
-
-	return nil
-}
-
-func opBetweenFixed[T constraints.Integer | constraints.Float](
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
-	}
-	ivec := parameters[0]
-	icol := vector.MustFixedColWithTypeCheck[T](ivec)
-	lval := vector.GetFixedAtWithTypeCheck[T](parameters[1], 0)
-	rval := vector.GetFixedAtWithTypeCheck[T](parameters[2], 0)
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	if ivec.IsConst() {
-		if ivec.IsConstNull() {
-			nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		} else {
-			val := icol[0]
-			r := val >= lval && val <= rval
-
-			for i := range length {
-				res[i] = r
-			}
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				val := icol[i]
-				res[i] = val >= lval && val <= rval
-			}
-		}
-	} else if ivec.GetSorted() {
-		lowerBound := sort.Search(len(icol), func(i int) bool {
-			return icol[i] >= lval
-		})
-
-		upperBound := sort.Search(len(icol), func(i int) bool {
-			return icol[i] > rval
-		})
-
-		for i := range lowerBound {
-			res[i] = false
-		}
-		for i := lowerBound; i < upperBound; i++ {
-			res[i] = true
-		}
-		for i := upperBound; i < length; i++ {
-			res[i] = false
-		}
-	} else {
-		for i := range length {
-			val := icol[i]
-			res[i] = val >= lval && val <= rval
-		}
-	}
-
-	return nil
-}
-
-func opBetweenFixedWithFn[T types.FixedSizeTExceptStrType](
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-	compareFunc func(v1, v2 T) int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
-	}
-	ivec := parameters[0]
-	icol := vector.MustFixedColWithTypeCheck[T](ivec)
-	lval := vector.GetFixedAtWithTypeCheck[T](parameters[1], 0)
-	rval := vector.GetFixedAtWithTypeCheck[T](parameters[2], 0)
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	if ivec.IsConst() {
-		if ivec.IsConstNull() {
-			nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		} else {
-			val := icol[0]
-			r := compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-
-			for i := range length {
-				res[i] = r
-			}
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				val := icol[i]
-				res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-			}
-		}
-	} else if ivec.GetSorted() {
-		lowerBound := sort.Search(len(icol), func(i int) bool {
-			return compareFunc(icol[i], lval) >= 0
-		})
-
-		upperBound := sort.Search(len(icol), func(i int) bool {
-			return compareFunc(icol[i], rval) > 0
-		})
-
-		for i := range lowerBound {
-			res[i] = false
-		}
-		for i := lowerBound; i < upperBound; i++ {
-			res[i] = true
-		}
-		for i := upperBound; i < length; i++ {
-			res[i] = false
-		}
-	} else {
-		for i := range length {
-			val := icol[i]
-			res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-		}
-	}
-
-	return nil
-}
-
 func collatedBetween(compare func(string, string) int) executeLogicOfOverload {
 	return func(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
 		return betweenStringRows(args, result, rows, selected, func(a, b []byte) int {
@@ -510,562 +241,224 @@ func betweenStringRows(parameters []*vector.Vector, result vector.FunctionResult
 	return nil
 }
 
-func opBetweenBytesWithFunc(
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-	_ *FunctionSelectList,
-	compareFunc func(v1, v2 []byte) int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
-	}
-	ivec := parameters[0]
-	icol, iarea := vector.MustVarlenaRawData(ivec)
-	lval := parameters[1].GetBytesAt(0)
-	rval := parameters[2].GetBytesAt(0)
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	if ivec.IsConst() {
-		if ivec.IsConstNull() {
-			nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		} else {
-			val := icol[0].GetByteSlice(iarea)
-			r := compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-
-			for i := range length {
-				res[i] = r
-			}
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				val := icol[i].GetByteSlice(iarea)
-				res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-			}
-		}
-	} else if ivec.GetSorted() {
-		lowerBound := sort.Search(len(icol), func(i int) bool {
-			return compareFunc(icol[i].GetByteSlice(iarea), lval) >= 0
-		})
-
-		upperBound := sort.Search(len(icol), func(i int) bool {
-			return compareFunc(icol[i].GetByteSlice(iarea), rval) > 0
-		})
-
-		for i := range lowerBound {
-			res[i] = false
-		}
-		for i := lowerBound; i < upperBound; i++ {
-			res[i] = true
-		}
-		for i := upperBound; i < length; i++ {
-			res[i] = false
-		}
-	} else {
-		for i := range length {
-			val := icol[i].GetByteSlice(iarea)
-			res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-		}
-	}
-
-	return nil
+func inRangeImpl(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return evalConstantRange(parameters, result, length, false)
 }
 
-func inRangeImpl(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	switch paramType.Oid {
+// BETWEEN supplies two inclusive bounds. IN_RANGE adds a flag whose low
+// two bits open the lower and upper endpoints, respectively.
+func evalConstantRange(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, prefix bool) error {
+	if length == 0 {
+		return nil
+	}
+	value := parameters[0]
+	vec := result.GetResultVector()
+	if value.IsConstNull() || parameters[1].IsNull(0) || parameters[2].IsNull(0) ||
+		(len(parameters) == 4 && parameters[3].IsNull(0)) {
+		nulls.AddRange(vec.GetNulls(), 0, uint64(length))
+		return nil
+	}
+	values := vector.MustFixedColWithTypeCheck[bool](vec)[:length]
+	if value.HasNull() {
+		nulls.Set(vec.GetNulls(), value.GetNulls())
+	}
+	var flag uint8
+	if len(parameters) == 4 {
+		flag = vector.GetFixedAtWithTypeCheck[uint8](parameters[3], 0)
+		// An unsupported flag matches nothing. Do this before binary search
+		// can mask off high bits, and overwrite any previous batch's values.
+		if flag > 3 {
+			clear(values)
+			return nil
+		}
+	}
+	out := values
+	if value.IsConst() {
+		out = values[:1]
+	}
+	switch value.GetType().Oid {
 	case types.T_bool:
-		return inRangeBool(parameters, rs, proc, length)
+		rangeBool(parameters, out, flag)
 
 	case types.T_bit:
-		return inRangeFixed[uint64](parameters, rs, proc, length)
+		rangeOrdered[uint64](parameters, out, flag)
 	case types.T_int8:
-		return inRangeFixed[int8](parameters, rs, proc, length)
+		rangeOrdered[int8](parameters, out, flag)
 	case types.T_int16:
-		return inRangeFixed[int16](parameters, rs, proc, length)
+		rangeOrdered[int16](parameters, out, flag)
 	case types.T_int32:
-		return inRangeFixed[int32](parameters, rs, proc, length)
+		rangeOrdered[int32](parameters, out, flag)
 	case types.T_int64:
-		return inRangeFixed[int64](parameters, rs, proc, length)
+		rangeOrdered[int64](parameters, out, flag)
 	case types.T_uint8:
-		return inRangeFixed[uint8](parameters, rs, proc, length)
+		rangeOrdered[uint8](parameters, out, flag)
 	case types.T_uint16:
-		return inRangeFixed[uint16](parameters, rs, proc, length)
+		rangeOrdered[uint16](parameters, out, flag)
 	case types.T_uint32:
-		return inRangeFixed[uint32](parameters, rs, proc, length)
+		rangeOrdered[uint32](parameters, out, flag)
 	case types.T_uint64:
-		return inRangeFixed[uint64](parameters, rs, proc, length)
+		rangeOrdered[uint64](parameters, out, flag)
 	case types.T_float32:
-		return inRangeFixed[float32](parameters, rs, proc, length)
+		rangeOrdered[float32](parameters, out, flag)
 	case types.T_float64:
-		return inRangeFixed[float64](parameters, rs, proc, length)
+		rangeOrdered[float64](parameters, out, flag)
 	case types.T_date:
-		return inRangeFixed[types.Date](parameters, rs, proc, length)
+		rangeOrdered[types.Date](parameters, out, flag)
 	case types.T_datetime:
-		return inRangeFixed[types.Datetime](parameters, rs, proc, length)
+		rangeOrdered[types.Datetime](parameters, out, flag)
 	case types.T_time:
-		return inRangeFixed[types.Time](parameters, rs, proc, length)
+		rangeOrdered[types.Time](parameters, out, flag)
 	case types.T_timestamp:
-		return inRangeFixed[types.Timestamp](parameters, rs, proc, length)
+		rangeOrdered[types.Timestamp](parameters, out, flag)
 
 	case types.T_uuid:
-		return inRangeFixedWithFunc(parameters, rs, proc, length, types.CompareUuid)
+		rangeCompared(parameters, out, flag, types.CompareUuid)
 	case types.T_decimal64:
-		return inRangeFixedWithFunc(parameters, rs, proc, length, types.CompareDecimal64)
+		rangeCompared(parameters, out, flag, types.CompareDecimal64)
 	case types.T_decimal128:
-		return inRangeFixedWithFunc(parameters, rs, proc, length, types.CompareDecimal128)
+		rangeCompared(parameters, out, flag, types.CompareDecimal128)
 	case types.T_decimal256:
-		return inRangeFixedWithFunc(parameters, rs, proc, length, types.CompareDecimal256)
+		rangeCompared(parameters, out, flag, types.CompareDecimal256)
 	case types.T_Rowid:
-		return inRangeFixedWithFunc(parameters, rs, proc, length, func(lhs, rhs types.Rowid) int {
+		rangeCompared(parameters, out, flag, func(lhs, rhs types.Rowid) int {
 			return lhs.Compare(&rhs)
 		})
 
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-		return inRangeBytesWithFunc(parameters, rs, proc, length, selectList, bytes.Compare)
+		rangeBytes(parameters, out, flag, prefix)
+	default:
+		panic("unreached code")
 	}
 
-	panic("unreached code")
-}
-
-func inRangeBool(
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
-	}
-	ivec := parameters[0]
-	icol := vector.MustFixedColWithTypeCheck[bool](ivec)
-	lval := vector.GetFixedAtWithTypeCheck[bool](parameters[1], 0)
-	rval := vector.GetFixedAtWithTypeCheck[bool](parameters[2], 0)
-	flag := vector.MustFixedColWithTypeCheck[uint8](parameters[3])[0]
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	lb := int8(0)
-	if lval {
-		lb = 1
-	}
-	ub := int8(0)
-	if rval {
-		ub = 1
-	}
-
-	check := func(v bool) bool {
-		iv := int8(0)
-		if v {
-			iv = 1
-		}
-		switch flag {
-		case 0:
-			return iv >= lb && iv <= ub
-		case 1:
-			return iv > lb && iv <= ub
-		case 2:
-			return iv >= lb && iv < ub
-		case 3:
-			return iv > lb && iv < ub
-		}
-		return false
-	}
-
-	if ivec.IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-	} else if ivec.IsConst() {
-		r := check(icol[0])
-		for i := range length {
-			res[i] = r
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				res[i] = check(icol[i])
-			}
-		}
-	} else {
-		for i := range length {
-			res[i] = check(icol[i])
+	if value.IsConst() {
+		for i := 1; i < length; i++ {
+			values[i] = out[0]
 		}
 	}
-
 	return nil
 }
 
-func inRangeFixed[T constraints.Integer | constraints.Float](
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
-	}
-	ivec := parameters[0]
-	icol := vector.MustFixedColWithTypeCheck[T](ivec)
-	lval := vector.GetFixedAtWithTypeCheck[T](parameters[1], 0)
-	rval := vector.GetFixedAtWithTypeCheck[T](parameters[2], 0)
-	flag := vector.MustFixedColWithTypeCheck[uint8](parameters[3])[0]
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	if ivec.IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-	} else if ivec.IsConst() {
-		val := icol[0]
-		var r bool
-		switch flag {
-		case 0:
-			r = val >= lval && val <= rval
-		case 1:
-			r = val > lval && val <= rval
-		case 2:
-			r = val >= lval && val < rval
-		case 3:
-			r = val > lval && val < rval
+func rangeBool(args []*vector.Vector, out []bool, flag uint8) {
+	values := vector.MustFixedColWithTypeCheck[bool](args[0])
+	lo := vector.GetFixedAtWithTypeCheck[bool](args[1], 0)
+	hi := vector.GetFixedAtWithTypeCheck[bool](args[2], 0)
+	// False precedes true. Decide membership just once for each value.
+	includeFalse := !lo && flag&1 == 0 && (hi || flag&2 == 0)
+	includeTrue := hi && flag&2 == 0 && (!lo || flag&1 == 0)
+	if includeFalse == includeTrue {
+		for i := range out {
+			out[i] = includeTrue
 		}
-
-		for i := range length {
-			res[i] = r
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				val := icol[i]
-				switch flag {
-				case 0:
-					res[i] = val >= lval && val <= rval
-				case 1:
-					res[i] = val > lval && val <= rval
-				case 2:
-					res[i] = val >= lval && val < rval
-				case 3:
-					res[i] = val > lval && val < rval
-				}
-			}
-		}
-	} else if ivec.GetSorted() {
-		var lowerBoundFunc func(i int) bool
-		if flag&1 == 0 {
-			lowerBoundFunc = func(i int) bool {
-				return icol[i] >= lval
-			}
-		} else {
-			lowerBoundFunc = func(i int) bool {
-				return icol[i] > lval
-			}
-		}
-		lowerBound := sort.Search(len(icol), lowerBoundFunc)
-
-		var upperBoundFunc func(i int) bool
-		if flag&2 == 0 {
-			upperBoundFunc = func(i int) bool {
-				return icol[i] > rval
-			}
-		} else {
-			upperBoundFunc = func(i int) bool {
-				return icol[i] >= rval
-			}
-		}
-		upperBound := sort.Search(len(icol), upperBoundFunc)
-
-		for i := range lowerBound {
-			res[i] = false
-		}
-		for i := lowerBound; i < upperBound; i++ {
-			res[i] = true
-		}
-		for i := upperBound; i < length; i++ {
-			res[i] = false
-		}
+	} else if includeTrue {
+		copy(out, values)
 	} else {
-		switch flag {
-		case 0:
-			for i := range length {
-				val := icol[i]
-				res[i] = val >= lval && val <= rval
-			}
-		case 1:
-			for i := range length {
-				val := icol[i]
-				res[i] = val > lval && val <= rval
-			}
-		case 2:
-			for i := range length {
-				val := icol[i]
-				res[i] = val >= lval && val < rval
-			}
-		case 3:
-			for i := range length {
-				val := icol[i]
-				res[i] = val > lval && val < rval
-			}
+		for i := range out {
+			out[i] = !values[i]
 		}
 	}
-
-	return nil
 }
 
-func inRangeFixedWithFunc[T types.FixedSizeTExceptStrType](
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-	compareFunc func(v1, v2 T) int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
+// The upper index is exclusive. Equal or reversed bounds can leave an empty interval.
+func fillSortedRange(out []bool, start, end int) {
+	clear(out[:start])
+	for i := start; i < end; i++ {
+		out[i] = true
 	}
-	ivec := parameters[0]
-	icol := vector.MustFixedColWithTypeCheck[T](ivec)
-	lval := vector.GetFixedAtWithTypeCheck[T](parameters[1], 0)
-	rval := vector.GetFixedAtWithTypeCheck[T](parameters[2], 0)
-	flag := vector.MustFixedColWithTypeCheck[uint8](parameters[3])[0]
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	if ivec.IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-	} else if ivec.IsConst() {
-		val := icol[0]
-		var r bool
-		switch flag {
-		case 0:
-			r = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-		case 1:
-			r = compareFunc(val, lval) > 0 && compareFunc(val, rval) <= 0
-		case 2:
-			r = compareFunc(val, lval) >= 0 && compareFunc(val, rval) < 0
-		case 3:
-			r = compareFunc(val, lval) > 0 && compareFunc(val, rval) < 0
-		}
-
-		for i := range length {
-			res[i] = r
-		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				val := icol[i]
-				switch flag {
-				case 0:
-					res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-				case 1:
-					res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) <= 0
-				case 2:
-					res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) < 0
-				case 3:
-					res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) < 0
-				}
-			}
-		}
-	} else if ivec.GetSorted() {
-		var lowerBoundFunc func(i int) bool
-		if flag&1 == 0 {
-			lowerBoundFunc = func(i int) bool {
-				return compareFunc(icol[i], lval) >= 0
-			}
-		} else {
-			lowerBoundFunc = func(i int) bool {
-				return compareFunc(icol[i], lval) > 0
-			}
-		}
-		lowerBound := sort.Search(len(icol), lowerBoundFunc)
-
-		var upperBoundFunc func(i int) bool
-		if flag&2 == 0 {
-			upperBoundFunc = func(i int) bool {
-				return compareFunc(icol[i], rval) > 0
-			}
-		} else {
-			upperBoundFunc = func(i int) bool {
-				return compareFunc(icol[i], rval) >= 0
-			}
-		}
-		upperBound := sort.Search(len(icol), upperBoundFunc)
-
-		for i := range lowerBound {
-			res[i] = false
-		}
-		for i := lowerBound; i < upperBound; i++ {
-			res[i] = true
-		}
-		for i := upperBound; i < length; i++ {
-			res[i] = false
-		}
-	} else {
-		switch flag {
-		case 0:
-			for i := range length {
-				val := icol[i]
-				res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-			}
-		case 1:
-			for i := range length {
-				val := icol[i]
-				res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) <= 0
-			}
-		case 2:
-			for i := range length {
-				val := icol[i]
-				res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) < 0
-			}
-		case 3:
-			for i := range length {
-				val := icol[i]
-				res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) < 0
-			}
-		}
-	}
-
-	return nil
+	clear(out[end:])
 }
 
-func inRangeBytesWithFunc(
-	parameters []*vector.Vector,
-	result vector.FunctionResultWrapper,
-	_ *process.Process,
-	length int,
-	_ *FunctionSelectList,
-	compareFunc func(v1, v2 []byte) int,
-) error {
-	if parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-		nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		return nil
+func rangeOrdered[T constraints.Integer | constraints.Float](args []*vector.Vector, out []bool, flag uint8) {
+	values := vector.MustFixedColWithTypeCheck[T](args[0])
+	lo := vector.GetFixedAtWithTypeCheck[T](args[1], 0)
+	hi := vector.GetFixedAtWithTypeCheck[T](args[2], 0)
+	if args[0].GetSorted() && !args[0].HasNull() {
+		start := sort.Search(len(out), func(i int) bool {
+			if flag&1 != 0 {
+				return values[i] > lo
+			}
+			return values[i] >= lo
+		})
+		end := sort.Search(len(out), func(i int) bool {
+			if flag&2 != 0 {
+				return values[i] >= hi
+			}
+			return values[i] > hi
+		})
+		fillSortedRange(out, start, end)
+		return
 	}
-	ivec := parameters[0]
-	icol, iarea := vector.MustVarlenaRawData(ivec)
-	lval := parameters[1].GetBytesAt(0)
-	rval := parameters[2].GetBytesAt(0)
-	flag := vector.MustFixedColWithTypeCheck[uint8](parameters[3])[0]
-	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-
-	if ivec.IsConst() {
-		if ivec.IsConstNull() {
-			nulls.AddRange(result.GetResultVector().GetNulls(), 0, uint64(length))
-		} else {
-			val := icol[0].GetByteSlice(iarea)
-			var r bool
-			switch flag {
-			case 0:
-				r = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-			case 1:
-				r = compareFunc(val, lval) > 0 && compareFunc(val, rval) <= 0
-			case 2:
-				r = compareFunc(val, lval) >= 0 && compareFunc(val, rval) < 0
-			case 3:
-				r = compareFunc(val, lval) > 0 && compareFunc(val, rval) < 0
-			}
-
-			for i := range length {
-				res[i] = r
-			}
+	// Keep the endpoint choice outside the numeric loop.
+	switch flag {
+	case 0:
+		for i := range out {
+			out[i] = values[i] >= lo && values[i] <= hi
 		}
-	} else if ivec.HasNull() {
-		iNulls := ivec.GetNulls()
-		rNulls := result.GetResultVector().GetNulls()
-		for i := range length {
-			if iNulls.Contains(uint64(i)) {
-				res[i] = false
-				rNulls.Add(uint64(i))
-			} else {
-				val := icol[i].GetByteSlice(iarea)
-				switch flag {
-				case 0:
-					res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-				case 1:
-					res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) <= 0
-				case 2:
-					res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) < 0
-				case 3:
-					res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) < 0
-				}
-			}
+	case 1:
+		for i := range out {
+			out[i] = values[i] > lo && values[i] <= hi
 		}
-	} else if ivec.GetSorted() {
-		var lowerBoundFunc func(i int) bool
-		if flag&1 == 0 {
-			lowerBoundFunc = func(i int) bool {
-				return compareFunc(icol[i].GetByteSlice(iarea), lval) >= 0
-			}
-		} else {
-			lowerBoundFunc = func(i int) bool {
-				return compareFunc(icol[i].GetByteSlice(iarea), lval) > 0
-			}
+	case 2:
+		for i := range out {
+			out[i] = values[i] >= lo && values[i] < hi
 		}
-		lowerBound := sort.Search(len(icol), lowerBoundFunc)
-
-		var upperBoundFunc func(i int) bool
-		if flag&2 == 0 {
-			upperBoundFunc = func(i int) bool {
-				return compareFunc(icol[i].GetByteSlice(iarea), rval) > 0
-			}
-		} else {
-			upperBoundFunc = func(i int) bool {
-				return compareFunc(icol[i].GetByteSlice(iarea), rval) >= 0
-			}
-		}
-		upperBound := sort.Search(len(icol), upperBoundFunc)
-
-		for i := range lowerBound {
-			res[i] = false
-		}
-		for i := lowerBound; i < upperBound; i++ {
-			res[i] = true
-		}
-		for i := upperBound; i < length; i++ {
-			res[i] = false
-		}
-	} else {
-		switch flag {
-		case 0:
-			for i := range length {
-				val := icol[i].GetByteSlice(iarea)
-				res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) <= 0
-			}
-		case 1:
-			for i := range length {
-				val := icol[i].GetByteSlice(iarea)
-				res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) <= 0
-			}
-		case 2:
-			for i := range length {
-				val := icol[i].GetByteSlice(iarea)
-				res[i] = compareFunc(val, lval) >= 0 && compareFunc(val, rval) < 0
-			}
-		case 3:
-			for i := range length {
-				val := icol[i].GetByteSlice(iarea)
-				res[i] = compareFunc(val, lval) > 0 && compareFunc(val, rval) < 0
-			}
+	case 3:
+		for i := range out {
+			out[i] = values[i] > lo && values[i] < hi
 		}
 	}
+}
 
-	return nil
+// An open endpoint excludes equality, so the comparison must be at least
+// +1 at the lower bound or at most -1 at the upper bound.
+func rangeCompared[T types.FixedSizeTExceptStrType](args []*vector.Vector, out []bool, flag uint8, compare func(T, T) int) {
+	values := vector.MustFixedColWithTypeCheck[T](args[0])
+	lo := vector.GetFixedAtWithTypeCheck[T](args[1], 0)
+	hi := vector.GetFixedAtWithTypeCheck[T](args[2], 0)
+	minLower, maxUpper := int(flag&1), -int(flag>>1)
+	if args[0].GetSorted() && !args[0].HasNull() {
+		start := sort.Search(len(out), func(i int) bool { return compare(values[i], lo) >= minLower })
+		end := sort.Search(len(out), func(i int) bool { return compare(values[i], hi) > maxUpper })
+		fillSortedRange(out, start, end)
+		return
+	}
+	for i := range out {
+		out[i] = compare(values[i], lo) >= minLower && compare(values[i], hi) <= maxUpper
+	}
+}
+
+func rangeBytes(args []*vector.Vector, out []bool, flag uint8, prefix bool) {
+	compare := bytes.Compare
+	if prefix {
+		compare = types.PrefixCompare
+	}
+	values, area := vector.MustVarlenaRawData(args[0])
+	lo, hi := args[1].GetBytesAt(0), args[2].GetBytesAt(0)
+	minLower, maxUpper := int(flag&1), -int(flag>>1)
+	if args[0].GetSorted() && !args[0].HasNull() {
+		start := sort.Search(len(out), func(i int) bool { return compare(values[i].GetByteSlice(area), lo) >= minLower })
+		end := sort.Search(len(out), func(i int) bool { return compare(values[i].GetByteSlice(area), hi) > maxUpper })
+		fillSortedRange(out, start, end)
+		return
+	}
+	if args[0].HasNull() {
+		nsp := args[0].GetNulls()
+		for i := range out {
+			if nsp.Contains(uint64(i)) {
+				out[i] = false
+				continue
+			}
+			v := values[i].GetByteSlice(area)
+			out[i] = compare(v, lo) >= minLower && compare(v, hi) <= maxUpper
+		}
+		return
+	}
+	// Keep comparisons direct in the dense loop.
+	for i := range out {
+		v := values[i].GetByteSlice(area)
+		if prefix {
+			out[i] = types.PrefixCompare(v, lo) >= minLower && types.PrefixCompare(v, hi) <= maxUpper
+		} else {
+			out[i] = bytes.Compare(v, lo) >= minLower && bytes.Compare(v, hi) <= maxUpper
+		}
+	}
 }

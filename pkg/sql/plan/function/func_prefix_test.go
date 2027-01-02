@@ -258,3 +258,25 @@ func TestPrefixInRangeAdvanced(t *testing.T) {
 		tc.check(t, proc, PrefixInRange)
 	}
 }
+
+func TestPrefixInRangeRowFlags(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	newFunctionCase("NULL and invalid flags do not affect adjacent rows",
+		wantColumn(types.T_bool, []bool{false, true, false, false, true}, 0),
+		varcharCol("a1", "a2", "a3", "b1", "b2"),
+		varcharCol("a"), varcharCol("b"),
+		inputColumn(types.T_uint8, []uint8{0, 0, 1, 4, 1}, 0)).check(t, proc, PrefixInRange)
+}
+
+func TestPrefixRangeRowBounds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	want := wantColumn(types.T_bool, []bool{false, true, false, false, false}, 2, 4)
+	values := constValue(types.T_varchar, "a1")
+	lower := inputColumn(types.T_varchar, []string{"z", "a", "a", "a", "a"}, 2)
+	upper := inputColumn(types.T_varchar, []string{"b", "b", "b", "0", "b"}, 4)
+	newFunctionCase("prefix_between with varying bounds", want, values, lower, upper).check(t, proc, PrefixBetween)
+	newFunctionCase("prefix_in_range with varying bounds", want, values, lower, upper,
+		inputColumn(types.T_uint8, []uint8{0})).check(t, proc, PrefixInRange)
+}
