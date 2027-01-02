@@ -16,10 +16,13 @@ package function
 
 import (
 	"context"
+	"math"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -799,6 +802,95 @@ func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 			require.True(t, resultVec.IsNull(uint64(i)))
 		}
 	})
+}
+
+func TestLeastGreatestVarlenCapacity(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := types.T_text.ToType()
+	input := vector.NewVec(typ)
+	defer input.Free(proc.Mp())
+	const limit = 1 << 20
+	for _, s := range []string{"first", strings.Repeat("z", limit), "last"} {
+		require.NoError(t, vector.AppendBytes(input, []byte(s), false, proc.Mp()))
+	}
+	args := []*vector.Vector{input, input}
+	for _, tc := range []struct {
+		name string
+		fn   fEvalFn
+	}{{"least", leastFn}, {"greatest", greatestFn}} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Only the output pool is limited. Descriptors fit, but the
+			// second row's payload cannot fit alongside them.
+			mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+			require.NoError(t, err)
+			defer mpool.DeleteMPool(mp)
+			result := vector.NewFunctionResultWrapper(typ, mp)
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(3))
+			err = tc.fn(args, result, proc, 3, nil)
+			require.True(t, mpool.IsMPoolCapacityFailure(err), "got %v", err)
+			require.Equal(t, 1, result.GetResultVector().Length())
+
+			// Reuse after the failure must preserve the final active row.
+			require.NoError(t, result.PreExtendAndReset(3))
+			selected := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}}
+			require.NoError(t, tc.fn(args, result, proc, 3, selected))
+			out := result.GetResultVector()
+			require.Equal(t, 3, out.Length())
+			require.Equal(t, 1, out.GetNulls().Count())
+			require.True(t, out.IsNull(1))
+			require.Equal(t, "first", string(out.GetBytesAt(0)))
+			require.Equal(t, "last", string(out.GetBytesAt(2)))
+		})
+	}
+}
+
+func TestLeastGreatestStrictComparison(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	negativeZero := math.Copysign(0, -1)
+	c := NewFunctionTestCase(proc, []FunctionTestInput{
+		inputColumn(types.T_float64, []float64{negativeZero, math.NaN(), 1}),
+		inputColumn(types.T_float64, []float64{0, 1, math.NaN()}),
+	}, NewFunctionTestResult(types.T_float64.ToType(), false, nil, nil), leastFn)
+	defer c.Free()
+	for _, fn := range []fEvalFn{leastFn, greatestFn} {
+		require.NoError(t, c.result.PreExtendAndReset(3))
+		require.NoError(t, fn(c.parameters, c.result, proc, 3, nil))
+		got := vector.MustFixedColWithTypeCheck[float64](c.result.GetResultVector())
+		require.Equal(t, math.Float64bits(negativeZero), math.Float64bits(got[0]))
+		require.True(t, math.IsNaN(got[1]))
+		require.Equal(t, 1.0, got[2])
+	}
+}
+
+func TestLeastGreatestFixedSelection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	c := NewFunctionTestCase(proc, []FunctionTestInput{
+		constValue(types.T_int64, int64(4)),
+		inputColumn(types.T_int64, []int64{5, 6, 7, 8}, 2),
+		int64Col(1, 2, 3, 9),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil), leastFn)
+	defer c.Free()
+	// A reused bitmap may contain bits outside the active batch.
+	c.parameters[1].GetNulls().Add(100)
+	selected := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true, true}}
+	for _, tc := range []struct {
+		fn          fEvalFn
+		first, last int64
+	}{{leastFn, 1, 4}, {greatestFn, 5, 9}} {
+		require.NoError(t, c.result.PreExtendAndReset(4))
+		require.NoError(t, tc.fn(c.parameters, c.result, proc, 4, selected))
+		out := c.result.GetResultVector()
+		require.Equal(t, 2, out.GetNulls().Count())
+		require.True(t, out.IsNull(1))
+		require.True(t, out.IsNull(2))
+		got := vector.MustFixedColWithTypeCheck[int64](out)
+		require.Equal(t, tc.first, got[0])
+		require.Equal(t, tc.last, got[3])
+	}
 }
 
 func TestLeastGreatestYearNumericExecutor(t *testing.T) {
