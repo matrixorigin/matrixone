@@ -71,9 +71,9 @@ const (
 	// served for this many times as long as it took to load. An index with constant writes
 	// then spends at most about 1/11 of the time on loads, which searches have to wait for.
 	refreshLoadRatio = 10
-	// refreshRetryInterval is the time between two attempts to replace an entry if the new
-	// generation does not fit beside it.
-	refreshRetryInterval = 100 * time.Millisecond
+	// refreshRetryInterval is the time between two attempts to replace an entry, if one
+	// failed or the new generation does not fit beside the old one.
+	refreshRetryInterval = time.Second
 	// appendBuckets is the size of VectorIndexCache.appendedAt.
 	appendBuckets = 1 << 12
 )
@@ -1814,7 +1814,9 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		}
 		algo := value.(*VectorIndexSearch)
 		if loaded {
-			c.refreshOutdated(sqlproc, key, algo, rt.EmitDone)
+			if fresh := c.refreshOutdated(sqlproc, key, algo, newalgo, rt.EmitDone); fresh != nil {
+				algo, loaded = fresh, false // this caller loaded it
+			}
 		} else {
 			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
 			if retry {
@@ -1923,7 +1925,9 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		}
 		algo := value.(*VectorIndexSearch)
 		if loaded {
-			c.refreshOutdated(sqlproc, key, algo, rt.EmitDone)
+			if fresh := c.refreshOutdated(sqlproc, key, algo, newalgo, rt.EmitDone); fresh != nil {
+				algo, loaded = fresh, false // this caller loaded it
+			}
 		} else {
 			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
 			if retry {
@@ -2167,47 +2171,107 @@ func (c *VectorIndexCache) markOutdatedLoader(key string, entry *VectorIndexSear
 	}
 }
 
-// refreshOutdated starts to replace a resident entry that lacks a local append which this
-// search can see. The caller then finds the entry evicted and loads the new generation.
-// Searches that run on the old one finish on it, and nobody waits for them: the eviction,
-// which does, has its own goroutine.
+// refreshOutdated replaces a resident entry that lacks a local append which this search can
+// see. It loads the new generation first and returns it. Until then the old one serves all
+// other searches, and the ones that still run on it finish on it. It returns nil if the entry
+// was not replaced: this search can use the old entry then, if that is still resident.
 //
 // A search with an older snapshot leaves the entry alone, since it would load the same old
 // generation again. refreshLoadRatio limits the cost of frequent appends.
 //
 // If the new generation does not fit into the memory limit beside the old one, the entry is
-// replaced only at a moment without searches. A stale result is better than a search that
+// only evicted at a moment without searches. A stale result is better than a search that
 // fails because the cache is full.
-func (c *VectorIndexCache) refreshOutdated(sqlproc *sqlexec.SqlProcess, key string, s *VectorIndexSearch, done <-chan struct{}) {
-	commitTS := s.outdatedBy.Load()
-	if commitTS == nil || s.Status.Load() != STATUS_LOADED || s.evicting.Load() {
-		return
+func (c *VectorIndexCache) refreshOutdated(
+	sqlproc *sqlexec.SqlProcess, key string, old *VectorIndexSearch, newalgo VectorIndexSearchIf, done <-chan struct{},
+) (fresh *VectorIndexSearch) {
+	commitTS := old.outdatedBy.Load()
+	if commitTS == nil || old.Status.Load() != STATUS_LOADED || old.evicting.Load() {
+		return nil
 	}
 	now := time.Now()
-	if now.Sub(time.UnixMicro(s.LastUpdate.Load())) < refreshLoadRatio*time.Duration(s.loadTime.Load()) ||
-		now.UnixMicro() < s.refreshAt.Load() {
-		return
+	if now.Sub(time.UnixMicro(old.LastUpdate.Load())) < refreshLoadRatio*time.Duration(old.loadTime.Load()) ||
+		now.UnixMicro() < old.refreshAt.Load() {
+		return nil
 	}
 	if snapshot, ok := sqlproc.ReadSnapshotTS(); !ok || snapshot.Less(*commitTS) {
-		return
+		return nil
 	}
-	if !s.refreshing.CompareAndSwap(false, true) {
-		return
+	if !old.refreshing.CompareAndSwap(false, true) {
+		return nil
 	}
-	if !c.gov().makeRoomBeside(key, s) {
-		if !c.evictIdleEntry(key, s, ReasonGenerationChanged) {
-			s.refreshAt.Store(now.Add(refreshRetryInterval).UnixMicro())
-			s.refreshing.Store(false)
+	defer func() {
+		if fresh == nil {
+			old.refreshAt.Store(time.Now().Add(refreshRetryInterval).UnixMicro())
+			old.refreshing.Store(false)
 		}
-		return
+	}()
+	fresh, err := c.loadBeside(sqlproc, key, old, newalgo, done)
+	if err != nil {
+		logutil.Debugf("[veccache] index %s keeps its old generation: %v", key, err)
+		c.evictIdleEntry(key, old, ReasonGenerationChanged)
 	}
-	go c.evictEntry(key, s, ReasonGenerationChanged)
-	select {
-	case <-s.evictingCh:
-	case <-s.destroyed:
-	case <-searchCtx(sqlproc).Done():
-	case <-done:
+	return fresh
+}
+
+// loadBeside loads a new generation while old still serves, and puts it in the place of old.
+// If it fails, old is unchanged and newalgo is destroyed, so the caller can load it again.
+func (c *VectorIndexCache) loadBeside(
+	sqlproc *sqlexec.SqlProcess, key string, old *VectorIndexSearch, newalgo VectorIndexSearchIf, done <-chan struct{},
+) (*VectorIndexSearch, error) {
+	fresh := newVectorIndexSearch(newalgo)
+	fresh.commitFloor = old.commitFloor
+	fresh.setLoaderSnapshot(sqlproc)
+	published := false
+	defer func() {
+		if !published {
+			fresh.Destroy()
+		}
+	}()
+	if err := fresh.preload(sqlproc, done); err != nil {
+		return nil, err
 	}
+	release, err := c.gov().makeRoomBeside(sqlproc, key, old, fresh)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	var empty bool
+	if err := fresh.load(sqlproc, done, &empty); err != nil {
+		return nil, err
+	}
+	if empty {
+		return nil, moerr.NewInternalErrorNoCtx("the new generation is empty")
+	}
+	if !c.replace(key, old, fresh) {
+		return nil, moerr.NewInternalErrorNoCtx("the old generation was evicted")
+	}
+	published = true
+	c.markOutdatedLoader(key, fresh)
+	c.gov().chargeAndEnforce(sqlproc, key, fresh)
+	return fresh, nil
+}
+
+// replace puts fresh in the place of old and retires old. It returns false if another
+// goroutine evicts old, or if a newer commit floor excludes the snapshot of fresh.
+func (c *VectorIndexCache) replace(key string, old, fresh *VectorIndexSearch) bool {
+	c.committedMu.RLock()
+	defer c.committedMu.RUnlock()
+	// Only the goroutine that begins the eviction may take old out of IndexMap.
+	if c.commitFloor(key, fresh.Algo) != fresh.commitFloor || !old.beginEviction(false) {
+		return false
+	}
+	// As in evict: both records exist before old leaves IndexMap, and until it is destroyed.
+	done := make(chan struct{})
+	c.evictInFlight.Store(done, key)
+	c.retiring.Store(old, struct{}{})
+	swapped := c.IndexMap.CompareAndSwap(key, old, fresh)
+	go func() { // it waits for the searches on old
+		defer c.finishEviction(done)
+		defer c.retiring.Delete(old)
+		old.DestroyWithReason(ReasonGenerationChanged)
+	}()
+	return swapped
 }
 
 // RemoveAllGenerations drops the index's CURRENT entry and every named-snapshot generation of
