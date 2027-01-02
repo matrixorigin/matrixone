@@ -141,6 +141,16 @@ async function releaseSupersededRuns({ github, context, core, runId, wait = slee
   await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery });
 }
 
+async function listActiveRuns(github, recovery, params) {
+  for (;;) {
+    const { data } = await recovery.read(() => github.rest.actions.listWorkflowRuns(params));
+    if (data.total_count > params.per_page) throw new Error('Too many active runs; inspect cancellation manually');
+    if (data.total_count === data.workflow_runs.length) return data.workflow_runs;
+    // Discard partial results and share the cleanup retry budget across all statuses.
+    if (!await recovery.pause(identityRetryDelayMs)) throw new Error('Incomplete active run history');
+  }
+}
+
 // Both policies use the same bounded discovery, teardown grace and escalation.
 async function findActiveRuns(github, repo, nativeId, branch, matches, recovery, approvalId) {
   const candidates = new Map();
@@ -148,12 +158,10 @@ async function findActiveRuns(github, repo, nativeId, branch, matches, recovery,
   // unexpectedly incomplete response rather than silently claiming recovery.
   for (const workflowId of approvalId ? [nativeId, approvalId] : [nativeId]) {
     for (const status of active) {
-      const { data } = await recovery.read(() => github.rest.actions.listWorkflowRuns({
+      const runs = await listActiveRuns(github, recovery, {
         ...repo, workflow_id: workflowId, branch, event: 'pull_request_target', status, per_page: 100,
-      }));
-      if (data.total_count > 100) throw new Error('Too many active runs; inspect cancellation manually');
-      if (data.total_count !== data.workflow_runs.length) throw new Error('Incomplete active run history');
-      for (const run of data.workflow_runs) {
+      });
+      for (const run of runs) {
         if (run.workflow_id === workflowId && matches(run)) candidates.set(run.id, run);
       }
     }
