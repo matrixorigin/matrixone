@@ -7783,24 +7783,59 @@ type spatialPredicateFixture struct {
 	want        bool
 }
 
-func spatialPredicateFixtures(name string, rows []spatialPredicateFixture, nullLeft, nullRight string) []scalarCase {
+func spatialBatch(name string, rows []spatialPredicateFixture) scalarCase {
 	left := make([]string, len(rows))
 	right := make([]string, len(rows))
 	want := make([]bool, len(rows))
 	for i, row := range rows {
 		left[i], right[i], want[i] = row.left, row.right, row.want
 	}
+	return namedCase(name,
+		NewFunctionTestResult(types.T_bool.ToType(), false, want, make([]bool, len(rows))),
+		NewFunctionTestInput(types.T_geometry.ToType(), left, make([]bool, len(rows))),
+		NewFunctionTestInput(types.T_geometry.ToType(), right, make([]bool, len(rows))),
+	)
+}
+
+func spatialPredicateFixtures(name string, rows []spatialPredicateFixture, nullLeft, nullRight string) []scalarCase {
 	return []scalarCase{
-		namedCase(name+" basic",
-			NewFunctionTestResult(types.T_bool.ToType(), false, want, make([]bool, len(rows))),
-			NewFunctionTestInput(types.T_geometry.ToType(), left, make([]bool, len(rows))),
-			NewFunctionTestInput(types.T_geometry.ToType(), right, make([]bool, len(rows))),
-		),
+		spatialBatch(name+" basic", rows),
 		namedCase(name+" null",
 			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
 			NewFunctionTestInput(types.T_geometry.ToType(), []string{nullLeft}, []bool{true}),
 			NewFunctionTestInput(types.T_geometry.ToType(), []string{nullRight}, nil),
 		),
+	}
+}
+
+func checkSpatialBatch(t *testing.T, proc *process.Process, fn executeLogicOfOverload, name string, rows []spatialPredicateFixture) {
+	t.Helper()
+	tc := spatialBatch(name, rows)
+	checkNamedFunction(t, proc, fn, tc.info, tc.expect, tc.inputs...)
+}
+
+func checkInvalidSpatialInput(t *testing.T, proc *process.Process, fn executeLogicOfOverload, left, right string) {
+	t.Helper()
+	tc := spatialBatch("invalid geometry", []spatialPredicateFixture{{left, right, false}})
+	test := NewFunctionTestCase(proc, tc.inputs, tc.expect, fn)
+	ok, info := test.RunAndFree()
+	require.False(t, ok)
+	require.Contains(t, info, "invalid geometry payload")
+}
+
+type collectionCase struct {
+	name, left, right string
+	want              bool
+}
+
+func checkCollections(t *testing.T, predicate func([]byte, []byte) (bool, error), cases []collectionCase) {
+	t.Helper()
+	for _, tc := range cases {
+		left := encodeGeometryPayload(tc.left, 0, false)
+		right := encodeGeometryPayload(tc.right, 0, false)
+		got, err := predicate(left, right)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, got, tc.name)
 	}
 }
 
@@ -7831,169 +7866,61 @@ func TestStContains(t *testing.T) {
 
 func TestStContainsRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false})
-
-	unsupportedInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"GEOMETRYCOLLECTION("},
-			[]bool{false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"LINESTRING(0 0,2 0)"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, unsupportedInputs, expect, StContains)
-	succeed, info := tcc.RunAndFree()
-	require.False(t, succeed)
-	require.Contains(t, info, "invalid geometry payload")
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(3 3)", "POINT(1.5 1.5)"},
-			[]bool{false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, false})
-	tcc = NewFunctionTestCase(proc, holeInputs, holeExpect, StContains)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkInvalidSpatialInput(t, proc, StContains, "GEOMETRYCOLLECTION(", "LINESTRING(0 0,2 0)")
+	checkSpatialBatch(t, proc, StContains, "polygon hole", []spatialPredicateFixture{
+		{"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "POINT(3 3)", true},
+		{"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "POINT(1.5 1.5)", false},
+	})
 }
 
 func TestStContainsWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POINT(5 0)",
-				"LINESTRING(0 0,2 0)",
-				"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-				"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-				"POINT(1 1)",
-				"MULTIPOINT((0.5 0),(5 0))",
-				"MULTIPOINT((0.5 0.5),(4.5 1))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true, true, true, true}, []bool{false, false, false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StContains)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
-
-	negativeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-				"POINT(2 2)",
-				"MULTIPOINT((0 0),(5 0))",
-				"MULTIPOINT((0 0),(4.5 1))",
-			},
-			[]bool{false, false, false, false, false, false}),
-	}
-	negativeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, false, true, true}, []bool{false, false, false, false, false, false})
-	tcc = NewFunctionTestCase(proc, negativeInputs, negativeExpect, StContains)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkSpatialBatch(t, proc, StContains, "positive", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "POINT(5 0)", true},
+		{"MULTILINESTRING((0 0,1 0),(1 0,2 0))", "LINESTRING(0 0,2 0)", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", true},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", true},
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "MULTIPOINT((0.5 0),(5 0))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTIPOINT((0.5 0.5),(4.5 1))", true},
+	})
+	checkSpatialBatch(t, proc, StContains, "negative", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "POINT(0 0)", false},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "LINESTRING(0 0,2 0)", false},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "POLYGON((1 0,5 0,5 2,1 2,1 0))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(2 2)", false},
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "MULTIPOINT((0 0),(5 0))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTIPOINT((0 0),(4.5 1))", true},
+	})
 }
 
 func TestStContainsWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1 1.5,2 1.5)",
-			},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, false, false})
-	checkFunction(t, proc, StContains, expect, inputs...)
+	checkSpatialBatch(t, proc, StContains, "PolygonHoleLines", []spatialPredicateFixture{
+		{polygon, "LINESTRING(2.5 2.5,3.5 3.5)", true},
+		{polygon, "LINESTRING(-1 1.5,5 1.5)", false},
+		{polygon, "LINESTRING(1 1,2 1)", false},
+		{polygon, "LINESTRING(1 1.5,2 1.5)", false},
+	})
 }
 
 func TestStContainsWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				polygon,
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	checkFunction(t, proc, StContains, expect, inputs...)
+	checkSpatialBatch(t, proc, StContains, "PolygonHolePolygons", []spatialPredicateFixture{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, polygon, true},
+	})
 }
 
 func TestStContainsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection contains point on member line interior",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			right: "POINT(3 0)",
-			want:  true,
-		},
-		{
-			name:  "collection contains collection when all members match",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			want:  true,
-		},
-		{
-			name:  "collection does not contain uncovered member",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryContains(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryContains, []collectionCase{
+		{"collection contains point on member line interior", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", "POINT(3 0)", true},
+		{"collection contains collection when all members match", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", true},
+		{"collection does not contain uncovered member", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", false},
+	})
 }
 
 func initStWithinTestCase() []scalarCase {
@@ -8023,169 +7950,61 @@ func TestStWithin(t *testing.T) {
 
 func TestStWithinRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false})
-
-	unsupportedInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"GEOMETRYCOLLECTION("},
-			[]bool{false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(5 5)"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, unsupportedInputs, expect, StWithin)
-	succeed, info := tcc.RunAndFree()
-	require.False(t, succeed)
-	require.Contains(t, info, "invalid geometry payload")
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(3 3)", "POINT(1.5 1.5)"},
-			[]bool{false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, false})
-	tcc = NewFunctionTestCase(proc, holeInputs, holeExpect, StWithin)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkInvalidSpatialInput(t, proc, StWithin, "GEOMETRYCOLLECTION(", "POINT(5 5)")
+	checkSpatialBatch(t, proc, StWithin, "polygon hole", []spatialPredicateFixture{
+		{"POINT(3 3)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+		{"POINT(1.5 1.5)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+	})
 }
 
 func TestStWithinWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POINT(5 0)",
-				"LINESTRING(0 0,2 0)",
-				"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-				"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-				"POINT(1 1)",
-				"MULTIPOINT((0.5 0),(5 0))",
-				"MULTIPOINT((0.5 0.5),(4.5 1))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true, true, true, true}, []bool{false, false, false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StWithin)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
-
-	negativeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-				"POINT(2 2)",
-				"MULTIPOINT((0 0),(5 0))",
-				"MULTIPOINT((0 0),(4.5 1))",
-			},
-			[]bool{false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false}),
-	}
-	negativeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, false, true, true}, []bool{false, false, false, false, false, false})
-	tcc = NewFunctionTestCase(proc, negativeInputs, negativeExpect, StWithin)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkSpatialBatch(t, proc, StWithin, "positive", []spatialPredicateFixture{
+		{"POINT(5 0)", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", true},
+		{"LINESTRING(0 0,2 0)", "MULTILINESTRING((0 0,1 0),(1 0,2 0))", true},
+		{"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+		{"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+		{"POINT(1 1)", "MULTIPOINT((0 0),(1 1))", true},
+		{"MULTIPOINT((0.5 0),(5 0))", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", true},
+		{"MULTIPOINT((0.5 0.5),(4.5 1))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+	})
+	checkSpatialBatch(t, proc, StWithin, "negative", []spatialPredicateFixture{
+		{"POINT(0 0)", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", false},
+		{"LINESTRING(0 0,2 0)", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", false},
+		{"POLYGON((1 0,5 0,5 2,1 2,1 0))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", false},
+		{"POINT(2 2)", "MULTIPOINT((0 0),(1 1))", false},
+		{"MULTIPOINT((0 0),(5 0))", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", true},
+		{"MULTIPOINT((0 0),(4.5 1))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+	})
 }
 
 func TestStWithinWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1 1.5,2 1.5)",
-			},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, false, false})
-	checkFunction(t, proc, StWithin, expect, inputs...)
+	checkSpatialBatch(t, proc, StWithin, "PolygonHoleLines", []spatialPredicateFixture{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, false},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, false},
+	})
 }
 
 func TestStWithinWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	checkFunction(t, proc, StWithin, expect, inputs...)
+	checkSpatialBatch(t, proc, StWithin, "PolygonHolePolygons", []spatialPredicateFixture{
+		{"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", polygon, true},
+		{"POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon, false},
+		{polygon, polygon, true},
+	})
 }
 
 func TestStWithinWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "point within collection member line",
-			left:  "POINT(3 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			want:  true,
-		},
-		{
-			name:  "collection within collection when all members match",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  true,
-		},
-		{
-			name:  "collection not within when one member is outside",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryWithin(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryWithin, []collectionCase{
+		{"point within collection member line", "POINT(3 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", true},
+		{"collection within collection when all members match", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", true},
+		{"collection not within when one member is outside", "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", false},
+	})
 }
 
 func initStIntersectsTestCase() []scalarCase {
@@ -8215,114 +8034,40 @@ func TestStIntersects(t *testing.T) {
 
 func TestStIntersectsRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false})
-
-	unsupportedInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"GEOMETRYCOLLECTION("},
-			[]bool{false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(1 1)"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, unsupportedInputs, expect, StIntersects)
-	succeed, info := tcc.RunAndFree()
-	require.False(t, succeed)
-	require.Contains(t, info, "invalid geometry payload")
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(3 3)", "POINT(1.5 1.5)"},
-			[]bool{false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, false})
-	tcc = NewFunctionTestCase(proc, holeInputs, holeExpect, StIntersects)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkInvalidSpatialInput(t, proc, StIntersects, "GEOMETRYCOLLECTION(", "POINT(1 1)")
+	checkSpatialBatch(t, proc, StIntersects, "polygon hole", []spatialPredicateFixture{
+		{"POINT(3 3)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+		{"POINT(1.5 1.5)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+	})
 }
 
 func TestStIntersectsWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1.25 1.5,1.75 1.5)",
-			},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, false}, []bool{false, false, false, false})
-	checkFunction(t, proc, StIntersects, expect, inputs...)
+	checkSpatialBatch(t, proc, StIntersects, "PolygonHoleLines", []spatialPredicateFixture{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, true},
+		{"LINESTRING(1 1,2 1)", polygon, true},
+		{"LINESTRING(1.25 1.5,1.75 1.5)", polygon, false},
+	})
 }
 
 func TestStIntersectsWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				polygon,
-				polygon,
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				"POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))",
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, []bool{false, false, false})
-	checkFunction(t, proc, StIntersects, expect, inputs...)
+	checkSpatialBatch(t, proc, StIntersects, "PolygonHolePolygons", []spatialPredicateFixture{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", true},
+		{polygon, "POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))", false},
+	})
 }
 
 func TestStIntersectsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection intersects point on member line",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "POINT(3 0)",
-			want:  true,
-		},
-		{
-			name:  "point intersects collection",
-			left:  "POINT(3 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  true,
-		},
-		{
-			name:  "nested collection intersects point",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "POINT(0 0)",
-			want:  true,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryIntersects(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryIntersects, []collectionCase{
+		{"collection intersects point on member line", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "POINT(3 0)", true},
+		{"point intersects collection", "POINT(3 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", true},
+		{"nested collection intersects point", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "POINT(0 0)", true},
+	})
 }
 
 func TestStIntersectsRejectExcessiveGeometryCollectionDepth(t *testing.T) {
@@ -8370,114 +8115,40 @@ func TestStDisjoint(t *testing.T) {
 
 func TestStDisjointRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false})
-
-	unsupportedInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"GEOMETRYCOLLECTION("},
-			[]bool{false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(1 1)"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, unsupportedInputs, expect, StDisjoint)
-	succeed, info := tcc.RunAndFree()
-	require.False(t, succeed)
-	require.Contains(t, info, "invalid geometry payload")
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(3 3)", "POINT(1.5 1.5)"},
-			[]bool{false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true}, []bool{false, false})
-	tcc = NewFunctionTestCase(proc, holeInputs, holeExpect, StDisjoint)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkInvalidSpatialInput(t, proc, StDisjoint, "GEOMETRYCOLLECTION(", "POINT(1 1)")
+	checkSpatialBatch(t, proc, StDisjoint, "polygon hole", []spatialPredicateFixture{
+		{"POINT(3 3)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+		{"POINT(1.5 1.5)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+	})
 }
 
 func TestStDisjointWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1.25 1.5,1.75 1.5)",
-			},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, true}, []bool{false, false, false, false})
-	checkFunction(t, proc, StDisjoint, expect, inputs...)
+	checkSpatialBatch(t, proc, StDisjoint, "PolygonHoleLines", []spatialPredicateFixture{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, false},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, false},
+		{"LINESTRING(1.25 1.5,1.75 1.5)", polygon, true},
+	})
 }
 
 func TestStDisjointWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				polygon,
-				polygon,
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				"POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))",
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, true}, []bool{false, false, false})
-	checkFunction(t, proc, StDisjoint, expect, inputs...)
+	checkSpatialBatch(t, proc, StDisjoint, "PolygonHolePolygons", []spatialPredicateFixture{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", false},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, "POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))", true},
+	})
 }
 
 func TestStDisjointWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection disjoint from outside point",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "POINT(1 1)",
-			want:  true,
-		},
-		{
-			name:  "point not disjoint from collection",
-			left:  "POINT(3 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  false,
-		},
-		{
-			name:  "nested collection not disjoint from point",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "POINT(0 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryDisjoint(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryDisjoint, []collectionCase{
+		{"collection disjoint from outside point", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "POINT(1 1)", true},
+		{"point not disjoint from collection", "POINT(3 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", false},
+		{"nested collection not disjoint from point", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "POINT(0 0)", false},
+	})
 }
 
 func initStTouchesTestCase() []scalarCase {
@@ -8506,6 +8177,7 @@ func TestStTouches(t *testing.T) {
 }
 
 func TestStTouchesRejectInvalidInput(t *testing.T) {
+
 	invalidLeft := encodeGeometryPayload("GEOMETRYCOLLECTION(", 0, false)
 	validRight := encodeGeometryPayload("POINT(1 1)", 0, false)
 	touched, err := geometryTouches(invalidLeft, validRight)
@@ -8514,159 +8186,59 @@ func TestStTouchesRejectInvalidInput(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid geometry payload")
 
 	proc := testutil.NewProcess(t)
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(0 1)", "POINT(1 1.5)", "POINT(3 3)"},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, []bool{false, false, false})
-	checkFunction(t, proc, StTouches, holeExpect, holeInputs...)
+	checkSpatialBatch(t, proc, StTouches, "polygon hole", []spatialPredicateFixture{
+		{"POINT(0 1)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+		{"POINT(1 1.5)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+		{"POINT(3 3)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+	})
 }
 
 func TestStTouchesWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"LINESTRING(1 0,3 0)",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(3 3))",
-				"LINESTRING(0 0,2 0)",
-				"MULTIPOINT((2 1),(7 7))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2 0,2 2)",
-				"MULTILINESTRING((0 0,1 0),(3 0,4 0))",
-				"POINT(2 1)",
-				"LINESTRING(2 2,3 2)",
-				"LINESTRING(0 0,2 0)",
-				"MULTIPOINT((0 0),(3 3))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true, true, true, true}, []bool{false, false, false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StTouches)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
-
-	negativeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((1 0),(3 3))",
-				"MULTIPOINT((1 1),(7 7))",
-			},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(1 -1,1 1)",
-				"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-				"LINESTRING(0 0,2 0)",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false}),
-	}
-	negativeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, false}, []bool{false, false, false, false})
-	tcc = NewFunctionTestCase(proc, negativeInputs, negativeExpect, StTouches)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkSpatialBatch(t, proc, StTouches, "positive", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "LINESTRING(2 0,2 2)", true},
+		{"LINESTRING(1 0,3 0)", "MULTILINESTRING((0 0,1 0),(3 0,4 0))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "POINT(2 1)", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "LINESTRING(2 2,3 2)", true},
+		{"MULTIPOINT((0 0),(3 3))", "LINESTRING(0 0,2 0)", true},
+		{"LINESTRING(0 0,2 0)", "MULTIPOINT((0 0),(3 3))", true},
+		{"MULTIPOINT((2 1),(7 7))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+	})
+	checkSpatialBatch(t, proc, StTouches, "negative", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "LINESTRING(1 -1,1 1)", false},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "POLYGON((1 0,5 0,5 2,1 2,1 0))", false},
+		{"MULTIPOINT((1 0),(3 3))", "LINESTRING(0 0,2 0)", false},
+		{"MULTIPOINT((1 1),(7 7))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", false},
+	})
 }
 
 func TestStTouchesWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection touches point at member line endpoint",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "POINT(2 0)",
-			want:  true,
-		},
-		{
-			name:  "point touches collection",
-			left:  "POINT(4 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  true,
-		},
-		{
-			name:  "nested collection touches point",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "POINT(2 0)",
-			want:  true,
-		},
-		{
-			name:  "collection does not touch point on member interior",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "POINT(3 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryTouches(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryTouches, []collectionCase{
+		{"collection touches point at member line endpoint", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "POINT(2 0)", true},
+		{"point touches collection", "POINT(4 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", true},
+		{"nested collection touches point", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "POINT(2 0)", true},
+		{"collection does not touch point on member interior", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "POINT(3 0)", false},
+	})
 }
 
 func TestStTouchesWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1 1.5,2 1.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false}, []bool{false, false, false})
-	checkFunction(t, proc, StTouches, expect, inputs...)
+	checkSpatialBatch(t, proc, StTouches, "PolygonHoleLines", []spatialPredicateFixture{
+		{"LINESTRING(1 1,2 1)", polygon, true},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+	})
 }
 
 func TestStTouchesWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				polygon,
-				polygon,
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((2 2.5,3 2.5,3 3.5,2 3.5,2 2.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				polygon,
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, false})
-	checkFunction(t, proc, StTouches, expect, inputs...)
+	checkSpatialBatch(t, proc, StTouches, "PolygonHolePolygons", []spatialPredicateFixture{
+		{polygon, "POLYGON((2 2.5,3 2.5,3 3.5,2 3.5,2 2.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, polygon, false},
+	})
 }
 
 func initStCrossesTestCase() []scalarCase {
@@ -8711,64 +8283,23 @@ func TestStCrossesRejectInvalidInput(t *testing.T) {
 }
 
 func TestStCrossesWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection crosses line via member point",
-			left:  "GEOMETRYCOLLECTION(POINT(1 0),POINT(8 8))",
-			right: "LINESTRING(0 0,2 0)",
-			want:  true,
-		},
-		{
-			name:  "line crosses collection polygon member",
-			left:  "LINESTRING(-1 1,3 1)",
-			right: "GEOMETRYCOLLECTION(POINT(9 9),POLYGON((0 0,2 0,2 2,0 2,0 0)))",
-			want:  true,
-		},
-		{
-			name:  "nested collection crosses multipoint via nested line",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(LINESTRING(0 0,2 0)),POINT(8 8))",
-			right: "MULTIPOINT((1 0),(3 0))",
-			want:  true,
-		},
-		{
-			name:  "collection does not cross line at endpoint touch",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(8 8))",
-			right: "LINESTRING(0 0,2 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryCrosses(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryCrosses, []collectionCase{
+		{"collection crosses line via member point", "GEOMETRYCOLLECTION(POINT(1 0),POINT(8 8))", "LINESTRING(0 0,2 0)", true},
+		{"line crosses collection polygon member", "LINESTRING(-1 1,3 1)", "GEOMETRYCOLLECTION(POINT(9 9),POLYGON((0 0,2 0,2 2,0 2,0 0)))", true},
+		{"nested collection crosses multipoint via nested line", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(LINESTRING(0 0,2 0)),POINT(8 8))", "MULTIPOINT((1 0),(3 0))", true},
+		{"collection does not cross line at endpoint touch", "GEOMETRYCOLLECTION(POINT(0 0),POINT(8 8))", "LINESTRING(0 0,2 0)", false},
+	})
 }
 
 func TestStCrossesWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1 1.5,2 1.5)",
-			},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, false, false})
-	checkFunction(t, proc, StCrosses, expect, inputs...)
+	checkSpatialBatch(t, proc, StCrosses, "PolygonHoleLines", []spatialPredicateFixture{
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, true},
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, false},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, false},
+	})
 }
 
 func initStOverlapsTestCase() []scalarCase {
@@ -8812,121 +8343,40 @@ func TestStOverlapsRejectInvalidInput(t *testing.T) {
 
 func TestStOverlapsWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,3 0),(4 0,5 0))",
-				"LINESTRING(0 0,5 0)",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTIPOINT((0 0),(2 2),(4 4))",
-			},
-			[]bool{false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(1 0,4 0)",
-				"MULTILINESTRING((1 0,3 0),(6 0,7 0))",
-				"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-				"MULTIPOINT((1 1),(2 2))",
-				"MULTIPOINT((2 2),(3 3),(4 4))",
-			},
-			[]bool{false, false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true, true}, []bool{false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StOverlaps)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
-
-	negativeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"POINT(1 1)",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTIPOINT((0 0),(1 1),(2 2))",
-				"MULTIPOINT((0 0),(1 1))",
-			},
-			[]bool{false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((2 0,4 0),(6 0,8 0))",
-				"POLYGON((-1 -1,7 -1,7 3,-1 3,-1 -1))",
-				"MULTIPOINT((1 1),(2 2))",
-				"POINT(1 1)",
-				"MULTIPOINT((1 1),(2 2))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-			},
-			[]bool{false, false, false, false, false, false}),
-	}
-	negativeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, false, false, false}, []bool{false, false, false, false, false, false})
-	tcc = NewFunctionTestCase(proc, negativeInputs, negativeExpect, StOverlaps)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkSpatialBatch(t, proc, StOverlaps, "positive", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,3 0),(4 0,5 0))", "LINESTRING(1 0,4 0)", true},
+		{"LINESTRING(0 0,5 0)", "MULTILINESTRING((1 0,3 0),(6 0,7 0))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "POLYGON((1 0,5 0,5 2,1 2,1 0))", true},
+		{"MULTIPOINT((0 0),(1 1))", "MULTIPOINT((1 1),(2 2))", true},
+		{"MULTIPOINT((0 0),(2 2),(4 4))", "MULTIPOINT((2 2),(3 3),(4 4))", true},
+	})
+	checkSpatialBatch(t, proc, StOverlaps, "negative", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "MULTILINESTRING((2 0,4 0),(6 0,8 0))", false},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "POLYGON((-1 -1,7 -1,7 3,-1 3,-1 -1))", false},
+		{"POINT(1 1)", "MULTIPOINT((1 1),(2 2))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", false},
+		{"MULTIPOINT((0 0),(1 1),(2 2))", "MULTIPOINT((1 1),(2 2))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+	})
 }
 
 func TestStOverlapsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection overlaps line through member line",
-			left:  "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))",
-			right: "LINESTRING(1 0,4 0)",
-			want:  true,
-		},
-		{
-			name:  "collection overlaps collection through member lines",
-			left:  "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))",
-			right: "GEOMETRYCOLLECTION(LINESTRING(1 0,4 0),POINT(9 9))",
-			want:  true,
-		},
-		{
-			name:  "nested collection overlaps multipoint through member multipoint",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(MULTIPOINT((0 0),(1 1))),POINT(8 8))",
-			right: "MULTIPOINT((1 1),(2 2))",
-			want:  true,
-		},
-		{
-			name:  "collection does not overlap equal member line",
-			left:  "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))",
-			right: "LINESTRING(0 0,3 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryOverlaps(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryOverlaps, []collectionCase{
+		{"collection overlaps line through member line", "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))", "LINESTRING(1 0,4 0)", true},
+		{"collection overlaps collection through member lines", "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))", "GEOMETRYCOLLECTION(LINESTRING(1 0,4 0),POINT(9 9))", true},
+		{"nested collection overlaps multipoint through member multipoint", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(MULTIPOINT((0 0),(1 1))),POINT(8 8))", "MULTIPOINT((1 1),(2 2))", true},
+		{"collection does not overlap equal member line", "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))", "LINESTRING(0 0,3 0)", false},
+	})
 }
 
 func TestStOverlapsWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				polygon,
-				polygon,
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((3 1,5 1,5 5,3 5,3 1))",
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))",
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, false})
-	checkFunction(t, proc, StOverlaps, expect, inputs...)
+	checkSpatialBatch(t, proc, StOverlaps, "PolygonHolePolygons", []spatialPredicateFixture{
+		{polygon, "POLYGON((3 1,5 1,5 5,3 5,3 1))", true},
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", false},
+		{polygon, "POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))", false},
+	})
 }
 
 func initStEqualsTestCase() []scalarCase {
@@ -8972,67 +8422,22 @@ func TestStEqualsRejectInvalidInput(t *testing.T) {
 }
 
 func TestStEqualsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection equals reordered collection",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),POINT(0 0))",
-			want:  true,
-		},
-		{
-			name:  "collection not equal when member differs",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			want:  false,
-		},
-		{
-			name:  "collection not equal to simple geometry",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0))",
-			right: "POINT(0 0)",
-			want:  false,
-		},
-		{
-			name:  "nested collections equal when matching items reorder",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),GEOMETRYCOLLECTION(POINT(0 0)))",
-			want:  true,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryEquals(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryEquals, []collectionCase{
+		{"collection equals reordered collection", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),POINT(0 0))", true},
+		{"collection not equal when member differs", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", false},
+		{"collection not equal to simple geometry", "GEOMETRYCOLLECTION(POINT(0 0))", "POINT(0 0)", false},
+		{"nested collections equal when matching items reorder", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),GEOMETRYCOLLECTION(POINT(0 0)))", true},
+	})
 }
 
 func TestStEqualsWithPolygonHoles(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				polygon,
-				polygon,
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				polygon,
-				"POLYGON((0 0,6 0,6 6,0 6,0 0))",
-				"POLYGON((0 0,6 0,6 6,0 6,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, false})
-	checkFunction(t, proc, StEquals, expect, inputs...)
+	checkSpatialBatch(t, proc, StEquals, "PolygonHoles", []spatialPredicateFixture{
+		{polygon, polygon, true},
+		{polygon, "POLYGON((0 0,6 0,6 6,0 6,0 0))", false},
+		{polygon, "POLYGON((0 0,6 0,6 6,0 6,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+	})
 }
 
 func initStCoversTestCase() []scalarCase {
@@ -9093,168 +8498,61 @@ func TestStCovers(t *testing.T) {
 
 func TestStCoversRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false})
-
-	unsupportedInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"GEOMETRYCOLLECTION("},
-			[]bool{false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"LINESTRING(0 0,2 0)"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, unsupportedInputs, expect, StCovers)
-	succeed, info := tcc.RunAndFree()
-	require.False(t, succeed)
-	require.Contains(t, info, "invalid geometry payload")
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(3 3)", "POINT(1.5 1.5)", "POINT(1 1.5)"},
-			[]bool{false, false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	tcc = NewFunctionTestCase(proc, holeInputs, holeExpect, StCovers)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkInvalidSpatialInput(t, proc, StCovers, "GEOMETRYCOLLECTION(", "LINESTRING(0 0,2 0)")
+	checkSpatialBatch(t, proc, StCovers, "polygon hole", []spatialPredicateFixture{
+		{"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "POINT(3 3)", true},
+		{"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "POINT(1.5 1.5)", false},
+		{"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "POINT(1 1.5)", true},
+	})
 }
 
 func TestStCoversWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(0 0,2 0)",
-				"POINT(5 0)",
-				"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-				"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-				"POINT(1 1)",
-				"MULTIPOINT((0 0),(5 0))",
-				"MULTIPOINT((0 0),(4.5 1))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true, true, true, true}, []bool{false, false, false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCovers)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
-
-	negativeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,1 0),(2 0,3 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(0 0,3 0)",
-				"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-				"POINT(2 2)",
-				"MULTIPOINT((0 0),(3 0))",
-				"MULTIPOINT((0 0),(3 0))",
-			},
-			[]bool{false, false, false, false, false}),
-	}
-	negativeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, false, false}, []bool{false, false, false, false, false})
-	tcc = NewFunctionTestCase(proc, negativeInputs, negativeExpect, StCovers)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkSpatialBatch(t, proc, StCovers, "positive", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,1 0),(1 0,2 0))", "LINESTRING(0 0,2 0)", true},
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "POINT(5 0)", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", true},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", true},
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "MULTIPOINT((0 0),(5 0))", true},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTIPOINT((0 0),(4.5 1))", true},
+	})
+	checkSpatialBatch(t, proc, StCovers, "negative", []spatialPredicateFixture{
+		{"MULTILINESTRING((0 0,1 0),(2 0,3 0))", "LINESTRING(0 0,3 0)", false},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "POLYGON((1 0,5 0,5 2,1 2,1 0))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(2 2)", false},
+		{"MULTILINESTRING((0 0,2 0),(4 0,6 0))", "MULTIPOINT((0 0),(3 0))", false},
+		{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", "MULTIPOINT((0 0),(3 0))", false},
+	})
 }
 
 func TestStCoversWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1 1.5,2 1.5)",
-			},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true, false}, []bool{false, false, false, false})
-	checkFunction(t, proc, StCovers, expect, inputs...)
+	checkSpatialBatch(t, proc, StCovers, "PolygonHoleLines", []spatialPredicateFixture{
+		{polygon, "LINESTRING(2.5 2.5,3.5 3.5)", true},
+		{polygon, "LINESTRING(-1 1.5,5 1.5)", false},
+		{polygon, "LINESTRING(1 1,2 1)", true},
+		{polygon, "LINESTRING(1 1.5,2 1.5)", false},
+	})
 }
 
 func TestStCoversWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				polygon,
-			},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	checkFunction(t, proc, StCovers, expect, inputs...)
+	checkSpatialBatch(t, proc, StCovers, "PolygonHolePolygons", []spatialPredicateFixture{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, polygon, true},
+	})
 }
 
 func TestStCoversWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection covers point on member line",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			right: "POINT(3 0)",
-			want:  true,
-		},
-		{
-			name:  "collection covers collection when all members match",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			want:  true,
-		},
-		{
-			name:  "collection does not cover uncovered member",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryCovers(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryCovers, []collectionCase{
+		{"collection covers point on member line", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", "POINT(3 0)", true},
+		{"collection covers collection when all members match", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", true},
+		{"collection does not cover uncovered member", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", false},
+	})
 }
 
 func initStCoveredByTestCase() []scalarCase {
@@ -9282,168 +8580,61 @@ func TestStCoveredBy(t *testing.T) {
 
 func TestStCoveredByRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false})
-
-	unsupportedInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"GEOMETRYCOLLECTION("},
-			[]bool{false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(0 0)"},
-			[]bool{false}),
-	}
-	tcc := NewFunctionTestCase(proc, unsupportedInputs, expect, StCoveredBy)
-	succeed, info := tcc.RunAndFree()
-	require.False(t, succeed)
-	require.Contains(t, info, "invalid geometry payload")
-
-	holeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{"POINT(3 3)", "POINT(1.5 1.5)", "POINT(1 1.5)"},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))",
-			},
-			[]bool{false, false, false}),
-	}
-	holeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	tcc = NewFunctionTestCase(proc, holeInputs, holeExpect, StCoveredBy)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkInvalidSpatialInput(t, proc, StCoveredBy, "GEOMETRYCOLLECTION(", "POINT(0 0)")
+	checkSpatialBatch(t, proc, StCoveredBy, "polygon hole", []spatialPredicateFixture{
+		{"POINT(3 3)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+		{"POINT(1.5 1.5)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+		{"POINT(1 1.5)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", true},
+	})
 }
 
 func TestStCoveredByWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(0 0,2 0)",
-				"POINT(5 0)",
-				"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-				"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-				"POINT(1 1)",
-				"MULTIPOINT((0 0),(5 0))",
-				"MULTIPOINT((0 0),(4.5 1))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true, true, true, true}, []bool{false, false, false, false, false, false, false})
-	tcc := NewFunctionTestCase(proc, inputs, expect, StCoveredBy)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, info)
-
-	negativeInputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(0 0,3 0)",
-				"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-				"POINT(2 2)",
-				"MULTIPOINT((0 0),(3 0))",
-				"MULTIPOINT((0 0),(3 0))",
-			},
-			[]bool{false, false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"MULTILINESTRING((0 0,1 0),(2 0,3 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTILINESTRING((0 0,2 0),(4 0,6 0))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
-			},
-			[]bool{false, false, false, false, false}),
-	}
-	negativeExpect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false, false, false}, []bool{false, false, false, false, false})
-	tcc = NewFunctionTestCase(proc, negativeInputs, negativeExpect, StCoveredBy)
-	succeed, info = tcc.RunAndFree()
-	require.True(t, succeed, info)
+	checkSpatialBatch(t, proc, StCoveredBy, "positive", []spatialPredicateFixture{
+		{"LINESTRING(0 0,2 0)", "MULTILINESTRING((0 0,1 0),(1 0,2 0))", true},
+		{"POINT(5 0)", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", true},
+		{"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+		{"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+		{"POINT(1 1)", "MULTIPOINT((0 0),(1 1))", true},
+		{"MULTIPOINT((0 0),(5 0))", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", true},
+		{"MULTIPOINT((0 0),(4.5 1))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", true},
+	})
+	checkSpatialBatch(t, proc, StCoveredBy, "negative", []spatialPredicateFixture{
+		{"LINESTRING(0 0,3 0)", "MULTILINESTRING((0 0,1 0),(2 0,3 0))", false},
+		{"POLYGON((1 0,5 0,5 2,1 2,1 0))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", false},
+		{"POINT(2 2)", "MULTIPOINT((0 0),(1 1))", false},
+		{"MULTIPOINT((0 0),(3 0))", "MULTILINESTRING((0 0,2 0),(4 0,6 0))", false},
+		{"MULTIPOINT((0 0),(3 0))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))", false},
+	})
 }
 
 func TestStCoveredByWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"LINESTRING(2.5 2.5,3.5 3.5)",
-				"LINESTRING(-1 1.5,5 1.5)",
-				"LINESTRING(1 1,2 1)",
-				"LINESTRING(1 1.5,2 1.5)",
-			},
-			[]bool{false, false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon, polygon},
-			[]bool{false, false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true, false}, []bool{false, false, false, false})
-	checkFunction(t, proc, StCoveredBy, expect, inputs...)
+	checkSpatialBatch(t, proc, StCoveredBy, "PolygonHoleLines", []spatialPredicateFixture{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, true},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, false},
+	})
 }
 
 func TestStCoveredByWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{
-				"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-				"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-				polygon,
-			},
-			[]bool{false, false, false}),
-		NewFunctionTestInput(types.T_geometry.ToType(),
-			[]string{polygon, polygon, polygon},
-			[]bool{false, false, false}),
-	}
-	expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, true}, []bool{false, false, false})
-	checkFunction(t, proc, StCoveredBy, expect, inputs...)
+	checkSpatialBatch(t, proc, StCoveredBy, "PolygonHolePolygons", []spatialPredicateFixture{
+		{"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", polygon, true},
+		{"POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon, false},
+		{polygon, polygon, true},
+	})
 }
 
 func TestStCoveredByWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "point covered by collection member line",
-			left:  "POINT(3 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			want:  true,
-		},
-		{
-			name:  "collection covered by collection when all members match",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  true,
-		},
-		{
-			name:  "collection not covered by when one member is outside",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryCoveredBy(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryCoveredBy, []collectionCase{
+		{"point covered by collection member line", "POINT(3 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", true},
+		{"collection covered by collection when all members match", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", true},
+		{"collection not covered by when one member is outside", "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0))", false},
+	})
 }
 
 // geomInputEWKT builds a geometry test input from an "SRID=n;WKT" string,
