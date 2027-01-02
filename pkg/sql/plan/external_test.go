@@ -54,38 +54,25 @@ func plannerFilePruningNode(physicalCols ...string) *pbplan.Node {
 }
 
 func plannerFilePruningColumn(pos int32, name string) *pbplan.Expr {
-	return &pbplan.Expr{
-		Typ:  pbplan.Type{Id: int32(types.T_varchar)},
-		Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{ColPos: pos, Name: name}},
-	}
+	return pbplan.NewColExpr(pbplan.Type{Id: int32(types.T_varchar)}, 0, pos, name)
 }
 
 func plannerFilePruningStringLiteral(value string) *pbplan.Expr {
-	return &pbplan.Expr{
-		Typ: pbplan.Type{Id: int32(types.T_varchar)},
-		Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{
-			Value: &pbplan.Literal_Sval{Sval: value},
-		}},
-	}
+	return pbplan.NewLiteralExpr(
+		pbplan.Type{Id: int32(types.T_varchar)},
+		&pbplan.Literal{Value: &pbplan.Literal_Sval{Sval: value}},
+	)
 }
 
 func plannerFilePruningBoolLiteral(value bool) *pbplan.Expr {
-	return &pbplan.Expr{
-		Typ: pbplan.Type{Id: int32(types.T_bool)},
-		Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{
-			Value: &pbplan.Literal_Bval{Bval: value},
-		}},
-	}
+	return pbplan.NewLiteralExpr(
+		pbplan.Type{Id: int32(types.T_bool)},
+		&pbplan.Literal{Value: &pbplan.Literal_Bval{Bval: value}},
+	)
 }
 
 func plannerFilePruningFunction(name string, id int64, typ types.T, args ...*pbplan.Expr) *pbplan.Expr {
-	return &pbplan.Expr{
-		Typ: pbplan.Type{Id: int32(typ)},
-		Expr: &pbplan.Expr_F{F: &pbplan.Function{
-			Func: &pbplan.ObjectRef{Obj: id, ObjName: name},
-			Args: args,
-		}},
-	}
+	return pbplan.NewFuncExpr(pbplan.Type{Id: int32(typ)}, &pbplan.ObjectRef{Obj: id, ObjName: name}, args...)
 }
 
 func plannerFilePruningEqual(left, right *pbplan.Expr) *pbplan.Expr {
@@ -364,23 +351,10 @@ func TestExternalFileFilteringBroadcastsConstantResults(t *testing.T) {
 }
 
 func TestExternalFileLevelFilterRejectsNestedZeroArgumentFunction(t *testing.T) {
-	filter := &pbplan.Expr{
-		Expr: &pbplan.Expr_F{
-			F: &pbplan.Function{
-				Func: &pbplan.ObjectRef{ObjName: ">"},
-				Args: []*pbplan.Expr{
-					{
-						Expr: &pbplan.Expr_F{
-							F: &pbplan.Function{Func: &pbplan.ObjectRef{ObjName: "rand"}},
-						},
-					},
-					{
-						Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{}},
-					},
-				},
-			},
-		},
-	}
+	filter := pbplan.NewFuncExpr(pbplan.Type{}, &pbplan.ObjectRef{ObjName: ">"},
+		pbplan.NewFuncExpr(pbplan.Type{}, &pbplan.ObjectRef{ObjName: "rand"}),
+		pbplan.NewLiteralExpr(pbplan.Type{}, &pbplan.Literal{}),
+	)
 
 	require.False(t, isFileLevelFilter(nil, filter))
 }

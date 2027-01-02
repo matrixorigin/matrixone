@@ -158,33 +158,9 @@ func setupLeftJoinBase(t *testing.T) (*MockCompilerContext, *QueryBuilder, *plan
 
 	intType := Type{Id: int32(types.T_int64)}
 
-	leftIDCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: leftTag,
-				ColPos: 0,
-			},
-		},
-	}
-	rightIDCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: rightTag,
-				ColPos: 0,
-			},
-		},
-	}
-	leftSpaceCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: leftTag,
-				ColPos: 1,
-			},
-		},
-	}
+	leftIDCol := GetColExpr(intType, leftTag, 0)
+	rightIDCol := GetColExpr(intType, rightTag, 0)
+	leftSpaceCol := GetColExpr(intType, leftTag, 1)
 
 	onExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftIDCol), DeepCopyExpr(rightIDCol),
@@ -453,14 +429,7 @@ func TestLeftJoinOrFilterKeepsLeftJoin(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	constExpr := &plan.Expr{
-		Typ: leftIDCol.Typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 11},
-			},
-		},
-	}
+	constExpr := plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}})
 	eqExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
 		constExpr,
@@ -483,28 +452,14 @@ func TestLeftJoinOrFilterKeepsLeftJoin(t *testing.T) {
 func TestLeftJoinOrFilterWithConstKeepsLeftJoin(t *testing.T) {
 	ctx, builder, leftIDCol, rightIDCol, leftSpaceCol := setupLeftJoinBase(t)
 
-	rightConst := &plan.Expr{
-		Typ: rightIDCol.Typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 5},
-			},
-		},
-	}
+	rightConst := plan.NewLiteralExpr(rightIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}})
 	rightEqConst, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(rightIDCol),
 		rightConst,
 	})
 	require.NoError(t, err)
 
-	leftConst := &plan.Expr{
-		Typ: leftIDCol.Typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 11},
-			},
-		},
-	}
+	leftConst := plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}})
 	leftEqConst, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
 		leftConst,
@@ -532,14 +487,7 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 
 	leftEquals11, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
-		{
-			Typ: leftIDCol.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: 11},
-				},
-			},
-		},
+		plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 11}}),
 	})
 	require.NoError(t, err)
 
@@ -551,14 +499,7 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 
 	leftEquals12, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftSpaceCol),
-		{
-			Typ: leftIDCol.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: 12},
-				},
-			},
-		},
+		plan.NewLiteralExpr(leftIDCol.Typ, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 12}}),
 	})
 	require.NoError(t, err)
 
@@ -731,12 +672,12 @@ func TestJoinPushdownRetainsListJoinCondition(t *testing.T) {
 	col := func(tag int32) *plan.Expr {
 		return &plan.Expr{Typ: Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag}}}
 	}
-	filter := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "in"},
-		Args: []*plan.Expr{col(leftTag), {Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+	filter := plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "in"},
+		col(leftTag),
+		&plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
 			col(rightTag), makePlan2Int64ConstExprWithType(1),
-		}}}}},
-	}}}
+		}}}},
+	)
 	builder.qry.Nodes = []*plan.Node{
 		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{leftTag}, Stats: &plan.Stats{Outcnt: 10}},
 		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{rightTag}, Stats: &plan.Stats{Outcnt: 10}},
@@ -759,24 +700,9 @@ func TestJoinOrderPushdownKeepsOuterScopeFilterAtJoin(t *testing.T) {
 	outerTag := builder.genNewBindTag()
 	intType := Type{Id: int32(types.T_int64)}
 
-	leftCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: leftTag, ColPos: 0},
-		},
-	}
-	rightCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: rightTag, ColPos: 0},
-		},
-	}
-	outerCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: outerTag, ColPos: 0},
-		},
-	}
+	leftCol := GetColExpr(intType, leftTag, 0)
+	rightCol := GetColExpr(intType, rightTag, 0)
+	outerCol := GetColExpr(intType, outerTag, 0)
 	filterExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftCol),
 		DeepCopyExpr(outerCol),
@@ -823,24 +749,9 @@ func TestJoinOrderPushdownKeepsOuterScopeFilterAtJoinWithExistingOnList(t *testi
 	outerTag := builder.genNewBindTag()
 	intType := Type{Id: int32(types.T_int64)}
 
-	leftCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: leftTag, ColPos: 0},
-		},
-	}
-	rightCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: rightTag, ColPos: 0},
-		},
-	}
-	outerCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: outerTag, ColPos: 0},
-		},
-	}
+	leftCol := GetColExpr(intType, leftTag, 0)
+	rightCol := GetColExpr(intType, rightTag, 0)
+	outerCol := GetColExpr(intType, outerTag, 0)
 	onExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(leftCol),
 		DeepCopyExpr(rightCol),
@@ -894,33 +805,17 @@ func TestJoinOrderPushdownDetectsOuterScopeTagInsideExprList(t *testing.T) {
 	outerTag := builder.genNewBindTag()
 	intType := Type{Id: int32(types.T_int64)}
 
-	leftCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: leftTag, ColPos: 0},
+	leftCol := GetColExpr(intType, leftTag, 0)
+	outerCol := GetColExpr(intType, outerTag, 0)
+	filterExpr := plan.NewFuncExpr(Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+		DeepCopyExpr(leftCol),
+		&plan.Expr{
+			Typ: intType,
+			Expr: &plan.Expr_List{List: &plan.ExprList{
+				List: []*plan.Expr{DeepCopyExpr(outerCol)},
+			}},
 		},
-	}
-	outerCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: outerTag, ColPos: 0},
-		},
-	}
-	filterExpr := &plan.Expr{
-		Typ: Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{
-				DeepCopyExpr(leftCol),
-				{
-					Typ: intType,
-					Expr: &plan.Expr_List{List: &plan.ExprList{
-						List: []*plan.Expr{DeepCopyExpr(outerCol)},
-					}},
-				},
-			},
-		}},
-	}
+	)
 
 	leftTags := map[int32]bool{leftTag: true}
 	rightTags := map[int32]bool{rightTag: true}
@@ -937,57 +832,19 @@ func TestWindowFilterPushesDownToOwningWindowNode(t *testing.T) {
 	windowTag := builder.GenNewBindTag()
 	intType := Type{Id: int32(types.T_int64)}
 
-	baseCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: baseTag,
-				ColPos: 0,
-			},
-		},
-	}
-	prevWindowCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: windowTag,
-				ColPos: 0,
-			},
-		},
-	}
-	currentWindowCol := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: windowTag,
-				ColPos: 1,
-			},
-		},
-	}
+	baseCol := GetColExpr(intType, baseTag, 0)
+	prevWindowCol := GetColExpr(intType, windowTag, 0)
+	currentWindowCol := GetColExpr(intType, windowTag, 1)
 
 	filterOnPrevWindow, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(prevWindowCol),
-		{
-			Typ: intType,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: 1},
-				},
-			},
-		},
+		plan.NewLiteralExpr(intType, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 	})
 	require.NoError(t, err)
 
 	filterOnCurrentWindow, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{
 		DeepCopyExpr(currentWindowCol),
-		{
-			Typ: intType,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: 1},
-				},
-			},
-		},
+		plan.NewLiteralExpr(intType, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 	})
 	require.NoError(t, err)
 
@@ -1033,19 +890,9 @@ func TestWindowNonPartitionFilterNotPushedDown(t *testing.T) {
 	intType := Type{Id: int32(types.T_int64)}
 
 	// col-a: partition-by column
-	colA := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: baseTag, ColPos: 0},
-		},
-	}
+	colA := GetColExpr(intType, baseTag, 0)
 	// col-b: non-partition-by column
-	colB := &plan.Expr{
-		Typ: intType,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: baseTag, ColPos: 1},
-		},
-	}
+	colB := GetColExpr(intType, baseTag, 1)
 
 	winExpr := &plan.Expr{
 		Typ: intType,
@@ -1162,27 +1009,13 @@ func makeVectorTopPushdownBuilder(limit uint64) (*QueryBuilder, *plan.Node, *pla
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 	scanTag := builder.GenNewBindTag()
 
-	vectorCol := &plan.Expr{
-		Typ: Type{Id: int32(types.T_array_float32), Width: 2},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: scanTag,
-				ColPos: 1,
-			},
-		},
-	}
-	orderExpr := &plan.Expr{
-		Typ: Type{Id: int32(types.T_float64), NotNullable: true},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{ObjName: metric.DistFn_L2Distance},
-				Args: []*plan.Expr{
-					DeepCopyExpr(vectorCol),
-					MakePlan2Vecf32ConstExprWithType("[0,0]", 2),
-				},
-			},
-		},
-	}
+	vectorCol := GetColExpr(Type{Id: int32(types.T_array_float32), Width: 2}, scanTag, 1)
+	orderExpr := plan.NewFuncExpr(
+		Type{Id: int32(types.T_float64), NotNullable: true},
+		&ObjectRef{ObjName: metric.DistFn_L2Distance},
+		DeepCopyExpr(vectorCol),
+		MakePlan2Vecf32ConstExprWithType("[0,0]", 2),
+	)
 
 	builder.qry.Nodes = []*plan.Node{
 		{
@@ -1201,12 +1034,7 @@ func makeVectorTopPushdownBuilder(limit uint64) (*QueryBuilder, *plan.Node, *pla
 			Children: []int32{1},
 			OrderBy: []*plan.OrderBySpec{
 				{
-					Expr: &plan.Expr{
-						Typ: Type{Id: int32(types.T_float64), NotNullable: true},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{ColPos: 0},
-						},
-					},
+					Expr: GetColExpr(Type{Id: int32(types.T_float64), NotNullable: true}, 0, 0),
 				},
 			},
 			Limit: MakePlan2Uint64ConstExprWithType(limit),
@@ -1344,11 +1172,9 @@ func TestPushdownTopThroughLeftJoinSkipsOverflowingCandidateLimit(t *testing.T) 
 		NodeType: plan.Node_SORT,
 		NodeId:   3,
 		Children: []int32{2},
-		OrderBy: []*plan.OrderBySpec{{Expr: &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: leftTag, ColPos: 0}},
-		}}},
-		Limit:  MakePlan2Uint64ConstExprWithType(math.MaxUint64),
-		Offset: MakePlan2Uint64ConstExprWithType(1),
+		OrderBy:  []*plan.OrderBySpec{{Expr: GetColExpr(plan.Type{}, leftTag, 0)}},
+		Limit:    MakePlan2Uint64ConstExprWithType(math.MaxUint64),
+		Offset:   MakePlan2Uint64ConstExprWithType(1),
 	}
 	builder.qry.Nodes = []*plan.Node{left, right, join, sort}
 
@@ -1378,8 +1204,10 @@ func TestIvfCandidateTopKeepsOnlyConservativeBlockPruning(t *testing.T) {
 		if tc.function == "prefix_in" {
 			needle = &plan.Expr{Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 1}}}
 		}
-		prefix := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: tc.function},
-			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scan.BindingTags[0]}}}, needle}}}}
+		prefix := plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: tc.function},
+			&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scan.BindingTags[0]}}},
+			needle,
+		)
 		scan.FilterList = []*plan.Expr{prefix}
 		scan.BlockFilterList = []*plan.Expr{prefix}
 		builder.pushdownVectorIndexTopToTableScan(2)
@@ -1433,12 +1261,10 @@ func TestPushdownIvfPostPhysicalKeyOrder(t *testing.T) {
 			scan.TableDef.Name2ColIndex = map[string]int32{
 				catalog.CPrimaryKeyColName: 0, catalog.SystemSI_IVFFLAT_TblCol_Entries_entry: 1, catalog.SystemSI_IVFFLAT_TblCol_Entries_pk: 2,
 			}
-			scan.FilterList = []*plan.Expr{{
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "prefix_eq"},
-					Args: []*plan.Expr{GetColExpr(pkType, scan.BindingTags[0], 0), makePlan2StringConstExprWithType("key")},
-				}},
-			}}
+			scan.FilterList = []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "prefix_eq"},
+				GetColExpr(pkType, scan.BindingTags[0], 0),
+				makePlan2StringConstExprWithType("key"),
+			)}
 			project.BindingTags = []int32{builder.GenNewBindTag()}
 			keyPos := int32(2)
 			if tc.wrongKey {

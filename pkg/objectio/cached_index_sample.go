@@ -33,9 +33,17 @@ type cachedObjectBlocks struct {
 
 // The cache holds immutable metadata. The returned slice remains live after
 // eviction, and never leaves this synchronous observation.
-func tryCachedObjectBlocks(ctx context.Context, location Location, maxBlocks int) (cachedObjectBlocks, bool) {
+func observeObjectBlocks(ctx context.Context, fs fileservice.FileService, location Location, maxBlocks int) (cachedObjectBlocks, bool) {
 	if ctx == nil || len(location) != LocationLen || location.IsEmpty() || maxBlocks <= 0 || context.Cause(ctx) != nil {
 		return cachedObjectBlocks{}, false
+	}
+	if fs != nil {
+		name, extent := location.Name(), location.Extent()
+		raw, err := loadObjectMetaBytes(ctx, &name, &extent, fileservice.SkipFullFilePreloads, fs)
+		if err != nil {
+			return cachedObjectBlocks{}, false
+		}
+		return parseObjectDataBlocks(raw, location, maxBlocks)
 	}
 	raw, _, ok, _ := metaCache.Get(encodeCacheKey(*location.ShortName(), cacheKeyTypeMeta), nil)
 	if !ok {
@@ -96,10 +104,11 @@ func (m cachedObjectBlocks) block(i uint32) (BlockObject, bool) {
 	return block, true
 }
 
-// CachedMatchingBlockRows bounds matching rows using only validated cached
-// metadata. A cache miss leaves the caller responsible for the whole object.
-func CachedMatchingBlockRows(
-	ctx context.Context,
+// MatchingBlockRows bounds matches from validated block metadata. A nil
+// file service restricts the observation to cached metadata. An unavailable
+// observation leaves the caller responsible for the entire object.
+func MatchingBlockRows(
+	ctx context.Context, fs fileservice.FileService,
 	location Location,
 	seq uint16,
 	oid types.T,
@@ -107,7 +116,7 @@ func CachedMatchingBlockRows(
 	rows uint32,
 	match func(int, BlockObject) (bool, bool, error),
 ) (uint64, bool) {
-	view, ok := tryCachedObjectBlocks(ctx, location, blocks)
+	view, ok := observeObjectBlocks(ctx, fs, location, blocks)
 	if !ok || int(view.count) != blocks {
 		return 0, false
 	}
@@ -153,7 +162,7 @@ func CachedInt32Blocks(ctx context.Context, location Location, seqnums []uint16,
 	if len(seqnums) == 0 || len(seqnums) > maxCachedSampleColumns {
 		return false
 	}
-	view, ok := tryCachedObjectBlocks(ctx, location, len(dst))
+	view, ok := observeObjectBlocks(ctx, nil, location, len(dst))
 	if !ok || int(view.count) != len(dst) {
 		return false
 	}

@@ -75,12 +75,7 @@ func (b *DefaultBinder) bindStoredEnumValue(value *tree.StoredEnumValue) (*plan.
 	if int(value.Ordinal) > domain.count {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "stored ENUM ordinal %d exceeds member count %d", value.Ordinal, domain.count)
 	}
-	return &plan.Expr{
-		Typ: b.typ,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_EnumVal{EnumVal: uint32(value.Ordinal)},
-		}},
-	}, nil
+	return plan.NewLiteralExpr(b.typ, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: uint32(value.Ordinal)}}), nil
 }
 
 func (b *DefaultBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {

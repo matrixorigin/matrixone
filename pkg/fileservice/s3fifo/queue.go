@@ -144,7 +144,7 @@ func (q *fifo[K, V]) push(e *entry[K, V], order uint64) {
 
 // pop removes the oldest member. The returned entry belongs to no queue.
 func (q *fifo[K, V]) pop() (*entry[K, V], bool) {
-	q.skipDead()
+	// Both pop and unlink leave the head live or the queue empty.
 	if q.first == len(q.buf) {
 		return nil, false
 	}

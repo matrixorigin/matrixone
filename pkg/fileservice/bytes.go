@@ -31,6 +31,7 @@ type Bytes struct {
 	deallocator malloc.Deallocator
 	owner       *fscache.DataOwner
 	reservation *memoryCacheReservation
+	refs        atomic.Int32
 	// doNotReuse preserves malloc.DoNotReuse across the MemCache's internal
 	// pending-allocation pool. Such callers require Release to return the
 	// allocation to the underlying allocator immediately.
@@ -38,7 +39,6 @@ type Bytes struct {
 	// cacheAdmissionOwner identifies a cache that deliberately allocated this
 	// as a transient read buffer because it could not reserve cache capacity.
 	cacheAdmissionOwner *fscache.DataOwner
-	refs                atomic.Int32
 }
 
 func NewBytes(data []byte) *Bytes {

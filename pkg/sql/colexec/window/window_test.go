@@ -533,9 +533,7 @@ func TestWindowPrepareFrameBoundsFeedValueConsumers(t *testing.T) {
 }
 
 func TestBuildRowsIntervalSaturatesLargeOffsets(t *testing.T) {
-	largeOffset := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}}},
-	}
+	largeOffset := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxInt64}})
 	testCases := []struct {
 		name      string
 		frame     *plan.FrameClause
@@ -625,14 +623,7 @@ func newColExpr(pos int32) *plan.Expr {
 }
 
 func newColExprWithType(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				ColPos: pos,
-			},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, 0, pos, "")
 }
 
 func newAggExpr() aggexec.AggFuncExecExpression {
@@ -1309,15 +1300,7 @@ func TestWindowOrderHonorsCancellation(t *testing.T) {
 }
 
 func newFunExpr(name string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: name,
-				},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: name})
 }
 
 func TestSearchLeftUnsupportedType(t *testing.T) {
@@ -1357,13 +1340,7 @@ func TestSearchLeftWithNulls(t *testing.T) {
 
 	// For non-NULL row (k=1 at idx=2), searchLeft with 1 PRECEDING should NOT include NULL rows
 	// Target = 1 - 1 = 0, but NULL rows' raw value=0 should NOT match
-	left, err = searchLeft(0, 6, 2, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 1},
-			},
-		},
-	}, false, false)
+	left, err = searchLeft(0, 6, 2, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, false)
 	require.NoError(t, err)
 	require.Equal(t, 2, left, "k=1 with 1 PRECEDING: should start at first non-NULL (idx 2), not include NULLs")
 }
@@ -1502,23 +1479,17 @@ func TestSearchLeftDescRange(t *testing.T) {
 	require.Equal(t, 1, left, "DESC CURRENT ROW k=2: should find first peer at idx 1")
 
 	// 1 PRECEDING from k=2 (desc): target = 2+1 = 3, find first <= 3
-	left, err = searchLeft(0, 4, 1, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, false, true)
+	left, err = searchLeft(0, 4, 1, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, true)
 	require.NoError(t, err)
 	require.Equal(t, 1, left, "DESC k=2 1 PRECEDING: should find first <= 3 (idx 1, value 2)")
 
 	// 1 PRECEDING from k=4 (desc): target = 4+1 = 5, find first <= 5
-	left, err = searchLeft(0, 4, 0, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, false, true)
+	left, err = searchLeft(0, 4, 0, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, true)
 	require.NoError(t, err)
 	require.Equal(t, 0, left, "DESC k=4 1 PRECEDING: should find first <= 5 (idx 0, value 4)")
 
 	// 1 FOLLOWING from k=2 (desc): target = 2-1 = 1, find first <= 1
-	left, err = searchLeft(0, 4, 1, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, true, true)
+	left, err = searchLeft(0, 4, 1, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), true, true)
 	require.NoError(t, err)
 	require.Equal(t, 3, left, "DESC k=2 1 FOLLOWING: should find first <= 1 (idx 3, value 1)")
 }
@@ -1540,16 +1511,12 @@ func TestSearchRightDescRange(t *testing.T) {
 	require.Equal(t, 3, right, "DESC CURRENT ROW k=2: should find exclusive end after last peer (idx 3)")
 
 	// 1 FOLLOWING from k=2 (desc): target = 2-1 = 1, find last >= 1
-	right, err = searchRight(0, 4, 1, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, false, true)
+	right, err = searchRight(0, 4, 1, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), false, true)
 	require.NoError(t, err)
 	require.Equal(t, 4, right, "DESC k=2 1 FOLLOWING: should include idx 3 (value 1), exclusive end = 4")
 
 	// 1 PRECEDING from k=1 (desc): target = 1+1 = 2, find last >= 2
-	right, err = searchRight(0, 4, 3, vec, &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
-	}, true, true)
+	right, err = searchRight(0, 4, 3, vec, plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}), true, true)
 	require.NoError(t, err)
 	require.Equal(t, 3, right, "DESC k=1 1 PRECEDING: should include up to idx 2 (value 2), exclusive end = 3")
 }
@@ -2051,12 +2018,8 @@ func TestSearchLeftRightDateTimeTypes(t *testing.T) {
 func intervalExpr(diff int64, unit types.IntervalType) *plan.Expr {
 	return &plan.Expr{
 		Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
-			{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: diff},
-			}}},
-			{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: int64(unit)},
-			}}},
+			plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: diff}}),
+			plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: int64(unit)}}),
 		}}},
 	}
 }

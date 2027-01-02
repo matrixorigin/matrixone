@@ -199,11 +199,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 
 	t.Run("expr.GetF() returns nil", func(t *testing.T) {
 		// Invalid expr - no function
-		expr := &plan.Expr{
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{Name: "test_col"},
-			},
-		}
+		expr := plan.NewColExpr(plan.Type{}, 0, 0, "test_col")
 		result := calcSelectivityByMinMaxForDecimal(">=", 1.0, 50.0, expr)
 		require.Equal(t, 0.1, result)
 	})
@@ -215,11 +211,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: ">="},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{Name: "test_col"},
-							},
-						},
+						plan.NewColExpr(plan.Type{}, 0, 0, "test_col"),
 						// Missing second arg
 					},
 				},
@@ -236,12 +228,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: ">="},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{Name: "test_col"},
-							},
-							Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "test_col"),
 						{
 							Expr: &plan.Expr_Lit{
 								Lit: nil, // nil literal
@@ -263,12 +250,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: ">="},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{Name: "test_col"},
-							},
-							Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "test_col"),
 						{
 							Expr: &plan.Expr_Lit{
 								Lit: &plan.Literal{
@@ -312,10 +294,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: "between"},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "test_col"}},
-							Typ:  plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "test_col"),
 						{
 							Expr: &plan.Expr_Lit{Lit: nil}, // nil lit1
 							Typ:  plan.Type{Id: int32(types.T_decimal64), Scale: 2},
@@ -344,10 +323,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: "between"},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "test_col"}},
-							Typ:  plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "test_col"),
 						{
 							Expr: &plan.Expr_Lit{
 								Lit: &plan.Literal{
@@ -377,10 +353,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: "between"},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "test_col"}},
-							Typ:  plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "test_col"),
 						{
 							Expr: &plan.Expr_Lit{
 								Lit: &plan.Literal{
@@ -389,16 +362,14 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 							},
 							Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 2},
 						},
-						{
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{
-									Value: &plan.Literal_Decimal64Val{
-										Decimal64Val: &plan.Decimal64{A: 1500},
-									},
+						plan.NewLiteralExpr(
+							plan.Type{Id: int32(types.T_decimal64), Scale: 2},
+							&plan.Literal{
+								Value: &plan.Literal_Decimal64Val{
+									Decimal64Val: &plan.Decimal64{A: 1500},
 								},
 							},
-							Typ: plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						),
 					},
 				},
 			},
@@ -415,10 +386,7 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 				F: &plan.Function{
 					Func: &plan.ObjectRef{ObjName: "between"},
 					Args: []*plan.Expr{
-						{
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "test_col"}},
-							Typ:  plan.Type{Id: int32(types.T_decimal64), Scale: 2},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, 0, "test_col"),
 						{
 							Expr: &plan.Expr_Lit{
 								Lit: &plan.Literal{
@@ -526,20 +494,7 @@ func makeDecimalComparisonExpr(op string, value float64, scale int32) *plan.Expr
 				Func: &plan.ObjectRef{ObjName: op},
 				Args: []*plan.Expr{
 					// Column reference - simplified to avoid triggering shuffle
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 0,
-								ColPos: 0,
-								Name:   "test_col",
-							},
-						},
-						Typ: plan.Type{
-							Id:    int32(types.T_decimal64),
-							Width: 18,
-							Scale: scale,
-						},
-					},
+					plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Width: 18, Scale: scale}, 0, 0, "test_col"),
 					// Literal value
 					{
 						Expr: &plan.Expr_Lit{
@@ -572,12 +527,7 @@ func makeDecimalBetweenExpr(val1, val2 float64, scale int32) *plan.Expr {
 			F: &plan.Function{
 				Func: &plan.ObjectRef{ObjName: "between"},
 				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{Name: "test_col", ColPos: 0},
-						},
-						Typ: plan.Type{Id: int32(types.T_decimal64), Scale: scale},
-					},
+					plan.NewColExpr(plan.Type{Id: int32(types.T_decimal64), Scale: scale}, 0, 0, "test_col"),
 					{
 						Expr: &plan.Expr_Lit{
 							Lit: &plan.Literal{

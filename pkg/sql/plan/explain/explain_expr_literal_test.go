@@ -45,30 +45,22 @@ func explainLiteralDescribe(t *testing.T, expr *plan.Expr, options *ExplainOptio
 }
 
 func explainLiteralSval(value string, isBin bool) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: value},
-			IsBin: isBin,
-		}},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar)},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: value}, IsBin: isBin},
+	)
 }
 
 func explainLiteralColumn(name string) *plan.Expr {
-	return &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: name}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0, name)
 }
 
 func explainLiteralCall(fid int32, name string, args ...*plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
-			Args: args,
-		}},
-	}
+	return plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
+		args...,
+	)
 }
 
 func explainLiteralVecExpr(t *testing.T, build func(vec *vector.Vector, mp *mpool.MPool)) *plan.Expr {
@@ -485,13 +477,9 @@ func TestFuncExprExplainAggregateDistinctPrefix(t *testing.T) {
 	registered, err := function.GetFunctionByName(context.Background(), "sum", []types.Type{types.T_int32.ToType()})
 	require.NoError(t, err)
 	call := func(obj int64) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: obj, ObjName: "sum"},
-				Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "v"}}}},
-			}},
-		}
+		return plan.NewFuncExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{Obj: obj, ObjName: "sum"},
+			&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "v"}}},
+		)
 	}
 	distinctObj := int64(uint64(registered.GetEncodedOverloadID()) | function.Distinct)
 	plain, err := explainLiteralDescribe(t, call(registered.GetEncodedOverloadID()), NewExplainDefaultOptions())

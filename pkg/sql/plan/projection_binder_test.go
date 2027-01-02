@@ -27,20 +27,10 @@ import (
 
 // Helper function to create a float64 constant expression
 func makeFloat64ConstForProjection(val float64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Dval{
-					Dval: val,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float64),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_float64), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Dval{Dval: val}},
+	)
 }
 
 // Helper function to create a decimal64 constant expression
@@ -88,21 +78,10 @@ func makeDecimal128ConstForProjection(val float64, scale int32) *plan.Expr {
 
 // Helper function to create a string constant expression
 func makeStringConstForProjection(s string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Sval{
-					Sval: s,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_char),
-			NotNullable: true,
-			Width:       int32(len(s)),
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_char), NotNullable: true, Width: int32(len(s))},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: s}},
+	)
 }
 
 // Helper function to create INTERVAL expression
@@ -188,20 +167,10 @@ func TestProjectionBinderResetIntervalDecimal(t *testing.T) {
 		},
 		{
 			name: "INTERVAL 1 SECOND (integer, no conversion)",
-			intervalValueExpr: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_I64Val{
-							I64Val: 1,
-						},
-					},
-				},
-				Typ: plan.Type{
-					Id:          int32(types.T_int64),
-					NotNullable: true,
-				},
-			},
+			intervalValueExpr: plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_int64), NotNullable: true},
+				&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: 1}},
+			),
 			intervalUnit:         "SECOND",
 			expectedIntervalVal:  1,
 			expectedIntervalType: types.Second, // Should remain Second, not MicroSecond
@@ -244,57 +213,26 @@ func TestProjectionBinderResetIntervalDecimal(t *testing.T) {
 
 // Helper function to create a float32 constant expression
 func makeFloat32ConstForProjection(val float32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Fval{
-					Fval: val,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float32),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_float32), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Fval{Fval: val}},
+	)
 }
 
 // Helper function to create a varchar constant expression
 func makeVarcharConstForProjection(s string) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Sval{
-					Sval: s,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_varchar),
-			NotNullable: true,
-			Width:       int32(len(s)),
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), NotNullable: true, Width: int32(len(s))},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: s}},
+	)
 }
 
 // Helper function to create an int64 constant expression
 func makeInt64ConstForProjection(val int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_I64Val{
-					I64Val: val,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: val}},
+	)
 }
 
 // Helper function to create a decimal64 constant expression with negative scale (to test scale < 0 branch)
@@ -344,79 +282,33 @@ func makeDecimal128ConstForProjectionWithNegativeScale(val float64, scale int32)
 
 // Helper function to create a null constant expression for decimal64 type
 func makeNullDecimal64ConstForProjection() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal64),
-			NotNullable: false,
-			Scale:       1,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_decimal64), NotNullable: false, Scale: 1},
+		&plan.Literal{Isnull: true},
+	)
 }
 
 // Helper function to create a null constant expression for decimal128 type
 func makeNullDecimal128ConstForProjection() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal128),
-			NotNullable: false,
-			Scale:       1,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_decimal128), NotNullable: false, Scale: 1},
+		&plan.Literal{Isnull: true},
+	)
 }
 
 // Helper function to create a null constant expression for float64 type
 func makeNullFloat64ConstForProjection() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float64),
-			NotNullable: false,
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_float64), NotNullable: false}, &plan.Literal{Isnull: true})
 }
 
 // Helper function to create a null constant expression for float32 type
 func makeNullFloat32ConstForProjection() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_float32),
-			NotNullable: false,
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_float32), NotNullable: false}, &plan.Literal{Isnull: true})
 }
 
 // Helper function to create a null constant expression for int64 type
 func makeNullInt64ConstForProjection() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: false,
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64), NotNullable: false}, &plan.Literal{Isnull: true})
 }
 
 // Helper to extract int64 value from a constant expression

@@ -186,18 +186,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingCagra(nodeID int32, vecCtx 
 	// JOIN between source table and cagra_search table function
 	tableFuncTag := builder.genNewBindTag()
 	tableFuncExprs := []*plan.Expr{
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_varchar),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{
-						Sval: tblCfgStr,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar)},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: tblCfgStr}},
+		),
 		DeepCopyExpr(cagraCtx.vecLitArg),
 	}
 	if predsJSON != "" {
@@ -270,17 +262,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingCagra(nodeID int32, vecCtx 
 			overFetchFactor := calculatePostFilterOverFetchFactor(originalLimit)
 
 			newLimit := calculateOverFetchLimit(originalLimit, overFetchFactor)
-			tableFuncNode.Limit = &Expr{
-				Typ: limit.Typ,
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_U64Val{
-							U64Val: newLimit,
-						},
-					},
-				},
-			}
+			tableFuncNode.Limit = plan.NewLiteralExpr(limit.Typ, &plan.Literal{Isnull: false, Value: &plan.Literal_U64Val{U64Val: newLimit}})
 		} else {
 			// If limit is not a constant, just copy it
 			tableFuncNode.Limit = DeepCopyExpr(limit)

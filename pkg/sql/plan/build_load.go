@@ -48,15 +48,7 @@ func getNormalExternalProject(stmt *tree.Load, ctx CompilerContext, tableDef *Ta
 	colToIndex := make(map[string]int32, 0)
 	for i, col := range tableDef.Cols {
 		if col.Name != catalog.FakePrimaryKeyColName {
-			colExpr := &plan.Expr{
-				Typ: tableDef.Cols[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(i),
-						Name:   tblName + "." + tableDef.Cols[i].Name,
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(tableDef.Cols[i].Typ, 0, int32(i), tblName+"."+tableDef.Cols[i].Name)
 			externalProject = append(externalProject, colExpr)
 			colToIndex[col.Name] = int32(i)
 		}
@@ -80,15 +72,7 @@ func getExternalWithColListProject(stmt *tree.Load, ctx CompilerContext, tableDe
 				return nil, nil, nil, nil, moerr.NewInternalErrorf(ctx.GetContext(), "column '%s' does not exist", colName)
 			}
 			tbColIdx := newTableDef.Name2ColIndex[colName]
-			colExpr := &plan.Expr{
-				Typ: newTableDef.Cols[tbColIdx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(colPos),
-						Name:   tblName + "." + colName,
-					},
-				},
-			}
+			colExpr := plan.NewColExpr(newTableDef.Cols[tbColIdx].Typ, 0, int32(colPos), tblName+"."+colName)
 			externalProject = append(externalProject, colExpr)
 			colToIndex[colName] = int32(colPos)
 			colPos++
@@ -799,15 +783,7 @@ func getProjectNode(stmt *tree.Load, ctx CompilerContext, node *plan.Node, table
 
 	for i := 0; i < len(tableDef.Cols); i++ {
 		if colListId, ok := colToIndex[tableDef.Cols[i].Name]; ok {
-			tmp = &plan.Expr{
-				Typ: tableDef.Cols[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						ColPos: int32(colListId),
-						Name:   tblName + "." + tableDef.Cols[i].Name,
-					},
-				},
-			}
+			tmp = plan.NewColExpr(tableDef.Cols[i].Typ, 0, int32(colListId), tblName+"."+tableDef.Cols[i].Name)
 			node.ProjectList[i] = tmp
 			continue
 		}

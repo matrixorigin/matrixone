@@ -894,16 +894,12 @@ func TestBuildSQLTraditionalPlanCoveringIndexMetadata(t *testing.T) {
 		NodeId:   1,
 		NodeType: plan.Node_PROJECT,
 		Children: []int32{0},
-		ProjectList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "serial_extract"},
-				Args: []*plan.Expr{
-					sqlJSONQBCol(5, 0, catalog.IndexTableIndexColName),
-					{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}},
-				},
-			}},
-		}},
+		ProjectList: []*plan.Expr{plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_int32), NotNullable: true},
+			&plan.ObjectRef{ObjName: "serial_extract"},
+			sqlJSONQBCol(5, 0, catalog.IndexTableIndexColName),
+			&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}},
+		)},
 	}
 	rows, err = BuildSQLTraditionalPlan(ctx, &plan.Query{
 		StmtType: plan.Query_SELECT,
@@ -963,29 +959,21 @@ func TestBuildSQLTraditionalPlanCoveringIndexMetadata(t *testing.T) {
 			name: "serial_extract equality and range residuals",
 			filter: sqlJSONQBFunc(t, "and",
 				sqlJSONQBFunc(t, "=",
-					&plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true},
-						Expr: &plan.Expr_F{F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "serial_extract"},
-							Args: []*plan.Expr{
-								sqlJSONQBCol(0, 0, catalog.IndexTableIndexColName),
-								{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}},
-							},
-						}},
-					},
+					plan.NewFuncExpr(
+						plan.Type{Id: int32(types.T_int32), NotNullable: true},
+						&plan.ObjectRef{ObjName: "serial_extract"},
+						sqlJSONQBCol(0, 0, catalog.IndexTableIndexColName),
+						&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}},
+					),
 					sqlJSONTestInt32(7),
 				),
 				sqlJSONQBFunc(t, ">",
-					&plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_varchar), Width: 32, NotNullable: true},
-						Expr: &plan.Expr_F{F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "serial_extract"},
-							Args: []*plan.Expr{
-								sqlJSONQBCol(0, 0, catalog.IndexTableIndexColName),
-								{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
-							},
-						}},
-					},
+					plan.NewFuncExpr(
+						plan.Type{Id: int32(types.T_varchar), Width: 32, NotNullable: true},
+						&plan.ObjectRef{ObjName: "serial_extract"},
+						sqlJSONQBCol(0, 0, catalog.IndexTableIndexColName),
+						&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
+					),
 					&plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "a"}}}},
 				),
 			),
@@ -1476,12 +1464,9 @@ func TestBuildSQLTreeAndTraditionalGraphSafety(t *testing.T) {
 			NodeType: plan.Node_AGG,
 			Children: []int32{2},
 			GroupBy:  []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
-			AggList: []*plan.Expr{{
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "any_value"},
-					Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}}},
-				}},
-			}},
+			AggList: []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "any_value"},
+				&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}},
+			)},
 			ProjectList: []*plan.Expr{
 				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}}},
 				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -2, ColPos: 1}}},
@@ -1583,16 +1568,12 @@ func TestBuildSQLTreeAndTraditionalGraphSafety(t *testing.T) {
 				),
 				sqlJSONQBFunc(t, "=",
 					sqlJSONTestInt32(7),
-					&plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true},
-						Expr: &plan.Expr_F{F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "serial_extract"},
-							Args: []*plan.Expr{
-								sqlJSONQBCol(0, 0, catalog.IndexTableIndexColName),
-								{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 0}}}},
-							},
-						}},
-					},
+					plan.NewFuncExpr(
+						plan.Type{Id: int32(types.T_int32), NotNullable: true},
+						&plan.ObjectRef{ObjName: "serial_extract"},
+						sqlJSONQBCol(0, 0, catalog.IndexTableIndexColName),
+						&plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: 0}}}},
+					),
 				),
 			},
 		}
@@ -1850,14 +1831,12 @@ func TestBuildSQLTraditionalPlanDMLAggSlotProvenance(t *testing.T) {
 			NodeType: plan.Node_AGG,
 			Children: []int32{2},
 			AggList: []*plan.Expr{
-				{Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "any_value"},
-					Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
-				}}},
-				{Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "any_value"},
-					Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}}},
-				}}},
+				plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "any_value"},
+					&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}},
+				),
+				plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "any_value"},
+					&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}},
+				),
 			},
 			ProjectList: []*plan.Expr{
 				{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -2, ColPos: 0}}},
@@ -1917,12 +1896,9 @@ func TestBuildSQLTraditionalPlanDMLAggSlotProvenance(t *testing.T) {
 					NodeType: plan.Node_AGG,
 					Children: []int32{2},
 					GroupBy:  []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
-					AggList: []*plan.Expr{{
-						Expr: &plan.Expr_F{F: &plan.Function{
-							Func: &plan.ObjectRef{ObjName: "any_value"},
-							Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}}},
-						}},
-					}},
+					AggList: []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "any_value"},
+						&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}},
+					)},
 				}
 				upd := &plan.Node{
 					NodeId:   4,

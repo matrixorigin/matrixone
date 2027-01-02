@@ -217,6 +217,8 @@ func TestMmapReclaimAdmissionAndPoolReuse(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = f.Allocate(0, 4096)
 	require.ErrorIs(t, err, unix.ENOMEM)
+	_, _, err = f.Allocate(compactCacheBacking, 4096)
+	require.ErrorIs(t, err, unix.ENOMEM)
 	dec.Deallocate()
 	mapping := <-f.buffer1
 	unmapMemory(mapping[:cap(mapping)])

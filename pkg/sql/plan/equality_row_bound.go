@@ -44,7 +44,7 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 		return selection
 	}
 	provider, ok := builder.compCtx.(interface {
-		BoundEqualityRows(*plan.TableDef, *plan.ColDef, *plan.Expr) (candidates, total uint64)
+		BoundEqualityRows(*plan.TableDef, *plan.ColDef, *plan.Expr, uint64) (candidates, total uint64)
 	})
 	fn := expr.GetF()
 	if !ok || fn == nil || fn.Func == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
@@ -70,7 +70,8 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 	if (oid == types.T_varchar || oid == types.T_varbinary) && len(lit.GetSval()) > 256 {
 		return selection
 	}
-	if !builder.scanHintsForceIndexes(node) && hasOrderedPrimaryKey(node.TableDef) && hasPrimaryKeyEquality(node) {
+	forced := builder.scanHintsForceIndexes(node)
+	if !forced && hasOrderedPrimaryKey(node.TableDef) && hasPrimaryKeyEquality(node) {
 		return selection
 	}
 	if !leadingRegularIndexEquality(builder.filterRegularIndexesByScanHints(node, node.TableDef.Indexes), node.TableDef, def.Name, fn) {
@@ -86,7 +87,16 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 			return tightened
 		}
 	}
-	bound, snapshotRows := provider.BoundEqualityRows(node.TableDef, def, expr)
+	// Mutations need base rows even when a SELECT could use a covering
+	// index. Only consider a metadata read if the index join is too broad.
+	var probeLimit uint64
+	switch builder.qry.GetStmtType() {
+	case plan.Query_DELETE, plan.Query_UPDATE:
+		if selection >= InFilterSelectivityLimit && !forced {
+			probeLimit = uint64(min(tableRows*InFilterSelectivityLimit, InFilterCardLimitPK))
+		}
+	}
+	bound, snapshotRows := provider.BoundEqualityRows(node.TableDef, def, expr, probeLimit)
 	if bound < snapshotRows {
 		// Cached global statistics can lag this snapshot. A difference in
 		// table size alone must never make the predicate look more selective.

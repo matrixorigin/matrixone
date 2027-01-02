@@ -162,8 +162,7 @@ func (f *fixedSizeMmapAllocator) Allocate(hints Hints, clearSize uint64) (slice 
 			slice = unsafe.Slice((*byte)(ptr), f.size)
 
 		default:
-			// allocate new
-			slice, err = mmapMemory(int(f.size))
+			slice, err = f.newMapping(hints)
 			if err != nil {
 				return nil, nil, err
 			}

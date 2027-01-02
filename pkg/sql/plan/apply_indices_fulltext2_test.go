@@ -117,14 +117,7 @@ func fulltext2MatchFilter(fn *plan.Function) *plan.Expr {
 }
 
 func fulltext2ColumnExpr(tag, pos int32, name string, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: tag,
-			ColPos: pos,
-			Name:   name,
-		}},
-	}
+	return plan.NewColExpr(typ, tag, pos, name)
 }
 
 func newFulltext2CoveredFixture(t *testing.T, withIncludeFilter, withSort bool) (*QueryBuilder, int32, *plan.Node, *plan.Node, *plan.IndexDef) {
@@ -167,16 +160,10 @@ func newFulltext2CoveredFixture(t *testing.T, withIncludeFilter, withSort bool) 
 	match.Args[2].GetCol().ColPos = 1
 	filters := []*plan.Expr{fulltext2MatchFilter(match)}
 	if withIncludeFilter {
-		filters = append(filters, &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "="},
-				Args: []*plan.Expr{
-					fulltext2ColumnExpr(tag, 0, "id", tableDef.Cols[0].Typ),
-					makePlan2Int64ConstExprWithType(7),
-				},
-			}},
-		})
+		filters = append(filters, plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			fulltext2ColumnExpr(tag, 0, "id", tableDef.Cols[0].Typ),
+			makePlan2Int64ConstExprWithType(7),
+		))
 	}
 	scan := &plan.Node{
 		NodeType:    plan.Node_TABLE_SCAN,
@@ -445,24 +432,13 @@ func TestFulltext2MatchUsesBoundColumns(t *testing.T) {
 }
 
 func fulltext2ComparisonExpr(op string, left, right *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: op},
-			Args: []*plan.Expr{left, right},
-		}},
-	}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: op}, left, right)
 }
 
 func TestFulltext2MatchShapeHelpers(t *testing.T) {
 	match := ft2TestMatch("hello", 0, 1, "body")
 	matchExpr := ft2TestExpr(match)
-	wrapped := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "round"},
-			Args: []*plan.Expr{matchExpr},
-		}},
-	}
+	wrapped := plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "round"}, matchExpr)
 	list := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
 		wrapped,
 		makePlan2Int64ConstExprWithType(1),
@@ -487,21 +463,13 @@ func TestFulltext2MatchShapeHelpers(t *testing.T) {
 	require.Nil(t, replaceScoreFnInExprBy(nil, nil))
 
 	for _, name := range []string{"round", "cast", "floor", "ceil"} {
-		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name},
-			Args: []*plan.Expr{matchExpr},
-		}}}
+		expr := plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: name}, matchExpr)
 		require.Same(t, matchExpr, monotoneWrappedFullTextMatch(expr), name)
 	}
 	require.Same(t, matchExpr, monotoneWrappedFullTextMatch(matchExpr))
 	require.Nil(t, monotoneWrappedFullTextMatch(nil))
-	require.Nil(t, monotoneWrappedFullTextMatch(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "round"},
-	}}}))
-	require.Nil(t, monotoneWrappedFullTextMatch(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "sqrt"},
-		Args: []*plan.Expr{matchExpr},
-	}}}))
+	require.Nil(t, monotoneWrappedFullTextMatch(plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "round"})))
+	require.Nil(t, monotoneWrappedFullTextMatch(plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "sqrt"}, matchExpr)))
 }
 
 func TestFulltext2DrivingMatchAndLiteralGuards(t *testing.T) {
@@ -552,10 +520,7 @@ func TestFulltext2WrappedMatchDiscovery(t *testing.T) {
 	tag := scan.BindingTags[0]
 	second := ft2TestMatch("other", 0, tag, "body")
 	scan.FilterList = append(scan.FilterList, fulltext2ComparisonExpr(">", ft2TestExpr(second), makePlan2Float64ConstExprWithType(0.5)))
-	project.ProjectList = append(project.ProjectList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "round"},
-		Args: []*plan.Expr{ft2TestExpr(second)},
-	}}})
+	project.ProjectList = append(project.ProjectList, plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "round"}, ft2TestExpr(second)))
 
 	gotExprs, gotDefs := builder.getWrappedFullText2Matches(project, scan, []int32{0}, []int32{1})
 	require.Len(t, gotExprs, 1)
@@ -574,19 +539,15 @@ func TestFulltext2WrappedMatchDiscovery(t *testing.T) {
 	classicBuilder, _, classicProject, classicScan, _ := newFulltext2CoveredFixture(t, false, false)
 	classicScan.TableDef.Indexes[0].IndexAlgo = catalog.MOIndexFullTextAlgo.ToString()
 	classicMatch := ft2TestMatch("classic", 0, classicScan.BindingTags[0], "body")
-	classicProject.ProjectList = []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "round"},
-		Args: []*plan.Expr{ft2TestExpr(classicMatch)},
-	}}}}
+	classicProject.ProjectList = []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "round"}, ft2TestExpr(classicMatch))}
 	gotExprs, gotDefs = classicBuilder.getWrappedFullText2Matches(classicProject, classicScan, nil, nil)
 	require.Empty(t, gotExprs)
 	require.Empty(t, gotDefs)
 
 	malformedBuilder, _, malformedProject, malformedScan, _ := newFulltext2CoveredFixture(t, false, false)
-	malformedProject.ProjectList = []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "fulltext_match"},
-		Args: []*plan.Expr{makePlan2StringConstExprWithType("missing mode")},
-	}}}}
+	malformedProject.ProjectList = []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "fulltext_match"},
+		makePlan2StringConstExprWithType("missing mode"),
+	)}
 	gotExprs, gotDefs = malformedBuilder.getWrappedFullText2Matches(malformedProject, malformedScan, nil, nil)
 	require.Empty(t, gotExprs)
 	require.Empty(t, gotDefs)
@@ -644,10 +605,10 @@ func TestFulltext2ServingAndCoverageHelpers(t *testing.T) {
 	otherTag := int32(11)
 	expr := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
 		fulltext2ColumnExpr(scanTag, 0, "", plan.Type{Id: int32(types.T_int64)}),
-		{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: "pair"}, Args: []*plan.Expr{
+		plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "pair"},
 			fulltext2ColumnExpr(scanTag, 2, "", plan.Type{Id: int32(types.T_varchar)}),
 			fulltext2ColumnExpr(otherTag, 0, "other", plan.Type{Id: int32(types.T_int64)}),
-		}}}},
+		),
 	}}}}
 	var positions []int32
 	require.True(t, visitFulltextBaseColRefs(expr, scanTag, func(col *plan.ColRef) bool {

@@ -560,15 +560,7 @@ func icebergProjectOutputRefs(projects []*planpb.Expr) []*planpb.Expr {
 		if expr != nil {
 			typ = expr.Typ
 		}
-		out[idx] = &planpb.Expr{
-			Typ: typ,
-			Expr: &planpb.Expr_Col{
-				Col: &planpb.ColRef{
-					RelPos: 0,
-					ColPos: int32(idx),
-				},
-			},
-		}
+		out[idx] = GetColExpr(typ, 0, int32(idx))
 	}
 	return out
 }

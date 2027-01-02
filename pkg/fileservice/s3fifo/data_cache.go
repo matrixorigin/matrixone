@@ -92,6 +92,13 @@ func (d *DataCache) EvictAndReserve(ctx context.Context, n, limit int64) bool {
 	return d.c.EvictAndReserve(ctx, n, limit)
 }
 
+// EvictAndReserveWithReuse calls take after reserving and notifying removals,
+// if the last value evicted has size n. Returning true consumes the cache's
+// reference. Otherwise the cache releases it.
+func (d *DataCache) EvictAndReserveWithReuse(ctx context.Context, n, limit int64, take func(DataValue) bool) bool {
+	return d.c.evictAndReserve(ctx, n, limit, take)
+}
+
 // Unreserve gives back n reserved bytes that no data claimed.
 func (d *DataCache) Unreserve(n int64) { d.c.Unreserve(n) }
 

@@ -54,13 +54,13 @@ func TestStrToDateRuntimeWarningFolding(t *testing.T) {
 		}
 	}
 	makeExpr := func(val, fmtStr string, overloadIdx int32, retT types.T) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(retT)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, overloadIdx), ObjName: "str_to_date"},
-				Args: []*plan.Expr{sval(val), sval(fmtStr), marker(retT)},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(retT)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, overloadIdx), ObjName: "str_to_date"},
+			sval(val),
+			sval(fmtStr),
+			marker(retT),
+		)
 	}
 
 	for _, tc := range []struct {
@@ -116,65 +116,45 @@ func TestLogicalShortCircuitSkipsDiagnosticOperands(t *testing.T) {
 		}
 	}
 	bval := func(v bool) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: v}}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: v}})
 	}
 	bnull := func() *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Isnull: true})
 	}
 	boolCol := func(pos int32, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_bool)}, 0, pos, name)
 	}
 	varcharCol := func(pos int32, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varchar), Width: 64},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 64}, 0, pos, name)
 	}
 	strToDateDate := func(valExpr *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_date)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, 1), ObjName: "str_to_date"},
-				Args: []*plan.Expr{
-					valExpr,
-					sval("%Y-%m-%d"),
-					{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dateval{Dateval: 0}}}},
-				},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_date)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, 1), ObjName: "str_to_date"},
+			valExpr,
+			sval("%Y-%m-%d"),
+			&plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dateval{Dateval: 0}}}},
+		)
 	}
 	isNotNullFn, err := function.GetFunctionByName(ctx, "isnotnull", []types.Type{types.T_date.ToType()})
 	require.NoError(t, err)
 	isNotNull := func(arg *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: isNotNullFn.GetEncodedOverloadID(), ObjName: "isnotnull"},
-				Args: []*plan.Expr{arg},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: isNotNullFn.GetEncodedOverloadID(), ObjName: "isnotnull"},
+			arg,
+		)
 	}
 	logicalExpr := func(op string, args ...*plan.Expr) *plan.Expr {
 		var fid int32 = function.AND
 		if op == "or" {
 			fid = function.OR
 		}
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: op},
-				Args: args,
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: op},
+			args...,
+		)
 	}
 
 	newProcWithWarnings := func(t *testing.T) (*process.Process, func() (uint64, []process.WarningDiagnostic)) {
@@ -365,59 +345,43 @@ func TestLogicalShortCircuitSkipsDiagnosticOperands(t *testing.T) {
 	isNullFn, err := function.GetFunctionByName(ctx, "isnull", []types.Type{types.T_date.ToType()})
 	require.NoError(t, err)
 	isNull := func(arg *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: isNullFn.GetEncodedOverloadID(), ObjName: "isnull"},
-				Args: []*plan.Expr{arg},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: isNullFn.GetEncodedOverloadID(), ObjName: "isnull"},
+			arg,
+		)
 	}
 	eqInt64Fn, err := function.GetFunctionByName(ctx, "=", []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
 	require.NoError(t, err)
 	eqInt64 := func(lhs, rhs *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: eqInt64Fn.GetEncodedOverloadID(), ObjName: "="},
-				Args: []*plan.Expr{lhs, rhs},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: eqInt64Fn.GetEncodedOverloadID(), ObjName: "="},
+			lhs,
+			rhs,
+		)
 	}
 	inDateFn, err := function.GetFunctionByName(ctx, "in", []types.Type{types.T_date.ToType(), types.T_date.ToType()})
 	require.NoError(t, err)
 	inDateList := func(lhs *plan.Expr, items ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: inDateFn.GetEncodedOverloadID(), ObjName: "in"},
-				Args: []*plan.Expr{
-					lhs,
-					{
-						Typ:  plan.Type{Id: int32(types.T_date)},
-						Expr: &plan.Expr_List{List: &plan.ExprList{List: items}},
-					},
-				},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: inDateFn.GetEncodedOverloadID(), ObjName: "in"},
+			lhs,
+			&plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_date)},
+				Expr: &plan.Expr_List{List: &plan.ExprList{List: items}},
+			},
+		)
 	}
 	int64Col := func(pos int32, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, pos, name)
 	}
 	int64Lit := func(v int64) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
 	}
 	dateCol := func(pos int32, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_date)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_date)}, 0, pos, name)
 	}
 	dateLit := func(d types.Date) *plan.Expr {
 		return &plan.Expr{
@@ -594,16 +558,10 @@ func TestLogicalDiagnosticFreeUsesDirectVectorEval(t *testing.T) {
 	require.NoError(t, err)
 
 	boolCol := func(pos int32, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_bool)}, 0, pos, name)
 	}
 	varcharCol := func(pos int32, name string) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varchar), Width: 2048},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 2048}, 0, pos, name)
 	}
 	sval := func(v string) *plan.Expr {
 		return &plan.Expr{
@@ -612,57 +570,43 @@ func TestLogicalDiagnosticFreeUsesDirectVectorEval(t *testing.T) {
 		}
 	}
 	lengthGtZero := func(col *plan.Expr) *plan.Expr {
-		lengthExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: lengthFn.GetEncodedOverloadID(), ObjName: "length"},
-				Args: []*plan.Expr{col},
-			}},
-		}
-		zeroExpr := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
-		}
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: gtFn.GetEncodedOverloadID(), ObjName: ">"},
-				Args: []*plan.Expr{lengthExpr, zeroExpr},
-			}},
-		}
+		lengthExpr := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_int64)},
+			&plan.ObjectRef{Obj: lengthFn.GetEncodedOverloadID(), ObjName: "length"},
+			col,
+		)
+		zeroExpr := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}})
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: gtFn.GetEncodedOverloadID(), ObjName: ">"},
+			lengthExpr,
+			zeroExpr,
+		)
 	}
 	strToDateIsNull := func(col *plan.Expr) *plan.Expr {
-		stdExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_date)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, 1), ObjName: "str_to_date"},
-				Args: []*plan.Expr{
-					col,
-					sval("%Y-%m-%d"),
-					{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dateval{Dateval: 0}}}},
-				},
-			}},
-		}
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: isNullFn.GetEncodedOverloadID(), ObjName: "isnull"},
-				Args: []*plan.Expr{stdExpr},
-			}},
-		}
+		stdExpr := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_date)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, 1), ObjName: "str_to_date"},
+			col,
+			sval("%Y-%m-%d"),
+			&plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dateval{Dateval: 0}}}},
+		)
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: isNullFn.GetEncodedOverloadID(), ObjName: "isnull"},
+			stdExpr,
+		)
 	}
 	logicalExpr := func(op string, args ...*plan.Expr) *plan.Expr {
 		var fid int32 = function.AND
 		if op == "or" {
 			fid = function.OR
 		}
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: op},
-				Args: args,
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: op},
+			args...,
+		)
 	}
 	var findFuncByID func(exec ExpressionExecutor, fid int32) *FunctionExpressionExecutor
 	findFuncByID = func(exec ExpressionExecutor, fid int32) *FunctionExpressionExecutor {
@@ -1011,19 +955,16 @@ func TestLogicalDiagnosticFreeUsesDirectVectorEval(t *testing.T) {
 	iffBoolFn, err := function.GetFunctionByName(ctx, "iff", []types.Type{types.T_bool.ToType(), types.T_bool.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
 	iffBool := func(cond, thenExpr, elseExpr *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: iffBoolFn.GetEncodedOverloadID(), ObjName: "iff"},
-				Args: []*plan.Expr{cond, thenExpr, elseExpr},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: iffBoolFn.GetEncodedOverloadID(), ObjName: "iff"},
+			cond,
+			thenExpr,
+			elseExpr,
+		)
 	}
 	bLit := func(v bool) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: v}}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: v}})
 	}
 
 	t.Run("if_all_true_inherited_mask_and_wide_varchar_no_copy", func(t *testing.T) {
@@ -1327,40 +1268,28 @@ func TestLogicalDiagnosticFreeUsesDirectVectorEval(t *testing.T) {
 		require.NoError(t, err)
 
 		f64Col := func(pos int32, name string) *plan.Expr {
-			return &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_float64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: name}},
-			}
+			return plan.NewColExpr(plan.Type{Id: int32(types.T_float64)}, 0, pos, name)
 		}
 		f64Lit := func(v float64) *plan.Expr {
-			return &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_float64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: v}}},
-			}
+			return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_float64)}, &plan.Literal{Value: &plan.Literal_Dval{Dval: v}})
 		}
-		divGtZero := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: gtFloatFn.GetEncodedOverloadID(), ObjName: ">"},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_float64)},
-						Expr: &plan.Expr_F{F: &plan.Function{
-							Func: &plan.ObjectRef{Obj: divFloatFn.GetEncodedOverloadID(), ObjName: "/"},
-							Args: []*plan.Expr{f64Lit(1.0), f64Col(0, "x")},
-						}},
-					},
-					f64Lit(0.0),
-				},
-			}},
-		}
-		xNotZero := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: neFloatFn.GetEncodedOverloadID(), ObjName: "<>"},
-				Args: []*plan.Expr{f64Col(0, "x"), f64Lit(0.0)},
-			}},
-		}
+		divGtZero := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: gtFloatFn.GetEncodedOverloadID(), ObjName: ">"},
+			plan.NewFuncExpr(
+				plan.Type{Id: int32(types.T_float64)},
+				&plan.ObjectRef{Obj: divFloatFn.GetEncodedOverloadID(), ObjName: "/"},
+				f64Lit(1.0),
+				f64Col(0, "x"),
+			),
+			f64Lit(0.0),
+		)
+		xNotZero := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{Obj: neFloatFn.GetEncodedOverloadID(), ObjName: "<>"},
+			f64Col(0, "x"),
+			f64Lit(0.0),
+		)
 
 		bat := batch.NewWithSize(3)
 		xVec := vector.NewVec(types.T_float64.ToType())
