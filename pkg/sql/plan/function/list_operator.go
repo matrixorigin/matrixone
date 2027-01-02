@@ -1674,6 +1674,16 @@ var supportedOperators = []FuncNew{
 			// 		return newOpOperatorStrIn().operatorNotIn
 			// 	},
 			// },
+			{
+				overloadId: 101,
+				args:       []types.T{types.T_enum, types.T_enum},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Enum]().operatorNotIn
+				},
+			},
 		},
 	},
 

@@ -9,6 +9,7 @@ create table labels(id int primary key, e enum('a','A','') collate utf8mb4_gener
 insert ignore into labels values(1,1,1),(2,2,1),(3,3,1),(4,0,1),(5,null,1);
 select id,e,e+0,e='a',e=binary 'a',e like 'A%',e like binary 'A%' from labels order by id;
 select id,e in ('missing',1),e not in ('missing',1),e in ('missing',1,null) from labels order by id;
+select id,e in ('A','missing') as h,e not in ('','missing') as n,e in ('a',null) as u from labels order by id;
 select count(distinct e),count(*) from labels;
 select count(*) from (select e from labels group by e) q;
 select count(*) from (select distinct e from labels) q;

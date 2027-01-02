@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -39,7 +40,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	testutil3 "github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -53,29 +53,49 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+func newVisibilityTestPack(t *testing.T, opts testutil.TestOptions) *testutil.EnginePack {
+	t.Helper()
+	p := testutil.InitEnginePack(opts, t)
+	t.Cleanup(func() { mpool.DeleteMPool(p.Mp) })
+	t.Cleanup(p.Close)
+	return p
+}
+
+func withVisibilityRelation(t *testing.T, ctx context.Context, tn *testutil.TestTxnStorage, dbName, tableName string, fn func(handle.Relation)) {
+	t.Helper()
+	txn, err := tn.StartTxn()
+	require.NoError(t, err)
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackWorkspaceTestTxn(t, context.WithoutCancel(ctx), txn.Rollback)
+		}
+	}()
+	txn.BindAccessInfo(catalog.System_Account, 0, 0)
+	db, err := txn.GetDatabase(dbName)
+	require.NoError(t, err)
+	rel, err := db.GetRelationByName(tableName)
+	require.NoError(t, err)
+	fn(rel)
+	require.NoError(t, txn.Commit(ctx))
+	committed = true
+}
+
+// Close before commit on success and during unwinding on a failed assertion.
+func closeReaderOnce(t *testing.T, closeFn func() error) func() {
+	return func() {
+		t.Helper()
+		if closeFn != nil {
+			fn := closeFn
+			closeFn = nil
+			require.NoError(t, fn())
+		}
+	}
+}
+
 func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
-	var (
-		err          error
-		mp           *mpool.MPool
-		txn          client.TxnOperator
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		relation engine.Relation
-		_        engine.Database
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
+	const primaryKeyIdx = 3
+	const databaseName, tableName = "test_reader_database", "test_reader_table"
 	schema := catalog2.MockSchemaAll(4, primaryKeyIdx)
 	schema.Name = tableName
 	fault.Enable()
@@ -84,31 +104,26 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 	require.NoError(t, err)
 	defer rmFault()
 
-	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	hbMonkeyJob := testutil.MakeTxnHeartbeatMonkeyJob(
-		taeEngine, time.Millisecond*10,
-	)
+	p := newVisibilityTestPack(t, testutil.TestOptions{Timeout: time.Minute})
+	ctx, disttaeEngine, mp := p.Ctx, p.D, p.Mp
+	hbMonkeyJob := testutil.MakeTxnHeartbeatMonkeyJob(p.T, 10*time.Millisecond)
 	hbMonkeyJob.Start()
-	defer func() {
-		hbMonkeyJob.Stop()
-		disttaeEngine.Close(ctx)
-		taeEngine.Close(true)
-		rpcAgent.Close()
-	}()
+	defer hbMonkeyJob.Stop()
 
-	ctx, cancel = context.WithTimeout(ctx, time.Minute)
-	defer cancel()
 	_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
 	require.NoError(t, err)
 
 	blockCnt := 10
 	rowsCount := int(objectio.BlockMaxRows) * blockCnt
-	bats := catalog2.MockBatch(schema, rowsCount).Split(blockCnt)
+	bat := catalog2.MockBatch(schema, rowsCount)
+	defer bat.Close()
+	bats := bat.Split(blockCnt)
 
 	// write table
 	{
-		_, relation, txn, err = disttaeEngine.GetTable(ctx, databaseName, tableName)
+		_, relation, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, txn)
 
 		for idx := 0; idx < blockCnt; idx++ {
 			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx])))
@@ -117,19 +132,9 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 		require.NoError(t, txn.Commit(ctx))
 	}
 
-	// require.NoError(t, disttaeEngine.SubscribeTable(ctx, relation.GetDBID(ctx), relation.GetTableID(ctx), false))
-
-	// TODO
-	// {
-	// 	stats, err := disttaeEngine.GetPartitionStateStats(ctx, relation.GetDBID(ctx), relation.GetTableID(ctx))
-	// 	require.NoError(t, err)
-
-	// 	require.Equal(t, blockCnt, stats.DataObjectsVisible.BlkCnt)
-	// 	require.Equal(t, rowsCount, stats.DataObjectsVisible.RowCnt)
-	// }
-
 	var exes []colexec.ExpressionExecutor
 	proc := testutil3.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
 	expr := []*plan.Expr{
 		readutil.MakeFunctionExprForTest("=", []*plan.Expr{
 			readutil.MakeColExprForTest(int32(primaryKeyIdx), schema.ColDefs[primaryKeyIdx].Type.Oid, schema.ColDefs[primaryKeyIdx].Name),
@@ -142,20 +147,21 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 	for _, e := range expr {
 		plan2.EvalFoldExpr(proc, e, &exes)
 	}
+	for _, exe := range exes {
+		defer exe.Free()
+	}
 
-	txn, _, reader, err := testutil.GetTableTxnReader(
-		ctx,
-		disttaeEngine,
-		databaseName,
-		tableName,
-		expr,
-		mp,
-		t,
-	)
+	_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 	require.NoError(t, err)
+	defer rollbackActiveEngineTxn(t, ctx, txn)
+	reader, err := testutil.GetRelationReader(ctx, disttaeEngine, txn, rel, expr, mp, t)
+	require.NoError(t, err)
+	closeReader := closeReaderOnce(t, reader.Close)
+	defer closeReader()
 
 	resultHit := 0
 	ret := testutil.EmptyBatchFromSchema(schema, primaryKeyIdx)
+	defer ret.Clean(mp)
 	for idx := 0; idx < blockCnt; idx++ {
 		_, err = reader.Read(ctx, ret.Attrs, expr[0], mp, ret)
 		require.NoError(t, err)
@@ -164,236 +170,121 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 		ret.CleanOnlyData()
 	}
 
-	for _, exe := range exes {
-		exe.Free()
-	}
+	closeReader()
 	require.Equal(t, 1, resultHit)
 	require.NoError(t, txn.Commit(ctx))
 }
 
 func TestReaderCanReadUncommittedInMemInsertAndDeletes(t *testing.T) {
-	t.Skip("not finished")
-	var (
-		err          error
-		mp           *mpool.MPool
-		txn          client.TxnOperator
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		relation engine.Relation
-		_        engine.Database
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	schema := catalog2.MockSchemaAll(4, primaryKeyIdx)
-	schema.Name = tableName
-
-	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeEngine.Close(true)
-		rpcAgent.Close()
-	}()
-
-	ctx, cancel = context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
+	p := newVisibilityTestPack(t, testutil.TestOptions{Timeout: time.Minute})
+	ctx, mp := p.Ctx, p.Mp
+	const pk = 3
+	schema := catalog2.MockSchemaAll(4, pk)
+	schema.Name = "test_reader_table"
+	_, _, err := p.D.CreateDatabaseAndTable(ctx, "test_reader_database", schema.Name, schema)
 	require.NoError(t, err)
+	_, rel, txn, err := p.D.GetTable(ctx, "test_reader_database", schema.Name)
+	require.NoError(t, err)
+	defer rollbackActiveEngineTxn(t, ctx, txn)
 
-	rowsCount := 10
-	bat1 := catalog2.MockBatch(schema, rowsCount)
+	rows := catalog2.MockBatch(schema, 10)
+	defer rows.Close()
+	require.NoError(t, testutil.WriteToRelation(ctx, txn, rel, containers.ToCNBatch(rows), false, true))
+	deletes := batch.NewWithSize(1)
+	deletes.Attrs = []string{catalog.Row_ID}
+	deletes.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	defer deletes.Clean(mp)
+	ws := txn.GetWorkspace().(*disttae.Transaction)
+	ws.ForEachTableWrites(rel.GetDBID(ctx), rel.GetTableID(ctx), ws.GetSnapshotWriteOffset(), func(entry disttae.Entry) {
+		ids := vector.MustFixedColWithTypeCheck[types.Rowid](entry.Bat().Vecs[0])
+		require.Len(t, ids, 10)
+		require.NoError(t, vector.AppendFixedList(deletes.Vecs[0], ids[:5], nil, mp))
+	})
+	require.Equal(t, 5, deletes.Vecs[0].Length())
+	deletes.SetRowCount(5)
+	require.NoError(t, testutil.WriteToRelation(ctx, txn, rel, deletes, true, true))
+	requireStarCount(t, ctx, rel, 5)
 
-	// write table
-	{
-		_, relation, txn, err = disttaeEngine.GetTable(ctx, databaseName, tableName)
+	// Workspace readers return candidate rows. Check visibility directly,
+	// without relying on the SQL layer to evaluate a predicate.
+	reader, err := testutil.GetRelationReader(ctx, p.D, txn, rel, nil, mp, t)
+	require.NoError(t, err)
+	closeReader := closeReaderOnce(t, reader.Close)
+	defer closeReader()
+	ret := testutil.EmptyBatchFromSchema(schema, pk)
+	defer ret.Clean(mp)
+	var got, want []int64
+	for i := 5; i < 10; i++ {
+		want = append(want, rows.Vecs[pk].Get(i).(int64))
+	}
+	for {
+		ret.CleanOnlyData()
+		done, err := reader.Read(ctx, ret.Attrs, nil, mp, ret)
 		require.NoError(t, err)
-
-		require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bat1)))
-
-		var bat2 *batch.Batch
-		txn.GetWorkspace().(*disttae.Transaction).ForEachTableWrites(
-			relation.GetDBID(ctx), relation.GetTableID(ctx), 1, func(entry disttae.Entry) {
-				waitedDeletes := vector.MustFixedColWithTypeCheck[types.Rowid](entry.Bat().GetVector(0))
-				waitedDeletes = waitedDeletes[:rowsCount/2]
-				bat2 = batch.NewWithSize(1)
-				bat2.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-				require.NoError(t, vector.AppendFixedList[types.Rowid](bat2.Vecs[0], waitedDeletes, nil, mp))
-			})
-
-		require.NoError(t, relation.Delete(ctx, bat2, catalog.Row_ID))
+		if done {
+			break
+		}
+		got = append(got, vector.MustFixedColWithTypeCheck[int64](ret.Vecs[0])...)
 	}
-
-	expr := []*plan.Expr{
-		readutil.MakeFunctionExprForTest("=", []*plan.Expr{
-			readutil.MakeColExprForTest(int32(primaryKeyIdx), schema.ColDefs[primaryKeyIdx].Type.Oid, schema.ColDefs[primaryKeyIdx].Name),
-			plan2.MakePlan2Int64ConstExprWithType(bat1.Vecs[primaryKeyIdx].Get(9).(int64)),
-		}),
-	}
-
-	reader, err := testutil.GetRelationReader(
-		ctx,
-		disttaeEngine,
-		txn,
-		relation,
-		expr,
-		mp,
-		t,
-	)
-	require.NoError(t, err)
-
-	ret := testutil.EmptyBatchFromSchema(schema, primaryKeyIdx)
-	_, err = reader.Read(ctx, ret.Attrs, expr[0], mp, ret)
-	require.NoError(t, err)
-
-	require.Equal(t, 1, int(ret.RowCount()))
+	closeReader()
+	require.ElementsMatch(t, want, got)
 	require.NoError(t, txn.Commit(ctx))
 }
 
 func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
-	var (
-		err          error
-		mp           *mpool.MPool
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
+	const primaryKeyIdx = 3
 	fault.Enable()
 	defer fault.Disable()
 	rmFault, err := objectio.InjectLogPartitionState(objectio.FJ_EmptyDB, catalog.MO_TABLES, 0)
 	require.NoError(t, err)
 	defer rmFault()
 
-	// mock a schema with 4 columns and the 4th column as primary key
-	// the first column is the 9th column in the predefined columns in
-	// the mock function. Here we exepct the type of the primary key
-	// is types.T_char or types.T_varchar
-	schema := catalog2.MockSchemaEnhanced(4, primaryKeyIdx, 9)
-	schema.Name = tableName
-
+	p, schema := newReaderTestTable(t)
+	ctx, disttaeEngine, mp := p.Ctx, p.D, p.Mp
 	{
-
-		disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(
-			ctx,
-			testutil.TestOptions{},
-			t,
-			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB*2),
-			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
-		)
-		defer func() {
-			disttaeEngine.Close(ctx)
-			taeEngine.Close(true)
-			rpcAgent.Close()
-		}()
-
-		ctx, cancel = context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
+		_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
+		defer rollbackActiveEngineTxn(t, ctx, txn)
+		reader, err := testutil.GetRelationReader(ctx, disttaeEngine, txn, rel, nil, mp, t)
 		require.NoError(t, err)
+		closeReader := closeReaderOnce(t, reader.Close)
+		defer closeReader()
 
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-	}
-
-	{
-
-		txn, _, reader, err := testutil.GetTableTxnReader(
-			ctx,
-			disttaeEngine,
-			databaseName,
-			tableName,
-			nil,
-			mp,
-			t,
-		)
+		ret := testutil.EmptyBatchFromSchema(schema, primaryKeyIdx)
+		defer ret.Clean(mp)
+		done, err := reader.Read(ctx, ret.Attrs, nil, mp, ret)
 		require.NoError(t, err)
-
-		ret := batch.NewWithSize(1)
-		for _, col := range schema.ColDefs {
-			if col.Name == schema.ColDefs[primaryKeyIdx].Name {
-				vec := vector.NewVec(col.Type)
-				ret.Vecs[0] = vec
-				ret.Attrs = []string{col.Name}
-				break
-			}
-		}
-		_, err = reader.Read(ctx, []string{schema.ColDefs[primaryKeyIdx].Name}, nil, mp, ret)
-		require.NoError(t, err)
-		require.True(t, ret.Allocated() > 0)
-
+		require.False(t, done)
+		require.Positive(t, ret.Allocated())
 		require.Equal(t, 2, ret.RowCount())
+		closeReader()
 		require.NoError(t, txn.Commit(ctx))
-		ret.Clean(mp)
 	}
 	{
-		_, relation, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		_, relation, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, txn)
 
 		rowsCnt := 4000
 		bat := catalog2.MockBatch(schema, rowsCnt)
-		pkVec := bat.Vecs[primaryKeyIdx].GetDownstreamVector()
+		defer bat.Close()
+		pk := bat.Vecs[primaryKeyIdx]
+		pkVec, allocator := pk.GetDownstreamVector(), pk.GetAllocator()
 		pkVec.CleanOnlyData()
 		for i := 0; i < rowsCnt; i++ {
 			buf := fmt.Sprintf("%s:%d", strings.Repeat("a", 200), i)
-			vector.AppendBytes(pkVec, []byte(buf), false, mp)
+			require.NoError(t, vector.AppendBytes(pkVec, []byte(buf), false, allocator))
 		}
-		defer bat.Close()
 		require.NoError(
 			t,
 			testutil.WriteToRelation(
 				ctx, txn, relation, containers.ToCNBatch(bat), false, true,
 			),
 		)
+
+		nmp, err := mpool.NewMPool("test", mpool.MB, mpool.NoFixed)
+		require.NoError(t, err)
+		defer mpool.DeleteMPool(nmp)
 
 		reader, err := testutil.GetRelationReader(
 			ctx,
@@ -405,163 +296,100 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 			t,
 		)
 		require.NoError(t, err)
-
-		nmp, _ := mpool.NewMPool("test", mpool.MB, mpool.NoFixed)
+		closeReader := closeReaderOnce(t, reader.Close)
+		defer closeReader()
 
 		ret := testutil.EmptyBatchFromSchema(schema, primaryKeyIdx)
-		reader.Read(ctx, ret.Attrs, nil, nmp, ret)
-		// ?  what is the expected error? require.Error(t, err)
+		defer ret.Clean(nmp)
+		done, err := reader.Read(ctx, ret.Attrs, nil, nmp, ret)
+		require.NoError(t, err)
+		require.False(t, done)
+		require.Positive(t, ret.RowCount())
+		closeReader()
 		require.NoError(t, txn.Commit(ctx))
 	}
 
 }
 
+const readerTestDB = "test_reader_database"
+
+func newReaderTestPack(t *testing.T) *testutil.EnginePack {
+	t.Helper()
+	return newVisibilityTestPack(t, testutil.TestOptions{
+		Timeout: time.Minute,
+		DisttaeOptions: []testutil.TestDisttaeEngineOptions{
+			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB * 2),
+			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
+		},
+	})
+}
+
+func newReaderTestTable(t *testing.T) (*testutil.EnginePack, *catalog2.Schema) {
+	t.Helper()
+	p := newReaderTestPack(t)
+	schema := catalog2.MockSchemaEnhanced(4, 3, 9)
+	schema.Name = "test_reader_table"
+	_, _, err := p.D.CreateDatabaseAndTable(p.Ctx, readerTestDB, schema.Name, schema)
+	require.NoError(t, err)
+	appendReaderRows(t, p, schema)
+	deleteReaderRows(t, p, schema, 7, true)
+	return p, schema
+}
+
+func appendReaderRows(t *testing.T, p *testutil.EnginePack, schema *catalog2.Schema) {
+	t.Helper()
+	bat := catalog2.MockBatch(schema, 10)
+	defer bat.Close()
+	withVisibilityRelation(t, p.Ctx, p.T, readerTestDB, schema.Name, func(rel handle.Relation) {
+		require.NoError(t, rel.Append(p.Ctx, bat))
+	})
+}
+
+func deleteReaderRows(t *testing.T, p *testutil.EnginePack, schema *catalog2.Schema, last uint32, appendable bool) {
+	t.Helper()
+	withVisibilityRelation(t, p.Ctx, p.T, readerTestDB, schema.Name, func(rel handle.Relation) {
+		var id *common.ID
+		func() {
+			it := rel.MakeObjectIt(false)
+			defer it.Close()
+			for it.Next() {
+				obj := it.GetObject()
+				if obj.IsAppendable() == appendable {
+					id = obj.GetMeta().(*catalog2.ObjectEntry).AsCommonID()
+					break
+				}
+			}
+		}()
+		require.NotNil(t, id)
+		require.NoError(t, rel.RangeDelete(id, 0, last, handle.DT_Normal))
+	})
+}
+
+func newShardingTestTable(t *testing.T) (*testutil.EnginePack, *catalog2.Schema) {
+	t.Helper()
+	p, schema := newReaderTestTable(t)
+	// Delete the remaining two rows after compaction, then leave two new rows in memory.
+	testutil2.CompactBlocks(t, catalog.System_Account, p.T.GetDB(), readerTestDB, schema, false)
+	deleteReaderRows(t, p, schema, 1, false)
+	appendReaderRows(t, p, schema)
+	deleteReaderRows(t, p, schema, 7, true)
+	return p, schema
+}
+
 func Test_ShardingHandler(t *testing.T) {
-	var (
-		err error
-		//mp           *mpool.MPool
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
 	fault.Enable()
 	defer fault.Disable()
 	rmFault, err := objectio.InjectLogPartitionState(catalog.MO_CATALOG, catalog.MO_TABLES, 0)
 	require.NoError(t, err)
 	defer rmFault()
+	p, schema := newShardingTestTable(t)
+	ctx, disttaeEngine := p.Ctx, p.D
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	// mock a schema with 4 columns and the 4th column as primary key
-	// the first column is the 9th column in the predefined columns in
-	// the mock function. Here we exepct the type of the primary key
-	// is types.T_char or types.T_varchar
-	schema := catalog2.MockSchemaEnhanced(4, primaryKeyIdx, 9)
-	schema.Name = tableName
-
-	{
-
-		disttaeEngine, taeEngine, rpcAgent, _ = testutil.CreateEngines(
-			ctx,
-			testutil.TestOptions{},
-			t,
-			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB*2),
-			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
-		)
-		defer func() {
-			disttaeEngine.Close(ctx)
-			taeEngine.Close(true)
-			rpcAgent.Close()
-		}()
-
-		ctx, cancel = context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-		require.NoError(t, err)
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-	}
-
-	testutil2.CompactBlocks(t, 0, taeEngine.GetDB(), databaseName, schema, false)
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 1, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
-		for iter.Next() {
-			if !iter.GetObject().IsAppendable() {
-				continue
-			}
-			blkId = iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-		}
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
 	//handle collect tombstones.
 	{
-		_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, txn)
 
 		pInfo, err := process.MockProcessInfoWithPro("", rel.GetProcess())
 		require.NoError(t, err)
@@ -569,9 +397,9 @@ func Test_ShardingHandler(t *testing.T) {
 			Process: pInfo,
 			TxnTable: shard.TxnTable{
 				DatabaseID:   rel.GetDBID(ctx),
-				DatabaseName: databaseName,
+				DatabaseName: readerTestDB,
 				AccountID:    uint64(catalog.System_Account),
-				TableName:    tableName,
+				TableName:    schema.Name,
 			},
 		}
 		readerBuildParam.CollectTombstonesParam.CollectPolicy =
@@ -593,7 +421,7 @@ func Test_ShardingHandler(t *testing.T) {
 		require.True(t, tombstones.HasAnyInMemoryTombstone())
 
 		readerBuildParam.GetColumMetadataScanInfoParam.ColumnName =
-			schema.ColDefs[primaryKeyIdx].Name
+			schema.GetPrimaryKey().Name
 
 		var m plan.MetadataScanInfos
 		res, err = disttae.HandleShardingReadGetColumMetadataScanInfo(
@@ -615,182 +443,39 @@ func Test_ShardingHandler(t *testing.T) {
 }
 
 func Test_ShardingRemoteReader(t *testing.T) {
-	var (
-		err          error
-		mp           *mpool.MPool
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
 	fault.Enable()
 	defer fault.Disable()
 	rmFault, err := objectio.InjectLogPartitionState(catalog.MO_CATALOG, objectio.FJ_EmptyTBL, 0)
 	require.NoError(t, err)
 	defer rmFault()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	// mock a schema with 4 columns and the 4th column as primary key
-	// the first column is the 9th column in the predefined columns in
-	// the mock function. Here we exepct the type of the primary key
-	// is types.T_char or types.T_varchar
-	schema := catalog2.MockSchemaEnhanced(4, primaryKeyIdx, 9)
-	schema.Name = tableName
+	p, schema := newShardingTestTable(t)
+	ctx, disttaeEngine := p.Ctx, p.D
+	mp := p.Mp
 
 	{
-		disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(
-			ctx,
-			testutil.TestOptions{},
-			t,
-			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB*2),
-			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
-		)
-		defer func() {
-			disttaeEngine.Close(ctx)
-			taeEngine.Close(true)
-			rpcAgent.Close()
-		}()
-
-		ctx, cancel = context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
+		_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
+		defer rollbackActiveEngineTxn(t, ctx, txn)
+		reader, err := testutil.GetRelationReader(ctx, disttaeEngine, txn, rel, nil, mp, t)
 		require.NoError(t, err)
+		closeReader := closeReaderOnce(t, reader.Close)
+		defer closeReader()
 
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-	}
-
-	testutil2.CompactBlocks(t, 0, taeEngine.GetDB(), databaseName, schema, false)
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 1, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
+		ret := testutil.EmptyBatchFromSchema(schema, schema.GetPrimaryKey().Idx)
+		defer ret.Clean(mp)
+		done, err := reader.Read(ctx, ret.Attrs, nil, mp, ret)
 		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
-		for iter.Next() {
-			if !iter.GetObject().IsAppendable() {
-				continue
-			}
-			blkId = iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-		}
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
-
-	{
-
-		txn, _, reader, err := testutil.GetTableTxnReader(
-			ctx,
-			disttaeEngine,
-			databaseName,
-			tableName,
-			nil,
-			mp,
-			t,
-		)
-		require.NoError(t, err)
-
-		ret := batch.NewWithSize(1)
-		for _, col := range schema.ColDefs {
-			if col.Name == schema.ColDefs[primaryKeyIdx].Name {
-				vec := vector.NewVec(col.Type)
-				ret.Vecs[0] = vec
-				ret.Attrs = []string{col.Name}
-				break
-			}
-		}
-		_, err = reader.Read(ctx, []string{
-			schema.ColDefs[primaryKeyIdx].Name}, nil, mp, ret)
-		require.NoError(t, err)
-		require.True(t, ret.Allocated() > 0)
-
+		require.False(t, done)
+		require.Positive(t, ret.Allocated())
 		require.Equal(t, 2, ret.RowCount())
+		closeReader()
 		require.NoError(t, txn.Commit(ctx))
-		ret.Clean(mp)
 	}
 
 	{
-		_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, txn)
 
 		pInfo, err := process.MockProcessInfoWithPro("", rel.GetProcess())
 		require.NoError(t, err)
@@ -798,18 +483,13 @@ func Test_ShardingRemoteReader(t *testing.T) {
 			Process: pInfo,
 			TxnTable: shard.TxnTable{
 				DatabaseID:   rel.GetDBID(ctx),
-				DatabaseName: databaseName,
+				DatabaseName: readerTestDB,
 				AccountID:    uint64(catalog.System_Account),
-				TableName:    tableName,
+				TableName:    schema.Name,
 			},
 		}
 		relData, err := rel.Ranges(ctx, engine.DefaultRangesParam)
 		require.NoError(t, err)
-		//TODO:: attach tombstones.
-		//tombstones, err := rel.CollectTombstones(
-		//	ctx,
-		//	0,
-		//	engine.Policy_CollectAllTombstones)
 		data, err := relData.MarshalBinary()
 		require.NoError(t, err)
 		readerBuildParam.ReaderBuildParam.RelData = data
@@ -825,34 +505,22 @@ func Test_ShardingRemoteReader(t *testing.T) {
 		)
 		require.NoError(t, err)
 		streamID := types.DecodeUuid(res)
-		//readNext
-		readNextParam := shard.ReadParam{
-			Process: pInfo,
-			TxnTable: shard.TxnTable{
-				DatabaseID:   rel.GetDBID(ctx),
-				DatabaseName: databaseName,
-				AccountID:    uint64(catalog.System_Account),
-				TableName:    tableName,
-			},
+		closeParam := shard.ReadParam{Process: pInfo, TxnTable: readerBuildParam.TxnTable}
+		closeParam.ReadCloseParam.Uuid = types.EncodeUuid(&streamID)
+		closeStream := func() error {
+			_, err := disttae.HandleShardingReadClose(
+				ctx, shard.TableShard{}, disttaeEngine.Engine, closeParam, timestamp.Timestamp{}, morpc.NewBuffer(),
+			)
+			return err
 		}
+		release := closeReaderOnce(t, closeStream)
+		defer release()
+
+		readNextParam := shard.ReadParam{Process: pInfo, TxnTable: readerBuildParam.TxnTable}
 		readNextParam.ReadNextParam.Uuid = types.EncodeUuid(&streamID)
-		readNextParam.ReadNextParam.Columns = []string{
-			schema.ColDefs[primaryKeyIdx].Name}
-		buildBatch := func() *batch.Batch {
-			bat := batch.NewWithSize(1)
-			for _, col := range schema.ColDefs {
-				if col.Name == schema.ColDefs[primaryKeyIdx].Name {
-					vec := vector.NewVec(col.Type)
-					bat.Vecs[0] = vec
-					bat.Attrs = []string{col.Name}
-					break
-				}
-			}
-			return bat
-		}
+		readNextParam.ReadNextParam.Columns = []string{schema.GetPrimaryKey().Name}
 		rows := 0
 		for {
-			bat := buildBatch()
 			res, err := disttae.HandleShardingReadNext(
 				ctx,
 				shard.TableShard{},
@@ -862,40 +530,22 @@ func Test_ShardingRemoteReader(t *testing.T) {
 				morpc.NewBuffer(),
 			)
 			require.NoError(t, err)
-			isEnd := types.DecodeBool(res)
-			if isEnd {
+			require.NotEmpty(t, res)
+			if types.DecodeBool(res) {
 				break
 			}
-			res = res[1:]
-			l := types.DecodeUint32(res)
-			res = res[4:]
-			if err := bat.UnmarshalBinary(res[:l]); err != nil {
-				panic(err)
-			}
-			rows += int(bat.RowCount())
+			require.GreaterOrEqual(t, len(res), 5)
+			size := types.DecodeUint32(res[1:])
+			require.Len(t, res[5:], int(size))
+			bat := testutil.EmptyBatchFromSchema(schema, schema.GetPrimaryKey().Idx)
+			err = bat.UnmarshalBinary(res[5:])
+			rows += bat.RowCount()
 			bat.Clean(mp)
+			require.NoError(t, err)
 		}
 		require.Equal(t, 2, rows)
 
-		readCloseParam := shard.ReadParam{
-			Process: pInfo,
-			TxnTable: shard.TxnTable{
-				DatabaseID:   rel.GetDBID(ctx),
-				DatabaseName: databaseName,
-				AccountID:    uint64(catalog.System_Account),
-				TableName:    tableName,
-			},
-		}
-		readCloseParam.ReadCloseParam.Uuid = types.EncodeUuid(&streamID)
-		_, err = disttae.HandleShardingReadClose(
-			ctx,
-			shard.TableShard{},
-			disttaeEngine.Engine,
-			readCloseParam,
-			timestamp.Timestamp{},
-			morpc.NewBuffer(),
-		)
-		require.NoError(t, err)
+		release()
 
 		_, err = disttae.HandleShardingReadNext(
 			ctx,
@@ -907,162 +557,44 @@ func Test_ShardingRemoteReader(t *testing.T) {
 		)
 		require.Error(t, err)
 
-		_, err = disttae.HandleShardingReadClose(
-			ctx,
-			shard.TableShard{},
-			disttaeEngine.Engine,
-			readCloseParam,
-			timestamp.Timestamp{},
-			morpc.NewBuffer(),
-		)
-		require.Error(t, err)
+		require.Error(t, closeStream())
 
 		require.NoError(t, txn.Commit(ctx))
 	}
 
 }
 
-func Test_ShardingTableDelegate(t *testing.T) {
-	var (
-		err error
-		//mp           *mpool.MPool
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	// mock a schema with 4 columns and the 4th column as primary key
-	// the first column is the 9th column in the predefined columns in
-	// the mock function. Here we exepct the type of the primary key
-	// is types.T_char or types.T_varchar
-	schema := catalog2.MockSchemaEnhanced(4, primaryKeyIdx, 9)
-	schema.Name = tableName
-
-	{
-		disttaeEngine, taeEngine, rpcAgent, _ = testutil.CreateEngines(
-			ctx,
-			testutil.TestOptions{},
-			t,
-			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB*2),
-			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
-		)
-		defer func() {
-			disttaeEngine.Close(ctx)
-			taeEngine.Close(true)
-			rpcAgent.Close()
-		}()
-
-		ctx, cancel = context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-		require.NoError(t, err)
-
+func checkShardReaders(t *testing.T, p *testutil.EnginePack, schema *catalog2.Schema, readers []engine.Reader) {
+	t.Helper()
+	for _, r := range readers {
+		defer func() { assert.NoError(t, r.Close()) }()
 	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-	}
-
-	testutil2.CompactBlocks(t, 0, taeEngine.GetDB(), databaseName, schema, false)
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 1, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
-		for iter.Next() {
-			if !iter.GetObject().IsAppendable() {
-				continue
+	bat := testutil.EmptyBatchFromSchema(schema, schema.GetPrimaryKey().Idx)
+	defer bat.Clean(p.Mp)
+	rows := 0
+	for _, r := range readers {
+		for {
+			bat.CleanOnlyData()
+			done, err := r.Read(p.Ctx, bat.Attrs, nil, p.Mp, bat)
+			require.NoError(t, err)
+			if done {
+				break
 			}
-			blkId = iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
+			rows += bat.RowCount()
 		}
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
 	}
-	//start to build sharding readers.
-	_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-	require.NoError(t, err)
+	require.Equal(t, 2, rows)
+}
 
-	//relData, err := rel.Ranges(ctx, nil, 0)
-	//require.NoError(t, err)
+func Test_ShardingTableDelegate(t *testing.T) {
+	p, schema := newShardingTestTable(t)
+	ctx, disttaeEngine := p.Ctx, p.D
+
+	//start to build sharding readers.
+	_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
+	require.NoError(t, err)
+	defer rollbackActiveEngineTxn(t, ctx, txn)
+
 	shardSvr := testutil.MockShardService()
 	delegate, _ := disttae.MockTableDelegate(rel, shardSvr)
 
@@ -1075,10 +607,11 @@ func Test_ShardingTableDelegate(t *testing.T) {
 
 	bat := batch.NewWithSize(1)
 	bat.SetVector(0, vector.NewVec(types.T_int64.ToType()))
+	defer bat.Clean(p.Mp)
 	_, err = delegate.PrimaryKeysMayBeUpserted(ctx, types.TS{}, types.MaxTs(), bat, 0)
 	require.NoError(t, err)
 
-	_, err = delegate.BuildReaders(
+	readers, err := delegate.BuildReaders(
 		ctx,
 		rel.GetProcess(),
 		nil,
@@ -1090,168 +623,36 @@ func Test_ShardingTableDelegate(t *testing.T) {
 		engine.FilterHint{},
 	)
 	require.NoError(t, err)
+	checkShardReaders(t, p, schema, readers)
 	require.NoError(t, txn.Commit(ctx))
 }
 
 func Test_ShardingLocalReader(t *testing.T) {
-	var (
-		err          error
-		mp           *mpool.MPool
-		accountId    = catalog.System_Account
-		tableName    = "test_reader_table"
-		databaseName = "test_reader_database"
-
-		primaryKeyIdx int = 3
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
 	fault.Enable()
 	defer fault.Disable()
 	rmFault1, err := objectio.InjectLogPartitionState(catalog.MO_CATALOG, objectio.FJ_EmptyTBL, 0)
 	require.NoError(t, err)
 	defer rmFault1()
-	rmFault2, err := objectio.InjectLogRanges(ctx, catalog.MO_TABLES)
+	rmFault2, err := objectio.InjectLogRanges(context.WithValue(t.Context(), defines.TenantIDKey{}, catalog.System_Account), catalog.MO_TABLES)
 	require.NoError(t, err)
 	defer rmFault2()
 
 	rmFault5, err := objectio.InjectPrefetchThreshold(0)
 	require.NoError(t, err)
 	defer rmFault5()
-
-	// mock a schema with 4 columns and the 4th column as primary key
-	// the first column is the 9th column in the predefined columns in
-	// the mock function. Here we exepct the type of the primary key
-	// is types.T_char or types.T_varchar
-	schema := catalog2.MockSchemaEnhanced(4, primaryKeyIdx, 9)
-	schema.Name = tableName
-
-	{
-		disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(
-			ctx,
-			testutil.TestOptions{},
-			t,
-			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB*2),
-			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
-		)
-		defer func() {
-			disttaeEngine.Close(ctx)
-			taeEngine.Close(true)
-			rpcAgent.Close()
-		}()
-
-		ctx, cancel = context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-		require.NoError(t, err)
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-	}
-
-	testutil2.CompactBlocks(t, 0, taeEngine.GetDB(), databaseName, schema, false)
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		iter.Next()
-		blkId := iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-
-		err := rel.RangeDelete(blkId, 0, 1, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-
-	{
-
-		txn, _ := taeEngine.StartTxn()
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
-		for iter.Next() {
-			if !iter.GetObject().IsAppendable() {
-				continue
-			}
-			blkId = iter.GetObject().GetMeta().(*catalog2.ObjectEntry).AsCommonID()
-		}
-		err := rel.RangeDelete(blkId, 0, 7, handle.DT_Normal)
-		require.Nil(t, err)
-
-		require.NoError(t, txn.Commit(context.Background()))
-
-	}
-
+	p, schema := newShardingTestTable(t)
+	ctx, disttaeEngine := p.Ctx, p.D
 	// test build reader using nil relData
 	{
 		//start to build sharding readers.
-		_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, txn)
 
 		shardSvr := testutil.MockShardService()
 		delegate, _ := disttae.MockTableDelegate(rel, shardSvr)
 		num := 10
-		_, err = delegate.BuildShardingReaders(
+		readers, err := delegate.BuildShardingReaders(
 			ctx,
 			rel.GetProcess(),
 			nil,
@@ -1263,18 +664,22 @@ func Test_ShardingLocalReader(t *testing.T) {
 		)
 
 		require.NoError(t, err)
+		checkShardReaders(t, p, schema, readers)
 		require.NoError(t, txn.Commit(ctx))
 	}
 
 	{
 		//start to build sharding readers.
-		_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		_, rel, txn, err := disttaeEngine.GetTable(ctx, readerTestDB, schema.Name)
 		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, txn)
 
 		relData, err := rel.Ranges(ctx, engine.DefaultRangesParam)
 		require.NoError(t, err)
 
-		fmt.Println(relData.String())
+		require.NotNil(t, relData)
+		// Range diagnostics must identify the partition that supplied the rows.
+		require.Contains(t, relData.String(), fmt.Sprintf("tid= %d,", rel.GetTableID(ctx)))
 
 		shardSvr := testutil.MockShardService()
 		delegate, _ := disttae.MockTableDelegate(rel, shardSvr)
@@ -1291,55 +696,22 @@ func Test_ShardingLocalReader(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		rows := 0
-		buildBatch := func() *batch.Batch {
-			bat := batch.NewWithSize(1)
-			for _, col := range schema.ColDefs {
-				if col.Name == schema.ColDefs[primaryKeyIdx].Name {
-					vec := vector.NewVec(col.Type)
-					bat.Vecs[0] = vec
-					bat.Attrs = []string{col.Name}
-					break
-				}
-			}
-			return bat
-		}
-
-		for _, r := range rds {
-			for {
-				bat := buildBatch()
-				isEnd, err := r.Read(
-					ctx,
-					[]string{schema.ColDefs[primaryKeyIdx].Name},
-					nil,
-					mp,
-					bat,
-				)
-				require.NoError(t, err)
-
-				if isEnd {
-					break
-				}
-				rows += int(bat.RowCount())
-			}
-		}
-
-		require.Equal(t, 2, rows)
-
+		checkShardReaders(t, p, schema, rds)
 		err = txn.Commit(ctx)
 		require.Nil(t, err)
 	}
 
-	//Just for passing UT coverage check only.
 	shardingLRD := disttae.MockShardingLocalReader()
 	shardingLRD.SetOrderBy(nil)
-	shardingLRD.GetOrderBy()
+	require.Empty(t, shardingLRD.GetOrderBy())
 	shardingLRD.SetFilterZM(nil)
 }
 
 func Test_SimpleReader(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
 	proc := testutil3.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
 	pkType := types.T_int32.ToType()
 	bat1 := readutil.NewCNTombstoneBatch(
 		&pkType,
@@ -1401,6 +773,8 @@ func Test_SimpleReader(t *testing.T) {
 	require.Equal(t, uint32(20), stats[0].Rows())
 	t.Logf("stats: %s", stats[0].String())
 
+	ioutil.Start("")
+	defer ioutil.Stop("")
 	r := readutil.SimpleTombstoneObjectReader(
 		context.Background(), fs, &stats[0], timestamp.Timestamp{},
 		readutil.WithColumns(
@@ -1408,8 +782,7 @@ func Test_SimpleReader(t *testing.T) {
 			[]types.Type{objectio.RowidType, pkType},
 		),
 	)
-	ioutil.Start("")
-	defer ioutil.Stop("")
+	defer closeReaderOnce(t, r.Close)()
 	bat2 := readutil.NewCNTombstoneBatch(
 		&pkType,
 		objectio.HiddenColumnSelection_None,
@@ -1439,6 +812,7 @@ func Test_SimpleReader(t *testing.T) {
 			[]types.Type{objectio.RowidType, pkType},
 		),
 	)
+	defer closeReaderOnce(t, r.Close)()
 
 	done, err = r.Read(context.Background(), bat1.Attrs, nil, mp, bat2)
 	require.NoError(t, err)
@@ -1470,79 +844,26 @@ func Test_SimpleReader(t *testing.T) {
 }
 
 func TestGetStats(t *testing.T) {
-	var (
-		err error
-		//mp           *mpool.MPool
-		accountId    = catalog.System_Account
-		tableName    = "test_stats_table"
-		databaseName = "test_stats_database"
-
-		primaryKeyIdx int = 3
-
-		taeEngine     *testutil.TestTxnStorage
-		rpcAgent      *testutil.MockRPCAgent
-		disttaeEngine *testutil.TestDisttaeEngine
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	// mock a schema with 4 columns and the 4th column as primary key
-	// the first column is the 9th column in the predefined columns in
-	// the mock function. Here we exepct the type of the primary key
-	// is types.T_char or types.T_varchar
-	schema := catalog2.MockSchemaEnhanced(4, primaryKeyIdx, 9)
+	const databaseName, tableName = "test_stats_database", "test_stats_table"
+	p := newReaderTestPack(t)
+	schema := catalog2.MockSchemaEnhanced(4, 3, 9)
 	schema.Name = tableName
+	_, _, err := p.D.CreateDatabaseAndTable(p.Ctx, databaseName, tableName, schema)
+	require.NoError(t, err)
 
-	{
+	bat := catalog2.MockBatch(schema, 8192*2)
+	defer bat.Close()
+	withVisibilityRelation(t, p.Ctx, p.T, databaseName, tableName, func(rel handle.Relation) {
+		require.NoError(t, rel.Append(p.Ctx, bat))
+	})
+	testutil2.CompactBlocks(t, catalog.System_Account, p.T.GetDB(), databaseName, schema, false)
 
-		disttaeEngine, taeEngine, rpcAgent, _ = testutil.CreateEngines(
-			ctx,
-			testutil.TestOptions{},
-			t,
-			testutil.WithDisttaeEngineCommitWorkspaceThreshold(mpool.MB*2),
-			testutil.WithDisttaeEngineInsertEntryMaxCount(10000),
-		)
-		defer func() {
-			disttaeEngine.Close(ctx)
-			taeEngine.Close(true)
-			rpcAgent.Close()
-		}()
-
-		ctx, cancel = context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		_, _, err = disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-		require.NoError(t, err)
-
-	}
-
-	{
-		txn, err := taeEngine.StartTxn()
-		require.NoError(t, err)
-
-		database, _ := txn.GetDatabase(databaseName)
-		rel, _ := database.GetRelationByName(schema.Name)
-
-		rowsCnt := 8192 * 2
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		err = rel.Append(ctx, bat)
-		require.Nil(t, err)
-
-		err = txn.Commit(context.Background())
-		require.Nil(t, err)
-
-	}
-	//flush
-	testutil2.CompactBlocks(t, accountId, taeEngine.GetDB(), databaseName, schema, false)
-
-	{
-		_, rel, _, _ := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		stats, err := rel.Stats(ctx, true)
-		require.Nil(t, err)
-		require.Equal(t, 2, int(stats.GetBlockNumber()))
-	}
-
+	_, rel, txn, err := p.D.GetTable(p.Ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer rollbackActiveEngineTxn(t, p.Ctx, txn)
+	stats, err := rel.Stats(p.Ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, int(stats.GetBlockNumber()))
 }
 
 func TestHandleShardingReadPrimaryKeysMayBeModified(t *testing.T) {
@@ -1568,6 +889,7 @@ func TestHandleShardingReadPrimaryKeysMayBeModified(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -1582,6 +904,7 @@ func TestHandleShardingReadPrimaryKeysMayBeModified(t *testing.T) {
 	// Get table and create process info
 	_, rel, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 	require.NoError(t, err)
+	defer rollbackActiveEngineTxn(t, ctx, txn)
 
 	pInfo, err := process.MockProcessInfoWithPro("", rel.GetProcess())
 	require.NoError(t, err)
@@ -1596,6 +919,7 @@ func TestHandleShardingReadPrimaryKeysMayBeModified(t *testing.T) {
 
 	// Create a test vector and serialize it
 	keyVector := vector.NewVec(schema.ColDefs[primaryKeyIdx].Type)
+	defer keyVector.Free(mp)
 	err = vector.AppendFixed[int64](keyVector, 1, false, mp)
 	require.NoError(t, err)
 	keyVectorBytes, err := keyVector.MarshalBinary()

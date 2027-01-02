@@ -6025,7 +6025,9 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 				}
 				runtimeValue := collated && enumRuntimeParameter(rightVal)
 				pack := partitionIn || (!runtimeValue && checkNoNeedCast(makeTypeByPlan2Expr(rightVal), typLeft, rightVal))
-				if pack {
+				// Packed ENUM literals already carry the column's ordinals.
+				// Casting them again prevents folding the list into one vector.
+				if pack && (partitionIn || typLeft.Oid != types.T_enum) {
 					rightVal, err = appendCastBeforeExpr(ctx, rightVal, args[0].Typ)
 					if err != nil {
 						return nil, err
@@ -8061,7 +8063,7 @@ func useStoredMySQLSpecialTypesForNumericContract(ctx context.Context, name stri
 	// to decide whether the caller asked for numeric semantics.
 	targets, shouldCast := mysqlSpecialNumericFunctionTargets(ctx, name, args)
 	if !shouldCast {
-		return useStoredMySQLSpecialTypesForNumericInList(name, args, rawArgs)
+		return args
 	}
 	result := args
 	changed := false
@@ -8119,33 +8121,17 @@ func mysqlSpecialDisplayCastTargets(ctx context.Context, name string, args []*Ex
 	return targets, shouldCast && len(targets) == len(args)
 }
 
-// An IN list is represented as a plan.ExprList and is not assigned one scalar
-// cast target by the function registry.  Its already-bound member types are
-// therefore the operand contract: use the stored value when all non-NULL
-// members are numeric. Mixed lists retain normal string semantics.
-func useStoredMySQLSpecialTypesForNumericInList(name string, args, rawArgs []*Expr) []*Expr {
-	if !mysqlSpecialNumericInList(name, args) {
-		return args
-	}
-	result := append([]*Expr(nil), args...)
-	for i, arg := range args {
-		if _, unwrapped := storedMySQLSpecialTypeExpr(arg); unwrapped {
-			result[i] = rawArgs[i]
-		}
-	}
-	return result
+func isMembershipList(name string, args []*Expr) bool {
+	return (name == "in" || name == "not_in" || name == "partition_in") &&
+		len(args) == 2 && args[1].GetList() != nil
 }
 
 func mysqlSpecialNumericInList(name string, args []*Expr) bool {
-	if (name != "in" && name != "not_in" && name != "partition_in") || len(args) != 2 {
-		return false
-	}
-	list := args[1].GetList()
-	if list == nil || len(list.List) == 0 {
+	if !isMembershipList(name, args) {
 		return false
 	}
 	hasNumeric := false
-	for _, member := range list.List {
+	for _, member := range args[1].GetList().List {
 		if lit := member.GetLit(); lit != nil && lit.Isnull {
 			continue
 		}

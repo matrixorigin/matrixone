@@ -17,6 +17,7 @@ package test
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,17 +37,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	cmd_util "github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -56,6 +58,7 @@ import (
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
@@ -63,8 +66,6 @@ import (
 
 func TestGetErrorMsg(t *testing.T) {
 	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
 
 	var (
 		accountId = catalog.System_Account
@@ -76,7 +77,8 @@ func TestGetErrorMsg(t *testing.T) {
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -168,34 +170,109 @@ func TestGetErrorMsg(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestFlushErrorMsg(t *testing.T) {
+type iscpFixture struct {
+	t      *testing.T
+	ctx    context.Context
+	sqlCtx context.Context
+	cn     *testutil.TestDisttaeEngine
+	tn     *testutil.TestTxnStorage
+}
+
+func newISCPFixture(t *testing.T, opts testutil.TestOptions) *iscpFixture {
+	t.Helper()
 	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
+	// Engine lifetime is independent of the timeout on SQL work.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
+	t.Cleanup(cancel)
+	ctx = context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
+	sqlCtx, stop := context.WithTimeout(ctx, 5*time.Minute)
+	t.Cleanup(stop)
+	cn, tn, agent, engineMP := testutil.CreateEngines(ctx, opts, t)
+	t.Cleanup(func() { mpool.DeleteMPool(engineMP) })
+	t.Cleanup(func() {
+		cn.Close(ctx)
+		tn.Close(true)
+		agent.Close()
+	})
+	require.NoError(t, mock_mo_indexes(cn, sqlCtx))
+	require.NoError(t, mock_mo_foreign_keys(cn, sqlCtx))
+	require.NoError(t, mock_mo_intra_system_change_propagation_log(cn, sqlCtx))
+	return &iscpFixture{t: t, ctx: ctx, sqlCtx: sqlCtx, cn: cn, tn: tn}
+}
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
+func cnConsumerSpec() *iscp.JobSpec {
+	return &iscp.JobSpec{
+		ConsumerInfo: iscp.ConsumerInfo{ConsumerType: int8(iscp.ConsumerType_CNConsumer)},
+	}
+}
 
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
+func sourceJob(name string) *iscp.JobID {
+	return &iscp.JobID{JobName: name, DBName: "srcdb", TableName: "src_table"}
+}
+
+func (f *iscpFixture) registerSourceJob(name string) types.TS {
+	f.t.Helper()
+	txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
+	require.NoError(f.t, err)
+	defer rollbackActiveEngineTxn(f.t, f.ctx, txn)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob(name), false)
+	require.NoError(f.t, err)
+	require.True(f.t, ok)
+	require.NoError(f.t, txn.Commit(f.sqlCtx))
+	return types.TimestampToTS(txn.Txn().CommitTS)
+}
+
+func (f *iscpFixture) appendSource(bat *containers.Batch) types.TS {
+	f.t.Helper()
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
+	require.NoError(f.t, err)
+	defer rollbackActiveEngineTxn(f.t, f.sqlCtx, txn)
+	require.NoError(f.t, rel.Write(f.sqlCtx, containers.ToCNBatch(bat)))
+	require.NoError(f.t, txn.Commit(f.sqlCtx))
+	return types.TimestampToTS(txn.Txn().CommitTS)
+}
+
+func stubISCPLease() *gostub.Stubs {
+	return gostub.Stub(&iscp.CheckLeaseWithRetry,
+		func(context.Context, string, engine.Engine, client.TxnClient) (bool, error) {
+			return true, nil
+		})
+}
+
+func iscpTestOptions(syncInterval, flushInterval time.Duration) *iscp.ISCPExecutorOption {
+	return &iscp.ISCPExecutorOption{
+		GCInterval:             time.Hour,
+		GCTTL:                  time.Hour,
+		SyncTaskInterval:       syncInterval,
+		FlushWatermarkInterval: flushInterval,
+		RetryTimes:             1,
+	}
+}
+
+func (f *iscpFixture) newExecutor(opts *iscp.ISCPExecutorOption) *iscp.ISCPTaskExecutor {
+	f.t.Helper()
+	exec, err := newTestISCPTaskExecutor(f.sqlCtx, f.cn.Engine, f.cn.GetTxnClient(), "", opts, common.DebugAllocator)
+	require.NoError(f.t, err)
+	exec.SetRpcHandleFn(f.tn.GetRPCHandle().HandleGetChangedTableList)
+	return exec
+}
+
+func (f *iscpFixture) waitForWatermark(exec *iscp.ISCPTaskExecutor, account uint32, table uint64, job string, target types.TS, timeout time.Duration) {
+	f.t.Helper()
+	waitForISCPWatermark(f.t, func() (types.TS, bool) {
+		return exec.GetWatermark(account, table, job)
+	}, target, iscpWaitBudget(f.sqlCtx, timeout), 10*time.Millisecond, account, table, job)
+}
+
+func (f *iscpFixture) waitForRemoval(exec *iscp.ISCPTaskExecutor, account uint32, table uint64, job string, timeout time.Duration) {
+	f.t.Helper()
+	waitForISCPWatermarkAbsent(f.t, func() (types.TS, bool) {
+		return exec.GetWatermark(account, table, job)
+	}, iscpWaitBudget(f.sqlCtx, timeout), 10*time.Millisecond, account, table, job)
+}
+
+func TestFlushErrorMsg(t *testing.T) {
+	f := newISCPFixture(t, testutil.TestOptions{})
 
 	spec := iscp.JobSpec{}
 	specStr, err := iscp.MarshalJobSpec(&spec)
@@ -203,21 +280,21 @@ func TestFlushErrorMsg(t *testing.T) {
 	status := iscp.JobStatus{LSN: 1}
 	statusStr, err := iscp.MarshalJobStatus(&status)
 	require.NoError(t, err)
-	sql := cdc.CDCSQLBuilder.ISCPLogInsertSQL(uint32(accountId), 1, "test", 1, specStr, 2, types.TS{}, statusStr)
-	err = exec_sql(disttaeEngine, ctxWithTimeout, sql)
+	sql := cdc.CDCSQLBuilder.ISCPLogInsertSQL(uint32(catalog.System_Account), 1, "test", 1, specStr, 2, types.TS{}, statusStr)
+	err = exec_sql(f.cn, f.sqlCtx, sql)
 	require.NoError(t, err)
 	err = iscp.FlushJobStatusOnIterationState(
-		ctx, "", disttaeEngine.Engine, disttaeEngine.GetTxnClient(), uint32(accountId), 1,
+		f.ctx, "", f.cn.Engine, f.cn.GetTxnClient(), uint32(catalog.System_Account), 1,
 		[]string{"test"}, []uint64{1}, []uint64{1},
 		[]*iscp.JobStatus{{LSN: 1, ErrorCode: iscp.PermanentErrorThreshold, ErrorMsg: "test"}},
 		types.TS{}, iscp.ISCPJobState_Error, []uint64{1},
 	)
 	require.NoError(t, err)
-	txn, err := disttaeEngine.GetTxnClient().New(ctxWithTimeout, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err := f.cn.GetTxnClient().New(f.sqlCtx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	defer txn.Rollback(ctxWithTimeout)
-	require.NoError(t, disttaeEngine.Engine.New(ctxWithTimeout, txn))
-	result, err := iscp.ExecWithResult(ctxWithTimeout, "select job_state, watermark, job_status from mo_catalog.mo_iscp_log where table_id = 1 and job_name = 'test' and job_id = 1", "", txn)
+	defer rollbackActiveEngineTxn(t, f.sqlCtx, txn)
+	require.NoError(t, f.cn.Engine.New(f.sqlCtx, txn))
+	result, err := iscp.ExecWithResult(f.sqlCtx, "select job_state, watermark, job_status from mo_catalog.mo_iscp_log where table_id = 1 and job_name = 'test' and job_id = 1", "", txn)
 	require.NoError(t, err)
 	defer result.Close()
 	rowsRead := 0
@@ -233,97 +310,19 @@ func TestFlushErrorMsg(t *testing.T) {
 		return true
 	})
 	require.Equal(t, 1, rowsRead)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 }
 
 func TestChangesHandle1(t *testing.T) {
-	catalog.SetupDefines("")
-
-	var (
-		accountId    = catalog.System_Account
-		tableName    = "test1"
-		databaseName = "db1"
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-	startTS := taeHandler.GetDB().TxnMgr.Now()
-	schema := catalog2.MockSchemaAll(20, 0)
-	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
-
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-	require.NoError(t, err)
-	txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	require.Nil(t, rel.Append(ctx, bat))
-	require.Nil(t, txn.Commit(ctx))
-
-	txn, rel = testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	obj := testutil2.GetOneBlockMeta(rel)
-	err = rel.RangeDelete(obj.AsCommonID(), 0, 0, handle.DT_Normal)
-	require.Nil(t, err)
-	require.Nil(t, txn.Commit(ctx))
-
-	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
-	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
-
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, types.TS{}, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Snapshot)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			assert.NotEqual(t, data.Vecs[0].Length(), 0)
-			totalRows += data.Vecs[0].Length()
-		}
-		assert.Equal(t, totalRows, 9)
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			assert.Equal(t, data.Vecs[0].Length(), 9)
-			data.Clean(mp)
-		}
-		assert.NoError(t, handle.Close())
-	}
+	checkChangesAfterDelete(t, 20, false)
 }
 
 func TestChangesHandle2(t *testing.T) {
+	checkChangesAfterDelete(t, 10, true)
+}
+
+func checkChangesAfterDelete(t *testing.T, cols int, compact bool) {
+	t.Helper()
 	catalog.SetupDefines("")
 
 	var (
@@ -336,16 +335,18 @@ func TestChangesHandle2(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
 		rpcAgent.Close()
 	}()
 	startTS := taeHandler.GetDB().TxnMgr.Now()
-	schema := catalog2.MockSchemaAll(10, 0)
+	schema := catalog2.MockSchemaAll(cols, 0)
 	schema.Name = tableName
 	bat := catalog2.MockBatch(schema, 10)
+	defer bat.Close()
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -363,74 +364,110 @@ func TestChangesHandle2(t *testing.T) {
 	require.Nil(t, err)
 	require.Nil(t, txn.Commit(ctx))
 
-	testutil2.CompactBlocks(t, accountId, taeHandler.GetDB(), databaseName, schema, true)
+	if compact {
+		testutil2.CompactBlocks(t, accountId, taeHandler.GetDB(), databaseName, schema, true)
+	}
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
 
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	reader.requireTotal(types.TS{}, taeHandler.GetDB().TxnMgr.Now(), changeRows{inserts: 9})
+	require.Equal(t, []changeRows{{inserts: 9}}, reader.read(startTS, taeHandler.GetDB().TxnMgr.Now()))
+}
 
-		handle, err := rel.CollectChanges(ctx, types.TS{}, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Snapshot)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			totalRows += data.Vecs[0].Length()
-			assert.NotEqual(t, data.Vecs[0].Length(), 0)
-			data.Clean(mp)
+type changeRows struct {
+	inserts, deletes int
+}
+
+type changeReader struct {
+	t      *testing.T
+	ctx    context.Context
+	rel    engine.Relation
+	mp     *mpool.MPool
+	source *containers.Batch
+	pk     types.T
+}
+
+func (r changeReader) read(from, to types.TS) []changeRows {
+	t := r.t
+	t.Helper()
+	h, err := r.rel.CollectChanges(r.ctx, from, to, true, r.mp)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, h.Close()) }()
+
+	var batches []changeRows
+	for {
+		rows, ok := r.next(h, from.IsEmpty())
+		if !ok {
+			return batches
 		}
-		assert.Equal(t, totalRows, 9)
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			assert.Nil(t, tombstone)
-			checkInsertBatch(bat, data, t)
-			assert.Equal(t, data.Vecs[0].Length(), 9)
-			data.Clean(mp)
-		}
-		assert.NoError(t, handle.Close())
+		batches = append(batches, rows)
 	}
 }
 
-func checkTombstoneBatch(bat *batch.Batch, pkType types.Type, t *testing.T) {
-	if bat == nil {
-		return
+func (r changeReader) next(h engine.ChangesHandle, snapshot bool) (changeRows, bool) {
+	t := r.t
+	t.Helper()
+	data, tombstone, hint, err := h.Next(r.ctx, r.mp)
+	if data != nil {
+		defer data.Clean(r.mp)
 	}
-	assert.Equal(t, len(bat.Vecs), 2)
-	assert.Equal(t, bat.Vecs[0].GetType().Oid, pkType.Oid)
-	assert.Equal(t, bat.Vecs[1].GetType().Oid, types.T_TS)
-	assert.Equal(t, bat.Vecs[0].Length(), bat.Vecs[1].Length())
+	if tombstone != nil {
+		defer tombstone.Clean(r.mp)
+	}
+	// Next can fail with two nil batches. Check the error before EOF.
+	require.NoError(t, err)
+	if !snapshot {
+		require.Equal(t, engine.ChangesHandle_Tail_done, hint)
+	}
+	if data == nil && tombstone == nil {
+		return changeRows{}, false
+	}
+	if snapshot {
+		require.Equal(t, engine.ChangesHandle_Snapshot, hint)
+		require.Nil(t, tombstone)
+	}
+	var rows changeRows
+	if data != nil {
+		checkInsertBatch(r.source, data, t)
+		rows.inserts = data.RowCount()
+		require.Positive(t, rows.inserts)
+	}
+	if tombstone != nil {
+		require.Len(t, tombstone.Vecs, 2)
+		if r.pk != types.T_any {
+			require.Equal(t, r.pk, tombstone.Vecs[0].GetType().Oid)
+		}
+		require.Equal(t, types.T_TS, tombstone.Vecs[1].GetType().Oid)
+		rows.deletes = tombstone.RowCount()
+		require.Positive(t, rows.deletes)
+		require.Equal(t, rows.deletes, tombstone.Vecs[0].Length())
+		require.Equal(t, rows.deletes, tombstone.Vecs[1].Length())
+	}
+	return rows, true
+}
+
+func (r changeReader) requireTotal(from, to types.TS, want changeRows) {
+	r.t.Helper()
+	var total changeRows
+	for _, rows := range r.read(from, to) {
+		total.inserts += rows.inserts
+		total.deletes += rows.deletes
+	}
+	require.Equal(r.t, want, total)
 }
 
 func checkInsertBatch(userBatch *containers.Batch, bat *batch.Batch, t *testing.T) {
-	if bat == nil {
-		return
-	}
+	t.Helper()
 	length := bat.RowCount()
 	require.GreaterOrEqual(t, len(bat.Vecs), len(userBatch.Vecs)+1)
 	for i, vec := range userBatch.Vecs {
-		assert.Equal(t, bat.Vecs[i].GetType().Oid, vec.GetType().Oid)
-		assert.Equal(t, bat.Vecs[i].Length(), length)
+		assert.Equal(t, vec.GetType().Oid, bat.Vecs[i].GetType().Oid)
+		assert.Equal(t, length, bat.Vecs[i].Length())
 	}
 	commitPos := -1
 	for pos, attr := range bat.Attrs {
@@ -449,8 +486,14 @@ func checkInsertBatch(userBatch *containers.Batch, bat *batch.Batch, t *testing.
 	}
 	require.NotEqual(t, -1, commitPos)
 	require.Less(t, commitPos, len(bat.Vecs))
-	assert.Equal(t, types.T_TS, bat.Vecs[commitPos].GetType().Oid)
-	assert.Equal(t, length, bat.Vecs[commitPos].Length())
+	commitTS := bat.Vecs[commitPos]
+	require.Equal(t, types.T_TS, commitTS.GetType().Oid)
+	require.Equal(t, length, commitTS.Length())
+	for _, ts := range vector.MustFixedColWithTypeCheck[types.TS](commitTS) {
+		if ts.IsEmpty() {
+			t.Fatal("missing insert commit timestamp")
+		}
+	}
 }
 
 func changesHandleTestRowCount() int {
@@ -463,110 +506,57 @@ func changesHandleTestRowCount() int {
 }
 
 func TestChangesHandle3(t *testing.T) {
+	// Read a snapshot before requesting the corresponding change history.
+	checkCompactedChanges(t, config.WithLongScanAndCKPOpts(nil), true)
+}
+
+func checkCompactedChanges(t *testing.T, opts *options.Options, readSnapshot bool) {
+	t.Helper()
 	catalog.SetupDefines("")
-
-	var (
-		accountId    = catalog.System_Account
-		tableName    = "test1"
-		databaseName = "db1"
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	opts := config.WithLongScanAndCKPOpts(nil)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-	startTS := taeHandler.GetDB().TxnMgr.Now()
+	const databaseName, tableName = "db1", "test1"
+	p := newVisibilityTestPack(t, testutil.TestOptions{TaeEngineOptions: opts})
+	ctx, db := p.Ctx, p.T.GetDB()
+	start := db.TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(23, 9)
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
 	bat := catalog2.MockBatch(schema, rowCount)
-	t.Cleanup(bat.Close)
-	mp := common.DebugAllocator
+	defer bat.Close()
 
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
+	_, _, err := p.D.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
 	require.NoError(t, err)
-	txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	require.Nil(t, rel.Append(ctx, bat))
-	require.Nil(t, txn.Commit(ctx))
+	withVisibilityRelation(t, p.Ctx, p.T, databaseName, tableName, func(rel handle.Relation) {
+		require.NoError(t, rel.Append(ctx, bat))
+	})
 
-	txn, rel = testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	iter := rel.MakeObjectIt(false)
+	var id *common.ID
 	deletedRows := 0
-	for iter.Next() {
-		obj := iter.GetObject()
-		err = rel.RangeDelete(obj.Fingerprint(), 0, 0, handle.DT_Normal)
-		deletedRows++
-	}
-	require.Nil(t, err)
-	require.Nil(t, txn.Commit(ctx))
-
-	testutil2.CompactBlocks(t, accountId, taeHandler.GetDB(), databaseName, schema, true)
-
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
-	require.Nil(t, err)
-
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, types.TS{}, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Snapshot)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			totalRows += data.Vecs[0].Length()
-			data.Clean(mp)
+	withVisibilityRelation(t, p.Ctx, p.T, databaseName, tableName, func(rel handle.Relation) {
+		id = rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
+		iter := rel.MakeObjectIt(false)
+		defer iter.Close()
+		for iter.Next() {
+			require.NoError(t, rel.RangeDelete(iter.GetObject().Fingerprint(), 0, 0, handle.DT_Normal))
+			deletedRows++
 		}
-		assert.Equal(t, rowCount-deletedRows, totalRows)
-		assert.NoError(t, handle.Close())
+		require.Positive(t, deletedRows)
+	})
 
-		handle, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows = 0
-		totalTombstones := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			if tombstone != nil {
-				assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-				checkTombstoneBatch(tombstone, schema.GetPrimaryKey().Type, t)
-				totalTombstones += tombstone.Vecs[0].Length()
-				tombstone.Clean(mp)
-			}
-			if data != nil {
-				checkInsertBatch(bat, data, t)
-				totalRows += data.Vecs[0].Length()
-				data.Clean(mp)
-			}
-		}
-		assert.Equal(t, deletedRows, totalTombstones)
-		assert.Equal(t, rowCount, totalRows)
-		assert.NoError(t, handle.Close())
+	testutil2.CompactBlocks(t, catalog.System_Account, db, databaseName, schema, false)
+	require.NoError(t, p.D.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false))
+	_, readRel, readTxn, err := p.D.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer rollbackActiveEngineTxn(t, ctx, readTxn)
+	reader := changeReader{
+		t: t, ctx: ctx, rel: readRel, mp: common.DebugAllocator,
+		source: bat, pk: schema.GetPrimaryKey().Type.Oid,
 	}
+	if readSnapshot {
+		reader.requireTotal(types.TS{}, db.TxnMgr.Now(), changeRows{inserts: rowCount - deletedRows})
+	}
+	reader.requireTotal(start, db.TxnMgr.Now(), changeRows{inserts: rowCount, deletes: deletedRows})
 }
+
 func TestChangesHandleForCNWrite(t *testing.T) {
 	var (
 		err          error
@@ -594,6 +584,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -609,6 +600,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 	blockCnt := 10
 	rowsCount := objectio.BlockMaxRows * blockCnt
 	bat := catalog2.MockBatch(schema, rowsCount)
+	defer bat.Close()
 	bats := bat.Split(blockCnt)
 
 	// write table
@@ -624,52 +616,20 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 	}
 	dnTxn, dnRel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
 	id := dnRel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	t.Log(taeEngine.GetDB().Catalog.SimplePPString(3))
+
 	assert.NoError(t, dnTxn.Commit(ctx))
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, types.TS{}, taeEngine.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Snapshot)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			totalRows += data.Vecs[0].Length()
-			data.Clean(mp)
-		}
-		assert.Equal(t, totalRows, bat.Length())
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, startTS, taeEngine.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		batchCount := 0
-		for {
-			data, tombstone, _, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			batchCount++
-			assert.NoError(t, err)
-			assert.Nil(t, tombstone)
-			checkInsertBatch(bat, data, t)
-			assert.Equal(t, data.Vecs[0].Length(), 16384)
-			data.Clean(mp)
-		}
-		assert.Equal(t, batchCount, 5)
-		assert.NoError(t, handle.Close())
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	reader.requireTotal(types.TS{}, taeEngine.GetDB().TxnMgr.Now(), changeRows{inserts: bat.Length()})
+	tail := reader.read(startTS, taeEngine.GetDB().TxnMgr.Now())
+	require.Len(t, tail, 5)
+	for _, rows := range tail {
+		require.Equal(t, changeRows{inserts: 16384}, rows)
 	}
 }
 
@@ -700,6 +660,7 @@ func TestChangesHandle4(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -716,6 +677,7 @@ func TestChangesHandle4(t *testing.T) {
 	batchCount := blockCnt * 2
 	rowsCount := objectio.BlockMaxRows * blockCnt
 	bat := catalog2.MockBatch(schema, rowsCount)
+	defer bat.Close()
 	bats := bat.Split(batchCount)
 
 	dntxn, dnrel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
@@ -740,7 +702,7 @@ func TestChangesHandle4(t *testing.T) {
 	}
 	dnTxn, dnRel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
 	id := dnRel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	t.Log(taeEngine.GetDB().Catalog.SimplePPString(3))
+
 	assert.NoError(t, dnTxn.Commit(ctx))
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
@@ -749,171 +711,23 @@ func TestChangesHandle4(t *testing.T) {
 	assert.NoError(t, dnrel.Append(ctx, bats[2]))
 	assert.NoError(t, dntxn.Commit(ctx))
 
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		c := &checkHelper{}
-		handle, err := rel.CollectChanges(ctx, startTS, taeEngine.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, _, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			c.check(data, tombstone, t)
-			if tombstone != nil {
-				tombstone.Clean(mp)
-			}
-			if data != nil {
-				data.Clean(mp)
-			}
-		}
-		c.checkRows(rowsCount, 0, t)
-		assert.NoError(t, handle.Close())
-	}
-
-}
-
-type checkHelper struct {
-	prevDataTS, prevTombstoneTS       types.TS
-	totalDataRows, totalTombstoneRows int
-}
-
-func (c *checkHelper) check(data, tombstone *batch.Batch, t *testing.T) {
-	if data != nil {
-		maxTS := types.TS{}
-		commitTSVec := data.Vecs[len(data.Vecs)-1]
-		commitTSs := vector.MustFixedColNoTypeCheck[types.TS](commitTSVec)
-		for _, ts := range commitTSs {
-			assert.True(t, ts.GE(&c.prevTombstoneTS))
-			if ts.GT(&maxTS) {
-				maxTS = ts
-			}
-		}
-		c.prevDataTS = maxTS
-		c.totalDataRows += commitTSVec.Length()
-	}
-	if tombstone != nil {
-		maxTS := types.TS{}
-		commitTSVec := data.Vecs[len(tombstone.Vecs)-1]
-		commitTSs := vector.MustFixedColNoTypeCheck[types.TS](commitTSVec)
-		for _, ts := range commitTSs {
-			assert.True(t, ts.GT(&c.prevDataTS))
-			if ts.GT(&maxTS) {
-				maxTS = ts
-			}
-		}
-		c.prevTombstoneTS = maxTS
-		c.totalTombstoneRows += commitTSVec.Length()
-	}
-}
-
-func (c *checkHelper) checkRows(data, tombstone int, t *testing.T) {
-	assert.Equal(t, data, c.totalDataRows)
-	assert.Equal(t, tombstone, c.totalTombstoneRows)
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	reader.requireTotal(startTS, taeEngine.GetDB().TxnMgr.Now(), changeRows{inserts: rowsCount})
 }
 
 func TestChangesHandle5(t *testing.T) {
-	catalog.SetupDefines("")
-
-	var (
-		accountId    = catalog.System_Account
-		tableName    = "test1"
-		databaseName = "db1"
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	opts := config.WithLongScanAndCKPOpts(nil)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-	startTS := taeHandler.GetDB().TxnMgr.Now()
-	schema := catalog2.MockSchemaAll(20, 0)
-	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
-
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-	require.NoError(t, err)
-	txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	require.Nil(t, rel.Append(ctx, bat))
-	require.Nil(t, txn.Commit(ctx))
-
-	flushTxn, flushRel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	obj := testutil2.GetOneBlockMeta(flushRel)
-	{
-		txn, rel = testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-		obj := testutil2.GetOneBlockMeta(rel)
-		err = rel.RangeDelete(obj.AsCommonID(), 0, 0, handle.DT_Normal)
-		require.Nil(t, err)
-		require.Nil(t, txn.Commit(ctx))
-	}
-	task, err := jobs.NewFlushTableTailTask(nil, flushTxn, []*catalog2.ObjectEntry{obj}, nil, taeHandler.GetDB().Runtime)
-	assert.NoError(t, err)
-	err = task.OnExec(context.Background())
-	assert.NoError(t, err)
-	assert.NoError(t, flushTxn.Commit(context.Background()))
-
-	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
-	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
-
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, types.TS{}, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Snapshot)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			assert.NotEqual(t, data.Vecs[0].Length(), 0)
-			totalRows += data.Vecs[0].Length()
-		}
-		assert.Equal(t, totalRows, 9)
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			assert.Equal(t, data.Vecs[0].Length(), 9)
-			data.Clean(mp)
-		}
-		assert.NoError(t, handle.Close())
-	}
+	checkChangesDuringFlush(t, false)
 }
 
 func TestChangesHandle6(t *testing.T) {
+	checkChangesDuringFlush(t, true)
+}
+
+func checkChangesDuringFlush(t *testing.T, compact bool) {
+	t.Helper()
 	catalog.SetupDefines("")
 
 	var (
@@ -927,7 +741,8 @@ func TestChangesHandle6(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
 	opts := config.WithLongScanAndCKPOpts(nil)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -937,6 +752,7 @@ func TestChangesHandle6(t *testing.T) {
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
 	bat := catalog2.MockBatch(schema, 10)
+	defer bat.Close()
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -962,54 +778,21 @@ func TestChangesHandle6(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, flushTxn.Commit(context.Background()))
 
-	testutil2.CompactBlocks(t, accountId, taeHandler.GetDB(), databaseName, schema, true)
+	if compact {
+		testutil2.CompactBlocks(t, accountId, taeHandler.GetDB(), databaseName, schema, true)
+	}
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+
 	mp := common.DebugAllocator
 
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, types.TS{}, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Snapshot)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			assert.NotEqual(t, data.Vecs[0].Length(), 0)
-			totalRows += data.Vecs[0].Length()
-		}
-		assert.Equal(t, totalRows, 9)
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			assert.Nil(t, tombstone)
-			t.Log(data.Attrs)
-			checkInsertBatch(bat, data, t)
-			assert.Equal(t, data.Vecs[0].Length(), 9)
-			data.Clean(mp)
-		}
-		assert.NoError(t, handle.Close())
-	}
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	reader.requireTotal(types.TS{}, taeHandler.GetDB().TxnMgr.Now(), changeRows{inserts: 9})
+	require.Equal(t, []changeRows{{inserts: 9}}, reader.read(startTS, taeHandler.GetDB().TxnMgr.Now()))
 }
 
 func TestChangesHandleStaleFiles1(t *testing.T) {
@@ -1026,7 +809,8 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
 	opts := config.WithLongScanAndCKPOpts(nil)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1055,7 +839,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+
 	mp := common.DebugAllocator
 
 	fs := taeHandler.GetDB().Runtime.Fs
@@ -1074,14 +858,19 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	assert.NoError(t, err)
 
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
-		_, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
+		h, err := rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
+		if h != nil {
+			defer func() { assert.NoError(t, h.Close()) }()
+		}
 		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrStaleRead))
 
 	}
 }
+
 func TestChangesHandleStaleFiles2(t *testing.T) {
 	var (
 		err          error
@@ -1109,6 +898,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -1142,7 +932,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 	}
 	dnTxn, dnRel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
 	id := dnRel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	t.Log(taeEngine.GetDB().Catalog.SimplePPString(3))
+
 	assert.NoError(t, dnTxn.Commit(ctx))
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
@@ -1150,23 +940,24 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 	// check partition state, before flush
 	{
 
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-		handle, err := rel.CollectChanges(ctx, startTS, taeEngine.GetDB().TxnMgr.Now(), true, mp)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 		require.NoError(t, err)
-		defer func() { require.NoError(t, handle.Close()) }()
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
+		changes, err := rel.CollectChanges(ctx, startTS, taeEngine.GetDB().TxnMgr.Now(), true, mp)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, changes.Close()) }()
 		{
-			txn, dnRel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
-			iter := dnRel.MakeObjectItOnSnap(false)
-			objs := make([]*catalog2.ObjectEntry, 0)
-			for iter.Next() {
-				obj := iter.GetObject().GetMeta().(*catalog2.ObjectEntry)
-				if obj.ObjectStats.GetCNCreated() {
-					objs = append(objs, obj)
+			var objs []*catalog2.ObjectEntry
+			withVisibilityRelation(t, ctx, taeEngine, databaseName, tableName, func(dnRel handle.Relation) {
+				iter := dnRel.MakeObjectItOnSnap(false)
+				defer iter.Close()
+				for iter.Next() {
+					obj := iter.GetObject().GetMeta().(*catalog2.ObjectEntry)
+					if obj.ObjectStats.GetCNCreated() {
+						objs = append(objs, obj)
+					}
 				}
-			}
-			iter.Close()
-			require.NoError(t, txn.Commit(ctx))
+			})
 			require.Len(t, objs, 1, "the committed batch must be one CN-created object")
 			require.EqualValues(t, rowsCount, objs[0].ObjectStats.Rows())
 			require.EqualValues(t, 2, objs[0].ObjectStats.BlkCnt(), "the CN object must have two blocks")
@@ -1187,7 +978,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 			_, err = writer.WriteEnd(ctx)
 			assert.NoError(t, err)
 		}
-		data, tombstone, _, err := handle.Next(ctx, mp)
+		data, tombstone, _, err := changes.Next(ctx, mp)
 		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
 		assert.Nil(t, tombstone)
 		assert.Nil(t, data)
@@ -1195,89 +986,10 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 }
 
 func TestChangesHandleStaleFiles5(t *testing.T) {
-	catalog.SetupDefines("")
-
-	var (
-		accountId    = catalog.System_Account
-		tableName    = "test1"
-		databaseName = "db1"
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-	startTS := taeHandler.GetDB().TxnMgr.Now()
-	schema := catalog2.MockSchemaAll(23, 9)
-	schema.Name = tableName
-	rowCount := changesHandleTestRowCount()
-	bat := catalog2.MockBatch(schema, rowCount)
-	t.Cleanup(bat.Close)
-	mp := common.DebugAllocator
-
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
-	require.NoError(t, err)
-	txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	require.Nil(t, rel.Append(ctx, bat))
-	require.Nil(t, txn.Commit(ctx))
-
-	txn, rel = testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	iter := rel.MakeObjectIt(false)
-	deletedRows := 0
-	for iter.Next() {
-		obj := iter.GetObject()
-		err = rel.RangeDelete(obj.Fingerprint(), 0, 0, handle.DT_Normal)
-		deletedRows++
-	}
-	require.Nil(t, err)
-	require.Nil(t, txn.Commit(ctx))
-
-	testutil2.CompactBlocks(t, accountId, taeHandler.GetDB(), databaseName, schema, true)
-
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
-	require.Nil(t, err)
-
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRows := 0
-		totalTombstones := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			if tombstone != nil {
-				assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-				checkTombstoneBatch(tombstone, schema.GetPrimaryKey().Type, t)
-				totalTombstones += tombstone.Vecs[0].Length()
-				tombstone.Clean(mp)
-			}
-			if data != nil {
-				checkInsertBatch(bat, data, t)
-				totalRows += data.Vecs[0].Length()
-				data.Clean(mp)
-			}
-		}
-		assert.Equal(t, deletedRows, totalTombstones)
-		assert.Equal(t, rowCount, totalRows)
-		assert.NoError(t, handle.Close())
-	}
+	// Read the tail directly. Keep the background flusher from racing the
+	// explicit compaction on the same appendable objects during a long run.
+	opts := &options.Options{CheckpointCfg: &options.CheckpointCfg{ScanInterval: time.Hour}}
+	checkCompactedChanges(t, opts, false)
 }
 
 func TestChangeHandleFilterBatch1(t *testing.T) {
@@ -1293,7 +1005,8 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1303,6 +1016,7 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
 	bat := catalog2.MockBatch(schema, 1)
+	defer bat.Close()
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1342,72 +1056,17 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+
 	mp := common.DebugAllocator
 
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, startTS, ts1, true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			assert.NoError(t, err)
-			assert.Nil(t, data)
-			assert.Nil(t, tombstone)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			if data == nil && tombstone == nil {
-				break
-			}
-		}
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, startTS, ts3, true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NotNil(t, data)
-			assert.Equal(t, data.Vecs[0].Length(), 1)
-			assert.Nil(t, tombstone)
-		}
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, ts2, ts3, true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.NotNil(t, data)
-			assert.Nil(t, tombstone)
-			assert.Equal(t, data.Vecs[0].Length(), 1)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-		}
-		assert.NoError(t, handle.Close())
-
-		handle, err = rel.CollectChanges(ctx, ts2, ts4, true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.NotNil(t, tombstone)
-			assert.Nil(t, data)
-			assert.Equal(t, tombstone.Vecs[0].Length(), 1)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-		}
-		assert.NoError(t, handle.Close())
-	}
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	require.Empty(t, reader.read(startTS, ts1))
+	require.Equal(t, []changeRows{{inserts: 1}}, reader.read(startTS, ts3))
+	require.Equal(t, []changeRows{{inserts: 1}}, reader.read(ts2, ts3))
+	require.Equal(t, []changeRows{{deletes: 1}}, reader.read(ts2, ts4))
 }
 
 func TestChangeHandleFilterBatch2(t *testing.T) {
@@ -1423,7 +1082,8 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1433,6 +1093,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	schema := catalog2.MockSchemaAll(20, -1)
 	schema.Name = tableName
 	bat := catalog2.MockBatch(schema, 1)
+	defer bat.Close()
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1450,27 +1111,27 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	}
 
 	deleteFn := func() {
-		txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-		schema := rel.GetMeta().(*catalog2.TableEntry).GetLastestSchemaLocked(false)
-		pkIdx := schema.GetPrimaryKey().Idx
-		rowIDIdx := schema.GetColIdx(catalog2.PhyAddrColumnName)
-		it := rel.MakeObjectIt(false)
-		for it.Next() {
-			blk := it.GetObject()
-			defer blk.Close()
-			blkCnt := uint16(blk.BlkCnt())
-			for i := uint16(0); i < blkCnt; i++ {
-				var view *containers.Batch
-				err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
-				assert.NoError(t, err)
-				defer view.Close()
-				view.Compact()
-				err = rel.DeleteByPhyAddrKeys(view.Vecs[0], view.Vecs[1], handle.DT_Normal)
-				assert.NoError(t, err)
+		withVisibilityRelation(t, ctx, taeHandler, databaseName, tableName, func(rel handle.Relation) {
+			schema := rel.GetMeta().(*catalog2.TableEntry).GetLastestSchemaLocked(false)
+			pkIdx := schema.GetPrimaryKey().Idx
+			rowIDIdx := schema.GetColIdx(catalog2.PhyAddrColumnName)
+			it := rel.MakeObjectIt(false)
+			defer it.Close()
+			for it.Next() {
+				blk := it.GetObject()
+				defer blk.Close()
+				blkCnt := uint16(blk.BlkCnt())
+				for i := uint16(0); i < blkCnt; i++ {
+					var view *containers.Batch
+					err := blk.HybridScan(ctx, &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
+					require.NoError(t, err)
+					defer view.Close()
+					view.Compact()
+					err = rel.DeleteByPhyAddrKeys(view.Vecs[0], view.Vecs[1], handle.DT_Normal)
+					require.NoError(t, err)
+				}
 			}
-		}
-		err := txn.Commit(context.Background())
-		assert.NoError(t, err)
+		})
 	}
 
 	appendFn()
@@ -1483,29 +1144,18 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+
 	mp := common.DebugAllocator
 
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, startTS, end, true, mp)
-		assert.NoError(t, err)
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NotNil(t, tombstone)
-			assert.Equal(t, tombstone.Vecs[0].Length(), 3)
-			assert.NotNil(t, data)
-			assert.Equal(t, data.Vecs[0].Length(), 3)
-		}
-		assert.NoError(t, handle.Close())
-	}
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	// Each inserted row is deleted in the same range. Net changes cancel
+	// out, while a history reader must observe all six operations.
+	require.Empty(t, reader.read(startTS, end))
+	reader.ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	reader.requireTotal(startTS, end, changeRows{inserts: 3, deletes: 3})
 }
 
 func TestChangesHandle7(t *testing.T) {
@@ -1521,7 +1171,8 @@ func TestChangesHandle7(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1550,32 +1201,14 @@ func TestChangesHandle7(t *testing.T) {
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+
 	mp := common.DebugAllocator
 
-	// check partition state, before flush
-	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-
-		handle, err := rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
-		assert.NoError(t, err)
-		totalRowCount := 0
-		for {
-			data, tombstone, hint, err := handle.Next(ctx, mp)
-			if data == nil && tombstone == nil {
-				break
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, hint, engine.ChangesHandle_Tail_done)
-			assert.Nil(t, tombstone)
-			checkInsertBatch(bat, data, t)
-			totalRowCount += data.Vecs[0].Length()
-			data.Clean(mp)
-		}
-		assert.Equal(t, totalRowCount, 8192*2)
-		assert.NoError(t, handle.Close())
-	}
+	_, readRel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+	reader := changeReader{t: t, ctx: ctx, rel: readRel, mp: mp, source: bat}
+	reader.requireTotal(startTS, taeHandler.GetDB().TxnMgr.Now(), changeRows{inserts: 8192 * 2})
 }
 
 func TestPartitionChangesHandle(t *testing.T) {
@@ -1588,7 +1221,8 @@ func TestPartitionChangesHandle(t *testing.T) {
 	)
 
 	engineCtx := defines.AttachAccountId(t.Context(), accountId)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(engineCtx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(engineCtx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(engineCtx)
 		taeHandler.Close(true)
@@ -1927,467 +1561,180 @@ func newObjectEntryForCheckpointTest(t *testing.T, id byte, appendable bool, cnC
 }
 
 func TestISCPExecutor1(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	// register cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	const jobName = "hnsw_idx"
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 
 	// append 1 row
-	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err = f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[1]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	target := types.TimestampToTS(txn.Txn().CommitTS)
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		target,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, target, 10*time.Second)
 	t.Logf("watermark reached %v", target.ToString())
 
 	cdcExecutor.Stop()
 	require.NoError(t, cdcExecutor.Start())
 
-	// unregister cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	ok, err = iscp.UnregisterJob(
-		ctx,
+		f.ctx,
 		"",
 		txn,
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+		sourceJob("hnsw_idx"),
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID, jobName, 10*time.Second)
 
-	CheckTableData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", tableID, "hnsw_idx")
+	CheckTableData(t, f.cn, f.sqlCtx, "srcdb", "src_table", tableID, "hnsw_idx")
 
 }
 
 func TestISCPRegisterUnregisterIdempotence(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// create database and table
-
-	bats := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bats := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	defer bats.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
 	opts := GetTestISCPExecutorOption()
 	opts.GCTTL = time.Hour
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		opts,
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(opts)
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
 	// unregister a job that not exist
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.UnregisterJob(ctx, "", txn,
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+	ok, err := iscp.UnregisterJob(f.ctx, "", txn,
+		sourceJob("hnsw_idx"),
 	)
 	require.False(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// register cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err = iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err = iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 	firstRegisterTarget := types.TimestampToTS(txn.Txn().CommitTS)
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		firstRegisterTarget,
-		iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", firstRegisterTarget, 30*time.Second)
 
 	// register duplicate job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err = iscp.RegisterJob(ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+	ok, err = iscp.RegisterJob(f.ctx, "", txn,
+		cnConsumerSpec(),
+		sourceJob("hnsw_idx"),
 		false,
 	)
 	require.False(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// unregister cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err = iscp.UnregisterJob(ctx, "", txn,
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+	ok, err = iscp.UnregisterJob(f.ctx, "", txn,
+		sourceJob("hnsw_idx"),
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	// unregister droppend job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err = iscp.UnregisterJob(ctx, "", txn,
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+	ok, err = iscp.UnregisterJob(f.ctx, "", txn,
+		sourceJob("hnsw_idx"),
 	)
 	require.False(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", 30*time.Second)
 
 	// register job again
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err = iscp.RegisterJob(ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+	ok, err = iscp.RegisterJob(f.ctx, "", txn,
+		cnConsumerSpec(),
+		sourceJob("hnsw_idx"),
 		false,
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 	registerTarget := types.TimestampToTS(txn.Txn().CommitTS)
 
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		registerTarget,
-		iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", registerTarget, 30*time.Second)
 }
 
 // test error handle
 func TestISCPExecutor3(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(10*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
@@ -2396,75 +1743,26 @@ func TestISCPExecutor3(t *testing.T) {
 		fault.Disable()
 	})
 
-	registerFn := func(indexName string) types.TS {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
-		require.NoError(t, err)
-		ok, err := iscp.RegisterJob(
-			ctx, "", txn,
-			&iscp.JobSpec{
-				ConsumerInfo: iscp.ConsumerInfo{
-					ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-				},
-			},
-			&iscp.JobID{
-				JobName:   indexName,
-				DBName:    "srcdb",
-				TableName: "src_table",
-			},
-			false,
-		)
-		require.True(t, ok)
-		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
-		return types.TimestampToTS(txn.Txn().CommitTS)
-	}
-
 	unregisterFn := func(indexName string) types.TS {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+		txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 		require.NoError(t, err)
-		ok, err := iscp.UnregisterJob(ctx, "", txn, &iscp.JobID{
-			JobName:   indexName,
-			DBName:    "srcdb",
-			TableName: "src_table",
-		})
+		ok, err := iscp.UnregisterJob(f.ctx, "", txn, sourceJob(indexName))
 		require.True(t, ok)
 		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
-		return types.TimestampToTS(txn.Txn().CommitTS)
-	}
-
-	appendFn := func(idx int) types.TS {
-		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
-		require.Nil(t, err)
-
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]))
-		require.NoError(t, err)
-
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 		return types.TimestampToTS(txn.Txn().CommitTS)
 	}
 
 	waitForWatermark := func(indexName string, target types.TS) {
-		waitForISCPWatermark(
-			t,
-			func() (types.TS, bool) {
-				return cdcExecutor.GetWatermark(accountId, tableID, indexName)
-			},
-			target,
-			iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-			10*time.Millisecond,
-			accountId,
-			tableID,
-			indexName,
-		)
+		f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, indexName, target, 30*time.Second)
 	}
 	// The executor must recover after applying the job-log entry fails. The
 	// phase barrier proves that the worker reached the injected branch before
 	// the test inspects the watermark.
-	applyLogFault := newISCPFaultBarrier(t, ctx, "applyISCPLog")
-	registerTarget := registerFn("hnsw_idx_0")
+	applyLogFault := newISCPFaultBarrier(t, f.ctx, "applyISCPLog")
+	registerTarget := f.registerSourceJob("hnsw_idx_0")
 	applyLogFault.WaitUntilHit(time.Now().Add(30 * time.Second))
-	_, found := cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx_0")
+	_, found := cdcExecutor.GetWatermark(catalog.System_Account, tableID, "hnsw_idx_0")
 	require.False(t, found)
 	applyLogFault.Remove()
 	waitForWatermark("hnsw_idx_0", registerTarget)
@@ -2473,26 +1771,16 @@ func TestISCPExecutor3(t *testing.T) {
 	// fence state. Re-register it after publishing data so the initial replay
 	// path remains covered as a distinct contract from incremental replay.
 	unregisterFn("hnsw_idx_0")
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx_0")
-		},
-		iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx_0",
-	)
-	appendFn(0)
-	waitForWatermark("hnsw_idx_0", registerFn("hnsw_idx_0"))
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx_0", 30*time.Second)
+	f.appendSource(bats[0])
+	waitForWatermark("hnsw_idx_0", f.registerSourceJob("hnsw_idx_0"))
 
 	exerciseInitialReplayFault := func(faultName, jobName string) {
 		deadline := time.Now().Add(30 * time.Second)
-		faultBarrier := newISCPFaultBarrier(t, ctx, faultName)
-		target := registerFn(jobName)
+		faultBarrier := newISCPFaultBarrier(t, f.ctx, faultName)
+		target := f.registerSourceJob(jobName)
 		faultBarrier.WaitUntilHit(deadline)
-		current, found := cdcExecutor.GetWatermark(accountId, tableID, jobName)
+		current, found := cdcExecutor.GetWatermark(catalog.System_Account, tableID, jobName)
 		require.Truef(
 			t,
 			!found || current.LT(&target),
@@ -2517,10 +1805,10 @@ func TestISCPExecutor3(t *testing.T) {
 	// A dirty-table discovery failure is recoverable: the executor falls back
 	// to running the candidate iteration. Block the exact branch, publish a
 	// committed data target, then release it and require progress to that TS.
-	dirtyTablesFault := newISCPFaultBarrier(t, ctx, "getDirtyTables")
-	appendTarget := appendFn(1)
+	dirtyTablesFault := newISCPFaultBarrier(t, f.ctx, "getDirtyTables")
+	appendTarget := f.appendSource(bats[1])
 	dirtyTablesFault.WaitUntilHit(time.Now().Add(30 * time.Second))
-	current, found := cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx_0")
+	current, found := cdcExecutor.GetWatermark(catalog.System_Account, tableID, "hnsw_idx_0")
 	require.True(t, found)
 	require.Truef(
 		t,
@@ -2534,8 +1822,8 @@ func TestISCPExecutor3(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		CheckTableData(
 			t,
-			disttaeEngine,
-			ctxWithTimeout,
+			f.cn,
+			f.sqlCtx,
 			"srcdb",
 			"src_table",
 			tableID,
@@ -2546,76 +1834,22 @@ func TestISCPExecutor3(t *testing.T) {
 
 // test error handle
 func TestISCPExecutor4(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(10*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
@@ -2623,39 +1857,6 @@ func TestISCPExecutor4(t *testing.T) {
 	t.Cleanup(func() {
 		fault.Disable()
 	})
-
-	registerFn := func(jobName string) {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
-		require.NoError(t, err)
-		ok, err := iscp.RegisterJob(
-			ctx, "", txn,
-			&iscp.JobSpec{
-				ConsumerInfo: iscp.ConsumerInfo{
-					ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-				},
-			},
-			&iscp.JobID{
-				JobName:   jobName,
-				DBName:    "srcdb",
-				TableName: "src_table",
-			},
-			false,
-		)
-		require.True(t, ok)
-		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
-	}
-
-	appendFn := func(idx int) types.TS {
-		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
-		require.NoError(t, err)
-
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]))
-		require.NoError(t, err)
-
-		require.NoError(t, txn.Commit(ctxWithTimeout))
-		return types.TimestampToTS(txn.Txn().CommitTS)
-	}
 
 	const (
 		indexCount = 3
@@ -2671,7 +1872,7 @@ func TestISCPExecutor4(t *testing.T) {
 				t,
 				"ISCP phase budget exhausted before watermark wait",
 				"account=%d table=%d target=%s",
-				accountId,
+				catalog.System_Account,
 				tableID,
 				target.ToString(),
 			)
@@ -2680,7 +1881,7 @@ func TestISCPExecutor4(t *testing.T) {
 		reached := assert.Eventually(t, func() bool {
 			for i := 0; i < indexCount; i++ {
 				current, found := cdcExecutor.GetWatermark(
-					accountId,
+					catalog.System_Account,
 					tableID,
 					fmt.Sprintf("hnsw_idx_%d", i),
 				)
@@ -2696,10 +1897,10 @@ func TestISCPExecutor4(t *testing.T) {
 
 		for i := 0; i < indexCount; i++ {
 			indexName := fmt.Sprintf("hnsw_idx_%d", i)
-			current, found := cdcExecutor.GetWatermark(accountId, tableID, indexName)
+			current, found := cdcExecutor.GetWatermark(catalog.System_Account, tableID, indexName)
 			t.Logf(
 				"ISCP watermark timeout: account=%d table=%d job=%s found=%t current=%s target=%s",
-				accountId,
+				catalog.System_Account,
 				tableID,
 				indexName,
 				found,
@@ -2712,11 +1913,11 @@ func TestISCPExecutor4(t *testing.T) {
 
 	exerciseFaultRecovery := func(name string, batchIndex int) {
 		deadline := time.Now().Add(iscpPhaseHangGuard)
-		faultBarrier := newISCPFaultBarrier(t, ctx, name)
-		target := appendFn(batchIndex)
+		faultBarrier := newISCPFaultBarrier(t, f.ctx, name)
+		target := f.appendSource(bats[batchIndex])
 		faultBarrier.WaitUntilHit(deadline)
 
-		current, found := cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx_0")
+		current, found := cdcExecutor.GetWatermark(catalog.System_Account, tableID, "hnsw_idx_0")
 		require.True(t, found)
 		require.Truef(
 			t,
@@ -2732,15 +1933,15 @@ func TestISCPExecutor4(t *testing.T) {
 	}
 
 	for i := 0; i < indexCount; i++ {
-		registerFn(fmt.Sprintf("hnsw_idx_%d", i))
+		f.registerSourceJob(fmt.Sprintf("hnsw_idx_%d", i))
 	}
 
-	appendFn(0)
-	appendFn(1)
+	f.appendSource(bats[0])
+	f.appendSource(bats[1])
 
 	// insertAsyncIndexIterations failed
 	deadline := time.Now().Add(iscpPhaseHangGuard)
-	target := appendFn(2)
+	target := f.appendSource(bats[2])
 	waitForAllWatermarks(target, deadline)
 
 	// collectChanges failed
@@ -2756,44 +1957,13 @@ func TestISCPExecutor4(t *testing.T) {
 	exerciseFaultRecovery("consumeWithJobName:hnsw_idx_0", 8)
 
 	for i := 0; i < indexCount; i++ {
-		CheckTableData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", tableID, fmt.Sprintf("hnsw_idx_%d", i))
+		CheckTableData(t, f.cn, f.sqlCtx, "srcdb", "src_table", tableID, fmt.Sprintf("hnsw_idx_%d", i))
 	}
 }
 
 // test multiple indexes with same table
 func TestISCPExecutor5(t *testing.T) {
-	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(
-		ctx,
-		testutil.TestOptions{TaeEngineOptions: config.WithLongScanAndCKPOpts(nil)},
-		t,
-	)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+	f := newISCPFixture(t, testutil.TestOptions{TaeEngineOptions: config.WithLongScanAndCKPOpts(nil)})
 
 	dbName := "db"
 	rows := 3
@@ -2803,64 +1973,33 @@ func TestISCPExecutor5(t *testing.T) {
 	for i := 0; i < tableCount; i++ {
 
 		tableName := fmt.Sprintf("src_table_%d", i)
-		bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, dbName, tableName, rows)
+		bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, dbName, tableName, rows)
 		bats[i] = bat
 		defer bat.Close()
 	}
 
 	for i := 0; i < tableCount; i++ {
 		tableName := fmt.Sprintf("src_table_%d", i)
-		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, dbName, tableName)
+		_, rel, txn, err := f.cn.GetTable(f.sqlCtx, dbName, tableName)
 		require.Nil(t, err)
 
-		tableIDs[i] = rel.GetTableID(ctxWithTimeout)
+		tableIDs[i] = rel.GetTableID(f.sqlCtx)
 
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 	}
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(10*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
 	registerFn := func(indexName string, tableName string) {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+		txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 		require.NoError(t, err)
 		ok, err := iscp.RegisterJob(
-			ctx, "", txn,
-			&iscp.JobSpec{
-				ConsumerInfo: iscp.ConsumerInfo{
-					ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-				},
-			},
+			f.ctx, "", txn,
+			cnConsumerSpec(),
 			&iscp.JobID{
 				JobName:   indexName,
 				DBName:    dbName,
@@ -2870,22 +2009,11 @@ func TestISCPExecutor5(t *testing.T) {
 		)
 		require.True(t, ok)
 		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 	}
 
 	waitForWatermark := func(indexName string, target types.TS, tableIdx int) {
-		waitForISCPWatermark(
-			t,
-			func() (types.TS, bool) {
-				return cdcExecutor.GetWatermark(accountId, tableIDs[tableIdx], indexName)
-			},
-			target,
-			iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-			10*time.Millisecond,
-			accountId,
-			tableIDs[tableIdx],
-			indexName,
-		)
+		f.waitForWatermark(cdcExecutor, catalog.System_Account, tableIDs[tableIdx], indexName, target, 30*time.Second)
 	}
 
 	indexCount := 3
@@ -2902,10 +2030,10 @@ func TestISCPExecutor5(t *testing.T) {
 	for i := 0; i < updateTimes; i++ {
 		for j := 0; j < tableCount; j++ {
 			if deleted[j] {
-				targets[j] = testutil2.AppendWithCommitTS(t, accountId, taeHandler.GetDB(), dbName, fmt.Sprintf("src_table_%d", j), bats[j])
+				targets[j] = testutil2.AppendWithCommitTS(t, catalog.System_Account, f.tn.GetDB(), dbName, fmt.Sprintf("src_table_%d", j), bats[j])
 				deleted[j] = false
 			} else {
-				targets[j] = testutil2.DeleteAllWithCommitTS(t, accountId, taeHandler.GetDB(), dbName, fmt.Sprintf("src_table_%d", j))
+				targets[j] = testutil2.DeleteAllWithCommitTS(t, catalog.System_Account, f.tn.GetDB(), dbName, fmt.Sprintf("src_table_%d", j))
 				deleted[j] = true
 			}
 		}
@@ -2914,244 +2042,84 @@ func TestISCPExecutor5(t *testing.T) {
 	for j := 0; j < tableCount; j++ {
 		for i := 0; i < indexCount; i++ {
 			waitForWatermark(fmt.Sprintf("hnsw_idx_%d", i), targets[j], j)
-			CheckTableData(t, disttaeEngine, ctxWithTimeout, dbName, fmt.Sprintf("src_table_%d", j), tableIDs[j], fmt.Sprintf("hnsw_idx_%d", i))
+			CheckTableData(t, f.cn, f.sqlCtx, dbName, fmt.Sprintf("src_table_%d", j), tableIDs[j], fmt.Sprintf("hnsw_idx_%d", i))
 		}
 	}
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
 
 }
 
 func TestISCPExecutor6(t *testing.T) {
-	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+	f := newISCPFixture(t, testutil.TestOptions{})
 
 	account2 := uint32(2)
-	ctxAccountID2 := context.WithValue(ctx, defines.TenantIDKey{}, account2)
+	ctxAccountID2 := context.WithValue(f.ctx, defines.TenantIDKey{}, account2)
 	ctxAccountID2, cancel2 := context.WithTimeout(ctxAccountID2, time.Minute*5)
-	err = mock_mo_indexes(disttaeEngine, ctxAccountID2)
+	err := mock_mo_indexes(f.cn, ctxAccountID2)
 	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxAccountID2)
+	err = mock_mo_foreign_keys(f.cn, ctxAccountID2)
 	require.NoError(t, err)
 	defer cancel2()
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxAccountID2, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, ctxAccountID2, "srcdb", "src_table", 10)
 	defer bat.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxAccountID2, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(ctxAccountID2, "srcdb", "src_table")
 	require.Nil(t, err)
 
 	tableID := rel.GetTableID(ctxAccountID2)
 
 	require.NoError(t, txn.Commit(ctxAccountID2))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(10*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	txn, err = disttaeEngine.NewTxnOperator(ctxAccountID2, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(ctxAccountID2, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctxAccountID2, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(ctxAccountID2, "", txn, cnConsumerSpec(), sourceJob("idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
 	require.NoError(t, txn.Commit(ctxAccountID2))
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(account2, tableID, "idx")
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		account2,
-		tableID,
-		"idx",
-	)
+	f.waitForWatermark(cdcExecutor, account2, tableID, "idx", types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 	t.Log(cdcExecutor.String())
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+
 }
 
 // test flush watermark for all tables
 func TestISCPExecutor7(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	// register cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	const jobName = "hnsw_idx"
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 
 }
 
@@ -3439,215 +2407,83 @@ func TestWaitForISCPWatermarkTimeoutDoesNotWaitForBlockedGetter(t *testing.T) {
 
 // test delete
 func TestISCPExecutor8(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	// register cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	const jobName = "hnsw_idx"
 	waitForWatermark := func(target types.TS) {
-		waitForISCPWatermark(
-			t,
-			func() (types.TS, bool) {
-				return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-			},
-			target,
-			iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-			10*time.Millisecond,
-			accountId,
-			tableID,
-			jobName,
-		)
+		f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, target, 10*time.Second)
 	}
 
 	waitForWatermark(types.TimestampToTS(txn.Txn().CommitTS))
 
-	deleteCommitTS := testutil2.DeleteAllWithCommitTS(t, accountId, taeHandler.GetDB(), "srcdb", "src_table")
+	deleteCommitTS := testutil2.DeleteAllWithCommitTS(t, catalog.System_Account, f.tn.GetDB(), "srcdb", "src_table")
 	waitForWatermark(deleteCommitTS)
 
 }
 
 func TestUpdateJobSpec(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Millisecond * 10,
-			FlushWatermarkTTL:      time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(&iscp.ISCPExecutorOption{
+		SyncTaskInterval:       time.Millisecond * 10,
+		FlushWatermarkInterval: time.Millisecond * 10,
+		FlushWatermarkTTL:      time.Hour,
+		GCTTL:                  time.Hour,
+		GCInterval:             time.Hour,
+		RetryTimes:             1,
+	})
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 	jobName := "job1"
 	dbName := "srcdb"
 	tableName := "src_table"
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
+		f.ctx, "", txn,
+		cnConsumerSpec(),
 		&iscp.JobID{
 			JobName:   jobName,
 			DBName:    dbName,
@@ -3657,48 +2493,37 @@ func TestUpdateJobSpec(t *testing.T) {
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	appendFn := func(idx int) types.TS {
-		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, dbName, tableName)
+		_, rel, txn, err := f.cn.GetTable(f.sqlCtx, dbName, tableName)
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]))
+		err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[idx]))
 		require.NoError(t, err)
 
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 		return types.TimestampToTS(txn.Txn().CommitTS)
 	}
 
 	waitForWatermark := func(target types.TS) {
-		waitForISCPWatermark(
-			t,
-			func() (types.TS, bool) {
-				return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-			},
-			target,
-			iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-			10*time.Millisecond,
-			accountId,
-			tableID,
-			jobName,
-		)
+		f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, target, 10*time.Second)
 	}
 
 	waitForJobType := func(expected uint16) {
 		reached := assert.Eventually(t, func() bool {
-			jobType, found := cdcExecutor.GetJobType(accountId, tableID, jobName)
+			jobType, found := cdcExecutor.GetJobType(catalog.System_Account, tableID, jobName)
 			return found && jobType == expected
 		}, 10*time.Second, 10*time.Millisecond)
 		if reached {
 			return
 		}
-		jobType, found := cdcExecutor.GetJobType(accountId, tableID, jobName)
+		jobType, found := cdcExecutor.GetJobType(catalog.System_Account, tableID, jobName)
 		require.FailNowf(
 			t,
 			"ISCP job type did not reach target",
 			"account=%d table=%d job=%s found=%t current=%d target=%d",
-			accountId,
+			catalog.System_Account,
 			tableID,
 			jobName,
 			found,
@@ -3708,10 +2533,10 @@ func TestUpdateJobSpec(t *testing.T) {
 	}
 	waitForWatermark(appendFn(0))
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	err = iscp.UpdateJobSpec(
-		ctx, "", txn,
+		f.ctx, "", txn,
 		&iscp.JobID{
 			JobName:   jobName,
 			DBName:    dbName,
@@ -3727,14 +2552,14 @@ func TestUpdateJobSpec(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	waitForJobType(iscp.TriggerType_AlwaysUpdate)
 	waitForWatermark(appendFn(1))
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	err = iscp.UpdateJobSpec(
-		ctx, "", txn,
+		f.ctx, "", txn,
 		&iscp.JobID{
 			JobName:   jobName,
 			DBName:    dbName,
@@ -3753,99 +2578,48 @@ func TestUpdateJobSpec(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	waitForJobType(iscp.TriggerType_Timed)
 	waitForWatermark(appendFn(2))
 
-	CheckTableData(t, disttaeEngine, ctxWithTimeout, dbName, tableName, tableID, jobName)
+	CheckTableData(t, f.cn, f.sqlCtx, dbName, tableName, tableID, jobName)
 }
 
 func TestFlushWatermark(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	defer bat.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Hour,
-			FlushWatermarkTTL:      time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(&iscp.ISCPExecutorOption{
+		SyncTaskInterval:       time.Millisecond * 10,
+		FlushWatermarkInterval: time.Hour,
+		FlushWatermarkTTL:      time.Hour,
+		GCTTL:                  time.Hour,
+		GCInterval:             time.Hour,
+		RetryTimes:             1,
+	})
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 	jobName := "job1"
 	dbName := "srcdb"
 	tableName := "src_table"
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
+		f.ctx, "", txn,
+		cnConsumerSpec(),
 		&iscp.JobID{
 			JobName:   jobName,
 			DBName:    dbName,
@@ -3855,237 +2629,80 @@ func TestFlushWatermark(t *testing.T) {
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 
 	require.NoError(t, cdcExecutor.FlushWatermarkForAllTables(0))
 }
 
 func TestGCInMemoryJob(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	const jobName = "hnsw_idx"
 	target := types.TimestampToTS(txn.Txn().CommitTS)
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		target,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, target, 10*time.Second)
 	t.Logf("watermark reached %v", target.ToString())
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	ok, err = iscp.UnregisterJob(
-		ctx,
+		f.ctx,
 		"",
 		txn,
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+		sourceJob("hnsw_idx"),
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID, jobName, 10*time.Second)
 	cdcExecutor.GCInMemoryJob(0)
 }
 
 func TestIteration(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			SyncTaskInterval:       time.Millisecond * 10,
-			FlushWatermarkInterval: time.Hour,
-			GCTTL:                  time.Hour,
-			GCInterval:             time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(10*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
 	fault.Enable()
 	defer fault.Disable()
-	// create database and table
 
-	bat1 := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table1", 10)
+	bat1 := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table1", 10)
 	defer bat1.Close()
 
-	bat2 := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table2", 10)
+	bat2 := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table2", 10)
 	defer bat2.Close()
 
 	rmFn, err := objectio.InjectCDCExecutor("iteration:src_table1")
@@ -4093,15 +2710,11 @@ func TestIteration(t *testing.T) {
 	defer rmFn()
 
 	registerFn := func(tableName string) {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+		txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 		require.NoError(t, err)
 		ok, err := iscp.RegisterJob(
-			ctx, "", txn,
-			&iscp.JobSpec{
-				ConsumerInfo: iscp.ConsumerInfo{
-					ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-				},
-			},
+			f.ctx, "", txn,
+			cnConsumerSpec(),
 			&iscp.JobID{
 				JobName:   "job1",
 				DBName:    "srcdb",
@@ -4111,137 +2724,69 @@ func TestIteration(t *testing.T) {
 		)
 		require.True(t, ok)
 		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 	}
 
 	registerFn("src_table1")
 	registerFn("src_table2")
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table1")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table1")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat1))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bat1))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table2")
+	_, rel, txn, err = f.cn.GetTable(f.sqlCtx, "srcdb", "src_table2")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat2))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bat2))
 	require.NoError(t, err)
 
-	tableID2 := rel.GetTableID(ctxWithTimeout)
+	tableID2 := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	const jobName = "job1"
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID2, jobName)
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID2,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID2, jobName, types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 }
 
 func TestDropJobsByDBName(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	defer bat.Close()
 
-	bat2 := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table2", 10)
+	bat2 := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table2", 10)
 	defer bat2.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table2")
+	_, rel, txn, err = f.cn.GetTable(f.sqlCtx, "srcdb", "src_table2")
 	require.Nil(t, err)
 
-	tableID2 := rel.GetTableID(ctxWithTimeout)
+	tableID2 := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
 	registerFn := func(tableName string, jobName string) types.TS {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+		txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 		require.NoError(t, err)
 		ok, err := iscp.RegisterJob(
-			ctx, "", txn,
-			&iscp.JobSpec{
-				ConsumerInfo: iscp.ConsumerInfo{
-					ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-				},
-			},
+			f.ctx, "", txn,
+			cnConsumerSpec(),
 			&iscp.JobID{
 				JobName:   jobName,
 				DBName:    "srcdb",
@@ -4251,198 +2796,74 @@ func TestDropJobsByDBName(t *testing.T) {
 		)
 		require.True(t, ok)
 		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 		return types.TimestampToTS(txn.Txn().CommitTS)
 	}
 
 	target1 := registerFn("src_table", "job1")
 	target2 := registerFn("src_table2", "job2")
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "job1")
-		},
-		target1,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"job1",
-	)
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID2, "job2")
-		},
-		target2,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID2,
-		"job2",
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, "job1", target1, 10*time.Second)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID2, "job2", target2, 10*time.Second)
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	err = iscp.UnregisterJobsByDBName(
-		ctx, "", txn, "srcdb",
+		f.ctx, "", txn, "srcdb",
 	)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "job1")
-		},
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"job1",
-	)
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID2, "job2")
-		},
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID2,
-		"job2",
-	)
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID, "job1", 10*time.Second)
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID2, "job2", 10*time.Second)
 }
 
 func TestInvalidTimestamp(t *testing.T) {
-	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
+	f := newISCPFixture(t, testutil.TestOptions{})
 	const jobName = "hnsw_idx"
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
-	err = cdcExecutor.Start()
-	require.NoError(t, err)
+	require.NoError(t, cdcExecutor.Start())
 
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.Nil(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	require.True(t, fault.Enable(), "fault injection was already enabled before TestInvalidTimestamp")
 	t.Cleanup(func() {
 		fault.Disable()
 	})
-	invalidTimestampFault := newISCPFaultBarrier(t, ctx, "invalid timestamp")
+	invalidTimestampFault := newISCPFaultBarrier(t, f.ctx, "invalid timestamp")
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   jobName,
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob(jobName), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 	target := types.TimestampToTS(txn.Txn().CommitTS)
 
 	invalidTimestampFault.WaitUntilHit(time.Now().Add(30 * time.Second))
-	_, found := cdcExecutor.GetWatermark(accountId, tableID, jobName)
+	_, found := cdcExecutor.GetWatermark(catalog.System_Account, tableID, jobName)
 	require.False(t, found)
 	invalidTimestampFault.Remove()
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		target,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, target, 10*time.Second)
 }
 
 func TestCancelIteration1(t *testing.T) {
 	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
 
 	var (
 		accountId = catalog.System_Account
@@ -4453,7 +2874,8 @@ func TestCancelIteration1(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -4530,8 +2952,6 @@ func TestCancelIteration1(t *testing.T) {
 func TestCancelIteration2(t *testing.T) {
 	catalog.SetupDefines("")
 
-	// idAllocator := common.NewIdAllocator(1000)
-
 	var (
 		accountId = catalog.System_Account
 	)
@@ -4541,7 +2961,8 @@ func TestCancelIteration2(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -4550,18 +2971,7 @@ func TestCancelIteration2(t *testing.T) {
 
 	cancelCh := make(chan struct{})
 
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
+	defer stubISCPLease().Reset()
 	stub := gostub.Stub(
 		&iscp.GetJobSpecs,
 		func(
@@ -4657,289 +3067,94 @@ func TestCancelIteration2(t *testing.T) {
 }
 
 func TestStartFromNow(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.Nil(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	// register cdc job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		true,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), true)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 }
 
 func TestApplyISCPLog(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.Nil(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		true,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), true)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err = iscp.UnregisterJob(ctx, "", txn,
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+	ok, err = iscp.UnregisterJob(f.ctx, "", txn,
+		sourceJob("hnsw_idx"),
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	waitForISCPWatermarkAbsent(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	f.waitForRemoval(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", 10*time.Second)
 }
 
 func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
-	catalog.SetupDefines("")
-	accountID := catalog.System_Account
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountID)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.NoError(t, err)
-	tableID := rel.GetTableID(ctxWithTimeout)
-	require.NoError(t, rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0])))
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	minimumRecoveredWatermark := taeHandler.GetDB().TxnMgr.Now()
+	tableID := rel.GetTableID(f.sqlCtx)
+	require.NoError(t, rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0])))
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	minimumRecoveredWatermark := f.tn.GetDB().TxnMgr.Now()
 
 	// Fail after admission but before FlushJobStatusOnIterationState persists
 	// Running. This creates the original divergence deterministically: memory is
@@ -4955,65 +3170,39 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 		}
 	}()
 
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Hour,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, time.Hour))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	ok, err := iscp.RegisterJob(
-		ctx,
+		f.ctx,
 		"",
 		txn,
-		&iscp.JobSpec{ConsumerInfo: iscp.ConsumerInfo{ConsumerType: int8(iscp.ConsumerType_CNConsumer)}},
+		cnConsumerSpec(),
 		&iscp.JobID{JobName: "replay_job", DBName: "srcdb", TableName: "src_table"},
 		false,
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	require.Eventually(t, func() bool {
-		lsn, state, found := cdcExecutor.GetJobState(accountID, tableID, "replay_job")
+		lsn, state, found := cdcExecutor.GetJobState(catalog.System_Account, tableID, "replay_job")
 		return found && lsn == 1 && state == iscp.ISCPJobState_Pending
 	}, 4*time.Second, 10*time.Millisecond)
 
 	readPersistedState := func() (int8, uint64) {
-		readTxn, readErr := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+		readTxn, readErr := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 		require.NoError(t, readErr)
 		result, readErr := iscp.ExecWithResult(
-			ctxWithTimeout,
+			f.sqlCtx,
 			fmt.Sprintf(
 				"SELECT job_state, job_status FROM `mo_catalog`.`mo_iscp_log` WHERE account_id = %d AND table_id = %d AND job_name = 'replay_job'",
-				accountID,
+				catalog.System_Account,
 				tableID,
 			),
 			"",
@@ -5032,7 +3221,7 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 			lsn = status.LSN
 			return true
 		})
-		require.NoError(t, readTxn.Commit(ctxWithTimeout))
+		require.NoError(t, readTxn.Commit(f.sqlCtx))
 		return state, lsn
 	}
 
@@ -5047,8 +3236,8 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 	require.NoError(t, cdcExecutor.Resume())
 
 	require.Eventually(t, func() bool {
-		lsn, state, found := cdcExecutor.GetJobState(accountID, tableID, "replay_job")
-		watermark, watermarkFound := cdcExecutor.GetWatermark(accountID, tableID, "replay_job")
+		lsn, state, found := cdcExecutor.GetJobState(catalog.System_Account, tableID, "replay_job")
+		watermark, watermarkFound := cdcExecutor.GetWatermark(catalog.System_Account, tableID, "replay_job")
 		return found && watermarkFound &&
 			lsn == 1 && state == iscp.ISCPJobState_Completed &&
 			watermark.GE(&minimumRecoveredWatermark)
@@ -5060,60 +3249,19 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 }
 
 func TestRenameSrcTable(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// create database and table
-
-	bats := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bats := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	defer bats.Close()
 
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
+	defer stubISCPLease().Reset()
 	opts := &iscp.ISCPExecutorOption{
 		GCInterval:             time.Hour,
 		GCTTL:                  time.Hour,
@@ -5122,39 +3270,17 @@ func TestRenameSrcTable(t *testing.T) {
 		RetryTimes:             1,
 	}
 	opts.GCTTL = time.Hour
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		opts,
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	cdcExecutor := f.newExecutor(opts)
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 	registerFn := func(indexName string) types.TS {
-		txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+		txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 		require.NoError(t, err)
-		ok, err := iscp.RegisterJob(
-			ctx, "", txn,
-			&iscp.JobSpec{
-				ConsumerInfo: iscp.ConsumerInfo{
-					ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-				},
-			},
-			&iscp.JobID{
-				JobName:   indexName,
-				DBName:    "srcdb",
-				TableName: "src_table",
-			},
-			false,
-		)
+		ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob(indexName), false)
 		require.True(t, ok)
 		require.NoError(t, err)
-		require.NoError(t, txn.Commit(ctxWithTimeout))
+		require.NoError(t, txn.Commit(f.sqlCtx))
 		return types.TimestampToTS(txn.Txn().CommitTS)
 	}
 	var target types.TS
@@ -5166,7 +3292,7 @@ func TestRenameSrcTable(t *testing.T) {
 		t,
 		func() bool {
 			for i := 0; i < 10; i++ {
-				ts, ok := cdcExecutor.GetWatermark(accountId, tableID, fmt.Sprintf("hnsw_idx_%d", i))
+				ts, ok := cdcExecutor.GetWatermark(catalog.System_Account, tableID, fmt.Sprintf("hnsw_idx_%d", i))
 				if !ok || !ts.GE(&target) {
 					return false
 				}
@@ -5177,29 +3303,29 @@ func TestRenameSrcTable(t *testing.T) {
 		10*time.Millisecond,
 	)
 	for i := 0; i < 10; i++ {
-		ts, ok := cdcExecutor.GetWatermark(accountId, tableID, fmt.Sprintf("hnsw_idx_%d", i))
+		ts, ok := cdcExecutor.GetWatermark(catalog.System_Account, tableID, fmt.Sprintf("hnsw_idx_%d", i))
 		require.True(t, ok)
 		require.True(t, ts.GE(&target))
 	}
 	cdcExecutor.Stop()
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	iscp.RenameSrcTable(
-		ctxWithTimeout,
+		f.sqlCtx,
 		"",
 		txn,
-		rel.GetDBID(ctxWithTimeout),
+		rel.GetDBID(f.sqlCtx),
 		tableID,
 		"src_table",
 		"src_table_new",
 	)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	selectJobSql := fmt.Sprintf("SELECT job_spec FROM `mo_catalog`.`mo_iscp_log` WHERE account_id = %d AND table_id = %d", accountId, tableID)
-	execResult, err := iscp.ExecWithResult(ctxWithTimeout, selectJobSql, "", txn)
+	selectJobSql := fmt.Sprintf("SELECT job_spec FROM `mo_catalog`.`mo_iscp_log` WHERE account_id = %d AND table_id = %d", catalog.System_Account, tableID)
+	execResult, err := iscp.ExecWithResult(f.sqlCtx, selectJobSql, "", txn)
 	require.NoError(t, err)
 	defer execResult.Close()
 	execResult.ReadRows(func(rows int, cols []*vector.Vector) bool {
@@ -5212,75 +3338,20 @@ func TestRenameSrcTable(t *testing.T) {
 		}
 		return true
 	})
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 }
 
 func TestISCPExecutorStartError(t *testing.T) {
 
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
-	err = cdcExecutor.Start()
-	require.NoError(t, err)
+	require.NoError(t, cdcExecutor.Start())
 
-	err = cdcExecutor.Restart()
+	err := cdcExecutor.Restart()
 	require.NoError(t, err)
 
 	cdcExecutor.Stop()
@@ -5300,84 +3371,28 @@ func TestISCPExecutorStartError(t *testing.T) {
 
 func TestStaleRead(t *testing.T) {
 
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
-	err = cdcExecutor.Start()
-	require.NoError(t, err)
+	require.NoError(t, cdcExecutor.Start())
 
-	// create database and table
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	fault.Enable()
 	defer fault.Disable()
@@ -5385,88 +3400,36 @@ func TestStaleRead(t *testing.T) {
 	require.NoError(t, err)
 	defer rmFn()
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	const jobName = "hnsw_idx"
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, types.TimestampToTS(txn.Txn().CommitTS), 10*time.Second)
 }
 
 func TestInitSql(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
+	tableAccountID := uint32(1)
 
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId      = catalog.System_Account
-		tableAccountID = uint32(1)
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
+	ctxWithAccount := context.WithValue(f.sqlCtx, defines.TenantIDKey{}, tableAccountID)
+	err := mock_mo_indexes(f.cn, ctxWithAccount)
 	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
+	err = mock_mo_foreign_keys(f.cn, ctxWithAccount)
 	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	ctxWithAccount := context.WithValue(ctxWithTimeout, defines.TenantIDKey{}, tableAccountID)
-	err = mock_mo_indexes(disttaeEngine, ctxWithAccount)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithAccount)
-	require.NoError(t, err)
-	bats := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithAccount, "srcdb", "src_table", 10)
+	bats := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, ctxWithAccount, "srcdb", "src_table", 10)
 	defer bats.Close()
 
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithAccount, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(ctxWithAccount, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
 	require.NoError(t, txn.Commit(ctxWithAccount))
 
-	// init cdc executor
 	opts := &iscp.ISCPExecutorOption{
 		GCInterval:             time.Hour,
 		GCTTL:                  time.Hour,
@@ -5475,34 +3438,14 @@ func TestInitSql(t *testing.T) {
 		RetryTimes:             1,
 	}
 	opts.GCTTL = time.Hour
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		opts,
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(opts)
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
 	require.NoError(t, cdcExecutor.Start())
 
 	const jobName = "idx"
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
 	ok, err := iscp.RegisterJob(
 		ctxWithAccount, "", txn,
@@ -5512,92 +3455,38 @@ func TestInitSql(t *testing.T) {
 				InitSQL:      "create database t;",
 			},
 		},
-		&iscp.JobID{
-			JobName:   jobName,
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
+		sourceJob(jobName),
 		false,
 	)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	target := types.TimestampToTS(txn.Txn().CommitTS)
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(tableAccountID, tableID, jobName)
-		},
-		target,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		tableAccountID,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, tableAccountID, tableID, jobName, target, 10*time.Second)
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Now())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Now())
 	require.NoError(t, err)
 
-	_, err = disttaeEngine.Engine.Database(ctxWithAccount, "t", txn)
+	_, err = f.cn.Engine.Database(ctxWithAccount, "t", txn)
 	require.NoError(t, err)
-	err = txn.Commit(ctxWithTimeout)
+	err = txn.Commit(f.sqlCtx)
 	require.NoError(t, err)
 
-	txn2, rel2 := testutil2.GetRelation(t, tableAccountID, taeHandler.GetDB(), "srcdb", "src_table")
-	require.NoError(t, rel2.Append(ctx, bats))
-	require.NoError(t, txn2.Commit(ctx))
+	txn2, rel2 := testutil2.GetRelation(t, tableAccountID, f.tn.GetDB(), "srcdb", "src_table")
+	require.NoError(t, rel2.Append(f.ctx, bats))
+	require.NoError(t, txn2.Commit(f.ctx))
 
 	target = txn2.GetCommitTS()
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(tableAccountID, tableID, jobName)
-		},
-		target,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		tableAccountID,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, tableAccountID, tableID, jobName, target, 10*time.Second)
 
-	CheckTableData(t, disttaeEngine, ctxWithAccount, "srcdb", "src_table", tableID, jobName)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
+	CheckTableData(t, f.cn, ctxWithAccount, "srcdb", "src_table", tableID, jobName)
+
 }
 
 func TestCheckLeaseFailed(t *testing.T) {
 
-	catalog.SetupDefines("")
-
-	// idAllocator := common.NewIdAllocator(1000)
-
-	var (
-		accountId = catalog.System_Account
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	// init cdc executor
+	f := newISCPFixture(t, testutil.TestOptions{})
 
 	leaseRejected := make(chan struct{}, 1)
 	checkLeaseStub := gostub.Stub(
@@ -5619,73 +3508,33 @@ func TestCheckLeaseFailed(t *testing.T) {
 		},
 	)
 	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
-	err = cdcExecutor.Start()
-	require.NoError(t, err)
+	require.NoError(t, cdcExecutor.Start())
 
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.Nil(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   "hnsw_idx",
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob("hnsw_idx"), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, "hnsw_idx")
-		},
-		types.TimestampToTS(txn.Txn().CommitTS),
-		iscpWaitBudget(ctxWithTimeout, 30*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		"hnsw_idx",
-	)
+	require.NoError(t, txn.Commit(f.sqlCtx))
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, "hnsw_idx", types.TimestampToTS(txn.Txn().CommitTS), 30*time.Second)
 
 	require.True(t, fault.Enable(), "fault injection was already enabled before TestCheckLeaseFailed")
 	t.Cleanup(func() {
@@ -5699,13 +3548,13 @@ func TestCheckLeaseFailed(t *testing.T) {
 		require.True(t, removed)
 	})
 
-	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err = f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[1]))
 	require.Nil(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	select {
 	case <-leaseRejected:
@@ -5743,7 +3592,8 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -5836,12 +3686,16 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 	// Try to collect changes from t1 (which is now before the available checkpoint range)
 	// This should trigger the stale read error at line 223-226
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		// Try to collect changes starting from a time that's been GC'd
 		// Since t1.Prev() < t2 (minTS of checkpoint entry), this should trigger the stale read error
 		handle, err := rel.CollectChanges(ctx, t1.Prev(), t3.Next(), true, mp)
+		if handle != nil {
+			defer func() { assert.NoError(t, handle.Close()) }()
+		}
 
 		// We expect either:
 		// 1. An error during CollectChanges (stale read error)
@@ -5873,9 +3727,6 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 			}
 			// We expect to get the stale read error
 			assert.True(t, gotError, "Expected to encounter stale read error")
-			if handle != nil {
-				handle.Close()
-			}
 		}
 	}
 }
@@ -5908,7 +3759,8 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -5993,8 +3845,9 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 	// when nextFrom == gckp2End, it will return GCKP1 instead of GCKP2
 	// This causes getNextChangeHandle to get the wrong checkpoint entry range
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		// Start reading from just before t1, which will cause nextFrom to be around gckp2End
 		// The bug occurs when the code tries to find the right checkpoint for a timestamp
@@ -6004,12 +3857,13 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 
 		handle, err := rel.CollectChanges(ctx, readFromTS, readToTS, false, mp)
 
-		assert.NoError(t, err)
-		assert.NotNil(t, handle)
+		require.NoError(t, err)
+		require.NotNil(t, handle)
+		defer func() { assert.NoError(t, handle.Close()) }()
 
 		for {
 			data, tombstone, _, err := handle.Next(ctx, mp)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			if data != nil {
 				data.Clean(mp)
 			}
@@ -6024,118 +3878,42 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 }
 
 func TestISCPTableIDChange(t *testing.T) {
-	catalog.SetupDefines("")
-
-	var (
-		accountId = catalog.System_Account
-	)
+	f := newISCPFixture(t, testutil.TestOptions{})
 	const jobName = "test_idx"
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-
-	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", 10)
+	bat := CreateDBAndTableForCNConsumerAndGetAppendData(t, f.cn, f.sqlCtx, "srcdb", "src_table", 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 
 	// append 1 row
-	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.NoError(t, err)
 
-	tableID := rel.GetTableID(ctxWithTimeout)
+	tableID := rel.GetTableID(f.sqlCtx)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[0]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 	initialTarget := types.TimestampToTS(txn.Txn().CommitTS)
 
-	// init cdc executor
-	checkLeaseStub := gostub.Stub(
-		&iscp.CheckLeaseWithRetry,
-		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-		) (bool, error) {
-			return true, nil
-		},
-	)
-	defer checkLeaseStub.Reset()
-	cdcExecutor, err := newTestISCPTaskExecutor(
-		ctxWithTimeout,
-		disttaeEngine.Engine,
-		disttaeEngine.GetTxnClient(),
-		"",
-		&iscp.ISCPExecutorOption{
-			GCInterval:             time.Hour,
-			GCTTL:                  time.Hour,
-			SyncTaskInterval:       time.Millisecond * 100,
-			FlushWatermarkInterval: time.Millisecond * 100,
-			RetryTimes:             1,
-		},
-		common.DebugAllocator,
-	)
-	require.NoError(t, err)
+	defer stubISCPLease().Reset()
+	cdcExecutor := f.newExecutor(iscpTestOptions(100*time.Millisecond, 100*time.Millisecond))
 	defer cdcExecutor.Cancel()
-	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
 
-	err = cdcExecutor.Start()
-	require.NoError(t, err)
+	require.NoError(t, cdcExecutor.Start())
 
 	// register index job
-	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	txn, err = f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	ok, err := iscp.RegisterJob(
-		ctx, "", txn,
-		&iscp.JobSpec{
-			ConsumerInfo: iscp.ConsumerInfo{
-				ConsumerType: int8(iscp.ConsumerType_CNConsumer),
-			},
-		},
-		&iscp.JobID{
-			JobName:   jobName,
-			DBName:    "srcdb",
-			TableName: "src_table",
-		},
-		false,
-	)
+	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob(jobName), false)
 	require.True(t, ok)
 	require.NoError(t, err)
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 
 	// Establish the initial replay and snapshot before simulating a table ID
 	// change. Otherwise the fault can race the state it is meant to invalidate.
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		initialTarget,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, initialTarget, 10*time.Second)
 
 	// enable injection to trigger table id change check
 	fault.Enable()
@@ -6145,76 +3923,56 @@ func TestISCPTableIDChange(t *testing.T) {
 	defer rmFn()
 
 	// append more data to trigger synchronization
-	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
+	_, rel, txn, err = f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.NoError(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]))
+	err = rel.Write(f.sqlCtx, containers.ToCNBatch(bats[1]))
 	require.NoError(t, err)
 
-	require.NoError(t, txn.Commit(ctxWithTimeout))
+	require.NoError(t, txn.Commit(f.sqlCtx))
 	target := types.TimestampToTS(txn.Txn().CommitTS)
-	waitForISCPWatermark(
-		t,
-		func() (types.TS, bool) {
-			return cdcExecutor.GetWatermark(accountId, tableID, jobName)
-		},
-		target,
-		iscpWaitBudget(ctxWithTimeout, 10*time.Second),
-		10*time.Millisecond,
-		accountId,
-		tableID,
-		jobName,
-	)
-	CheckTableData(t, disttaeEngine, ctxWithTimeout, "srcdb", "src_table", tableID, jobName)
+	f.waitForWatermark(cdcExecutor, catalog.System_Account, tableID, jobName, target, 10*time.Second)
+	CheckTableData(t, f.cn, f.sqlCtx, "srcdb", "src_table", tableID, jobName)
 }
 
 func TestIterationError(t *testing.T) {
-	catalog.SetupDefines("")
+	f := newISCPFixture(t, testutil.TestOptions{})
 
-	var (
-		accountId = catalog.System_Account
-	)
+	t.Run("job lookup failure rolls back the iteration", func(t *testing.T) {
+		lookupErr := errors.New("job lookup failed")
+		var lookupTxn client.TxnOperator
+		defer gostub.Stub(&iscp.ExecWithResult, func(_ context.Context, _, _ string, txn client.TxnOperator) (executor.Result, error) {
+			lookupTxn = txn
+			return executor.Result{}, lookupErr
+		}).Reset()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-
-	err := mock_mo_indexes(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_foreign_keys(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
-	err = mock_mo_intra_system_change_propagation_log(disttaeEngine, ctxWithTimeout)
-	require.NoError(t, err)
+		iter := iscp.NewIterationContext(catalog.System_Account, 1, []string{"job1"}, []uint64{1}, []uint64{1}, types.TS{}, types.TS{})
+		err := iscp.ExecuteIteration(f.sqlCtx, "", f.cn.Engine, f.cn.GetTxnClient(), iter, common.DebugAllocator)
+		require.ErrorIs(t, err, lookupErr)
+		require.NotNil(t, lookupTxn)
+		require.Equal(t, pbtxn.TxnStatus_Aborted, lookupTxn.Status())
+	})
 
 	fault.Enable()
 	defer fault.Disable()
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
+	ctx, cancel := context.WithTimeout(f.ctx, time.Minute*5)
 	defer cancel()
 	func() {
 		rmFn, err := objectio.InjectCDCExecutor("processInitSQLNewTxn")
 		require.NoError(t, err)
 		defer rmFn()
 		encoded := base64.StdEncoding.EncodeToString([]byte("invalid sql"))
-		err = iscp.ProcessInitSQL(ctx, "", disttaeEngine.Engine, disttaeEngine.GetTxnClient(), encoded, "", "", "")
+		err = iscp.ProcessInitSQL(ctx, "", f.cn.Engine, f.cn.GetTxnClient(), encoded, "", "", "")
 		require.Error(t, err)
 	}()
 
 	encoded := base64.StdEncoding.EncodeToString([]byte(`["create database init_sql_rollback", "invalid sql"]`))
-	err = iscp.ProcessInitSQL(ctx, "", disttaeEngine.Engine, disttaeEngine.GetTxnClient(), encoded, "", "", "")
+	err := iscp.ProcessInitSQL(ctx, "", f.cn.Engine, f.cn.GetTxnClient(), encoded, "", "", "")
 	require.Error(t, err)
-	txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Now())
+	txn, err := f.cn.NewTxnOperator(ctx, f.cn.Now())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, txn.Rollback(ctx)) }()
-	_, err = disttaeEngine.Engine.Database(ctx, "init_sql_rollback", txn)
+	_, err = f.cn.Engine.Database(ctx, "init_sql_rollback", txn)
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "failed initialization must leave no database: %v", err)
 }
 
@@ -6235,7 +3993,8 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -6313,8 +4072,9 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 	defer ssStub.Reset()
 
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		readToTS := taeHandler.GetDB().TxnMgr.Now()
 		handle, err := rel.CollectChanges(ctx, t1.Prev(), readToTS, false, mp)
@@ -6342,7 +4102,8 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -6414,8 +4175,9 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 	defer ssStub.Reset()
 
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		readToTS := taeHandler.GetDB().TxnMgr.Now()
 		handle, err := rel.CollectChanges(ctx, t1.Prev(), readToTS, false, mp)

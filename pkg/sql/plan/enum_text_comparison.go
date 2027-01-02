@@ -448,9 +448,9 @@ func enumLikeWithCharset(ctx context.Context, args []*Expr, charset uint32) ([]*
 
 // Literal equality can use the physical ordinal only when the selected
 // collation maps the literal to exactly one stored value (including zero).
-func enumLiteralEquality(args []*Expr, identity uint32) ([]*Expr, bool, error) {
+func enumLiteralEquality(args []*Expr, identity uint32, builder *QueryBuilder) ([]*Expr, bool, error) {
 	for column := range 2 {
-		raw, ok := storedMySQLSpecialTypeExpr(args[column])
+		raw, ok := storedMySQLSpecialTypeExprForBuilder(args[column], builder)
 		if !ok || !isEnumPlanType(&raw.Typ) || (raw.GetCol() == nil && raw.GetCorr() == nil) {
 			continue
 		}
@@ -484,14 +484,70 @@ func enumLiteralEquality(args []*Expr, identity uint32) ([]*Expr, bool, error) {
 		if matches != 1 {
 			continue
 		}
-		typ := *DeepCopyType(&raw.Typ)
-		typ.NotNullable = true
-		constant := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: ordinal}}}}
 		result := append([]*Expr(nil), args...)
-		result[column], result[1-column] = raw, constant
+		result[column], result[1-column] = raw, enumOrdinalLiteral(raw.Typ, ordinal)
 		return result, true, nil
 	}
 	return nil, false, nil
+}
+
+func enumOrdinalLiteral(typ Type, ordinal uint32) *Expr {
+	typ.NotNullable = true
+	return &Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: ordinal}}}}
+}
+
+// Resolve the whole list before wrapping the operands in collation functions.
+// Index only the requested labels and scan the ENUM domain once.
+func enumLiteralList(args []*Expr, identity uint32, builder *QueryBuilder) ([]*Expr, error) {
+	list := args[1].GetList()
+	if list == nil || len(list.List) == 0 {
+		return nil, nil
+	}
+	raw := enumDisplayColumnForBuilder(args[0], builder)
+	if raw == nil {
+		return nil, nil
+	}
+	wanted := make(map[string]bool, len(list.List))
+	for _, item := range list.List {
+		if !enumPlainTextLiteral(item) {
+			return nil, nil
+		}
+		key, err := types.EnumMemberKey(identity, strings.TrimRight(item.GetLit().GetSval(), " "))
+		if err != nil {
+			return nil, err
+		}
+		wanted[key] = true
+	}
+	members, err := types.DecodeEnumMembers(raw.Typ.Enumvalues, raw.Typ.EnumEncoding)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]*Expr, 0, len(wanted))
+	var buf []byte
+	// Ordinal zero displays as the empty label. Include every matching
+	// ordinal, even when distinct labels compare equal under COLLATE.
+	for ordinal := 0; ordinal <= len(members); ordinal++ {
+		var label string
+		if ordinal != 0 {
+			label = strings.TrimRight(members[ordinal-1], " ")
+		}
+		var match bool
+		if identity == types.EnumCollationGeneralCI {
+			buf = collation.AppendGeneralCIKey(buf[:0], label)
+			match = wanted[string(buf)]
+		} else {
+			match = wanted[label]
+		}
+		if match {
+			items = append(items, enumOrdinalLiteral(raw.Typ, uint32(ordinal)))
+		}
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	right := *args[1]
+	right.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+	return []*Expr{DeepCopyExpr(raw), &right}, nil
 }
 
 func enumRuntimeParameter(expr *Expr) bool {
@@ -727,7 +783,7 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 			return "_collation_utf8_bin_compare", operands, err
 		}
 	}
-	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx)
+	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx, nil)
 	return name, operands, err
 }
 
@@ -856,7 +912,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	if !enumTextOperand(args[0]) || !enumTextOperand(args[1]) {
 		return args, nil
 	}
-	return rewriteCollatedOperands(ctx, name, args, bindCtx)
+	return rewriteCollatedOperands(ctx, name, args, bindCtx, builder)
 }
 
 func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stringCollation) ([]*Expr, error) {
@@ -916,7 +972,7 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, args []*Expr, bindCtx *
 	return append(converted, args[2:]...), nil
 }
 
-func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
+func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
 	// Plain text literals inherit the connection collation even if neither
 	// side has stored metadata. Keep pattern matching on its own path.
 	selected, found := resolveComparisonCollation(args, bindCtx, true)
@@ -930,12 +986,17 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 	}
 	identity := selected.identity
 	if identity != unicodeCILiteralCollation && identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
-		if result, ok, err := enumLiteralEquality(args, identity); ok || err != nil {
+		if result, ok, err := enumLiteralEquality(args, identity, builder); ok || err != nil {
 			return result, err
 		}
 	}
 	if identity != types.EnumCollationGeneralCI && identity != types.EnumCollationUTF8Bin && identity != unicodeCILiteralCollation {
 		return args, nil
+	}
+	if (name == "in" || name == "not_in") && identity != unicodeCILiteralCollation {
+		if result, err := enumLiteralList(args, identity, builder); result != nil || err != nil {
+			return result, err
+		}
 	}
 	keyName, compareName := "_enum_general_ci_key", "_enum_general_ci_compare"
 	if identity == types.EnumCollationUTF8Bin {
