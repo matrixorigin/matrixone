@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -2177,4 +2178,87 @@ func TestKeyFilterDispatchUnblocksScansOnCancellation(t *testing.T) {
 	messages, _, receiveErr = receiver.ReceiveMessage(false, ctx)
 	require.NoError(t, receiveErr)
 	require.Empty(t, messages)
+}
+
+func TestSendToAnyLocalRetiresOnlyEndedReceivers(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	first, second := process.NewPipelineEdge(1, 1), process.NewPipelineEdge(1, 1)
+	d := &Dispatch{FuncId: SendToAnyLocalFunc, LocalRegs: []*process.WaitRegister{first, second}}
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{batch.EmptyForConstFoldBatch, batch.EmptyForConstFoldBatch, batch.EmptyForConstFoldBatch})
+	d.AppendChild(child)
+	require.NoError(t, d.Prepare(proc))
+	defer d.ctr.sp.FinalizeAfterConsumersQuiesced()
+	defer d.Free(proc, false, nil)
+	defer d.Reset(proc, false, nil)
+	require.True(t, first.SendEnd())
+	for range 2 {
+		r, err := d.Call(proc)
+		require.NoError(t, err)
+		require.Equal(t, vm.ExecNext, r.Status)
+		require.Len(t, second.Ch2, 1)
+		got, err := (<-second.Ch2).Action()
+		require.NoError(t, err)
+		require.Equal(t, 1, got.RowCount())
+		d.ctr.sp.ReleaseCurrent(1)
+	}
+	require.True(t, second.SendEnd())
+	r, err := d.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecStop, r.Status)
+}
+
+func TestSendToAnyLocalEndDuringNotification(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	synctest.Test(t, func(t *testing.T) {
+		first, second := process.NewPipelineEdge(1, 1), process.NewPipelineEdge(1, 1)
+		sp := pSpool.InitMyPipelineSpool(proc.Mp(), 2)
+		defer sp.FinalizeAfterConsumersQuiesced()
+		d := &Dispatch{LocalRegs: []*process.WaitRegister{first, second}, ctr: &container{localRegsCnt: 2, sp: sp}}
+		src := newDispatchSpoolTestBatch(t, proc.Mp(), 2)
+		defer src.Clean(proc.Mp())
+		require.NoError(t, src.SetExtraBuf(proc.Mp(), []byte("payload")))
+		require.True(t, first.SendDataDirect(proc.Ctx, batch.EmptyBatch, nil))
+		ctx := proc.Ctx
+		sendCtx, cancel := context.WithCancel(ctx)
+		proc.Ctx = sendCtx
+		done := make(chan struct{})
+		var sendErr error
+		go func() {
+			defer close(done)
+			_, sendErr = sendToAnyLocalFunc(src, d, proc)
+		}()
+		defer func() {
+			cancel()
+			<-done
+			proc.Ctx = ctx
+		}()
+		synctest.Wait()
+		require.Empty(t, src.ExtraBuf())
+		require.True(t, first.TrySendEnd())
+		synctest.Wait()
+		select {
+		case <-done:
+			require.NoError(t, sendErr)
+		default:
+			t.Fatal("local dispatch remained blocked after End")
+		}
+		require.Len(t, second.Ch2, 1)
+		got, err := (<-second.Ch2).Action()
+		require.NoError(t, err)
+		require.Equal(t, 2, got.RowCount())
+		require.Equal(t, []byte("payload"), got.ExtraBuf())
+		sp.ReleaseCurrent(1)
+	})
+}
+
+func TestSendToAnyLocalPreservesEdgeFailure(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	first, second := process.NewPipelineEdge(1, 1), process.NewPipelineEdge(1, 1)
+	sp := pSpool.InitMyPipelineSpool(proc.Mp(), 2)
+	defer sp.FinalizeAfterConsumersQuiesced()
+	d := &Dispatch{LocalRegs: []*process.WaitRegister{first, second}, ctr: &container{localRegsCnt: 2, sp: sp}}
+	require.True(t, first.Abort(context.DeadlineExceeded))
+	_, err := sendToAnyLocalFunc(batch.EmptyForConstFoldBatch, d, proc)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, second.Ch2)
 }

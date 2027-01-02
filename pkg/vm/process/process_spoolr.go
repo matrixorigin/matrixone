@@ -244,59 +244,20 @@ func (signal PipelineSignal) TerminalErr() error {
 }
 
 func SendPipelineSignalWithTimeout(reg *WaitRegister, signal PipelineSignal, timeout time.Duration) bool {
-	if reg == nil || reg.Ch2 == nil {
-		return false
+	if timeout <= 0 || signal.EventType.IsTerminal() {
+		return reg.sendSignal(context.TODO(), signal)
 	}
-	if signal.EventType.IsTerminal() {
-		if timeout <= 0 {
-			return reg.sendTerminalWithContext(context.TODO(), signal)
-		}
-		ctx, cancel := context.WithTimeout(context.TODO(), timeout)
-		defer cancel()
-		return reg.sendTerminalWithContext(ctx, signal)
-	}
-	if timeout <= 0 {
-		reg.Ch2 <- signal
-		return true
-	}
-
 	ctx, cancel := context.WithTimeout(context.TODO(), timeout)
 	defer cancel()
-
-	return SendPipelineSignalWithContext(ctx, reg, signal)
+	return reg.sendSignal(ctx, signal)
 }
 
 func SendPipelineSignalWithContext(ctx context.Context, reg *WaitRegister, signal PipelineSignal) bool {
-	if reg == nil || reg.Ch2 == nil {
-		return false
-	}
-	if ctx == nil {
-		ctx = context.TODO()
-	}
-	if signal.EventType.IsTerminal() {
-		return reg.sendTerminalWithContext(ctx, signal)
-	}
-	select {
-	case reg.Ch2 <- signal:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return reg.sendSignal(ctx, signal)
 }
 
 func TrySendPipelineSignal(reg *WaitRegister, signal PipelineSignal) bool {
-	if reg == nil || reg.Ch2 == nil {
-		return false
-	}
-	if signal.EventType.IsTerminal() {
-		return reg.trySendTerminal(signal)
-	}
-	select {
-	case reg.Ch2 <- signal:
-		return true
-	default:
-		return false
-	}
+	return reg.trySend(signal)
 }
 
 func WaitRegisterChannelState(reg *WaitRegister) (int, int) {

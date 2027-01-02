@@ -1071,3 +1071,33 @@ func TestSingleSlotSpoolWaitsForRelease(t *testing.T) {
 		require.False(t, sp.WaitForCapacity(t.Context()))
 	})
 }
+
+func TestCancelUnsentKeepsEarlierSlotAndReturnsPayload(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	sp := InitMyPipelineSpool(mp, 2)
+	defer sp.FinalizeAfterConsumersQuiesced()
+	src := batch.NewWithSize(0)
+	defer src.Clean(mp)
+	src.SetRowCount(1)
+	done, err := sp.SendBatch(t.Context(), 0, src, nil)
+	require.NoError(t, err)
+	require.False(t, done)
+	src.SetRowCount(2)
+	require.NoError(t, src.SetExtraBuf(mp, []byte("retry")))
+	for range 4 {
+		done, err = sp.SendBatch(t.Context(), 0, src, nil)
+		require.NoError(t, err)
+		require.False(t, done)
+		require.Empty(t, src.ExtraBuf())
+		require.NoError(t, sp.CancelUnsent(0, src))
+		require.Equal(t, []byte("retry"), src.ExtraBuf())
+		require.Len(t, sp.freeShardPool, 1)
+	}
+	got, err := sp.ReceiveBatch(0)
+	require.NoError(t, err)
+	require.Equal(t, 1, got.RowCount())
+	sp.ReleaseCurrent(0)
+	require.Len(t, sp.freeShardPool, 2)
+}
