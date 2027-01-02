@@ -1,0 +1,110 @@
+drop database if exists select_item_name_bound_twice;
+create database select_item_name_bound_twice;
+use select_item_name_bound_twice;
+create table w(id bigint primary key, k bigint);
+insert into w values (1, 5), (2, 1), (3, null);
+select a.id, (select count(*) from (select +id group by id with rollup having id = 1) q) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+3  ¦  0
+select a.id, (select count(*) from (select +id group by id with rollup having id is null) q) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1
+select a.id, (select count(*) from (select +(+id) group by id with rollup having id = 1 or id is null) q) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  1  𝄀
+3  ¦  1
+select a.id, (select count(*) from (select +id, +k group by id, k with rollup having id = 2 and k is null) q) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  0
+select a.id, (select count(*) from (select +id group by cube(id) having id = 1) q) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+3  ¦  0
+select a.id, (select count(*) from (select +id group by grouping sets ((id), ()) having id = 1) q) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+3  ¦  0
+select a.id, (with c as (select +id group by id having id = 2) select count(*) from c c1, c c2) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  0
+select a.id, (with c as (select -id as id order by id + 1 limit 1) select count(*) from c c1, c c2) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1
+select a.id, (with c as (select -id as id, 1 as z, 2 as z order by id + 1 limit 1) select count(*) from c c1, c c2) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1
+select a.id, (with c as (select id as id, -id as id from w b where b.id > a.id order by id + 1 limit 1) select count(*) from c c1, c c2) as n from w a order by a.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  0
+prepare p from 'select a.id, (select q.m from (select -k as k, b.id as m, 1 as z, 2 as z from (select id from w) b order by k * b.id, m limit 1) q) as n from w a order by a.id';
+execute p;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3  𝄀
+3  ¦  1
+execute p;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3  𝄀
+3  ¦  1
+deallocate prepare p;
+prepare p from 'select a.id, (select count(*) from (select +id group by id having id = 2) q) as n from w a order by a.id';
+execute p;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  0
+execute p;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  0
+deallocate prepare p;
+select +k, count(*) as n from w group by k with rollup having k > 1 or k is null order by k, n;
+➤ +k[-5,64,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  1  𝄀
+null  ¦  3  𝄀
+5  ¦  1
+select -k as x, count(*) as n from w group by k with rollup having x < -1 order by x;
+➤ x[-5,64,0]  ¦  n[-5,64,0]  𝄀
+-5  ¦  1
+create view v as select *, -id as x from w order by x + 1 limit 1;
+select * from v;
+➤ id[-5,64,0]  ¦  k[-5,64,0]  ¦  x[-5,64,0]  𝄀
+3  ¦  null  ¦  -3
+alter table w add column x bigint default 0;
+update w set x = id;
+select * from v;
+➤ id[-5,64,0]  ¦  k[-5,64,0]  ¦  x[-5,64,0]  𝄀
+3  ¦  null  ¦  -3
+prepare p from 'select id, -id as y from w order by y + 1 limit 1';
+execute p;
+➤ id[-5,64,0]  ¦  y[-5,64,0]  𝄀
+3  ¦  -3
+alter table w add column y bigint default 0;
+alter table w drop column y;
+execute p;
+➤ id[-5,64,0]  ¦  y[-5,64,0]  𝄀
+3  ¦  -3
+execute p;
+➤ id[-5,64,0]  ¦  y[-5,64,0]  𝄀
+3  ¦  -3
+deallocate prepare p;
+drop database select_item_name_bound_twice;

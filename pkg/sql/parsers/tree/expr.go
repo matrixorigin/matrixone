@@ -878,6 +878,10 @@ func (n *ExprList) Accept(v Visitor) (Expr, bool) {
 type ParenExpr struct {
 	exprImpl
 	Expr Expr
+
+	// SelectItem is set when the planner has put a select item here in place
+	// of its name. The names inside it are those of the select list.
+	SelectItem bool
 }
 
 func (node *ParenExpr) Format(ctx *FmtCtx) {

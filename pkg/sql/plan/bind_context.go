@@ -946,6 +946,17 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 
 	switch exprImpl := astExpr.(type) {
 	case *tree.ParenExpr:
+		if exprImpl.SelectItem && expandAlias != NoAlias && bc.trackAliasExpansion() {
+			// An earlier bind of this block, for another grouping set, CTE
+			// reference or EXECUTE, has expanded an alias here. Keep the item and
+			// do not look for aliases inside it: in SELECT +id ... HAVING id = 1,
+			// the id of +id would become +id again, an expression without an end.
+			item, itemErr := bc.qualifyColumnNames(exprImpl.Expr, NoAlias)
+			if itemErr != nil {
+				return nil, itemErr
+			}
+			return bc.wrapAliasExpansion(item, bc.projectedExprPosition(item)), nil
+		}
 		astExpr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
 
 	case *tree.OrExpr:
@@ -1184,7 +1195,7 @@ func (bc *BindContext) trackAliasExpansion() bool {
 }
 
 func (bc *BindContext) wrapAliasExpansion(expr tree.Expr, projectPos int32) tree.Expr {
-	wrapper := &tree.ParenExpr{Expr: expr}
+	wrapper := &tree.ParenExpr{Expr: expr, SelectItem: true}
 	if bc.aliasExpandedExprs == nil {
 		bc.aliasExpandedExprs = make(map[*tree.ParenExpr]int32)
 	}
