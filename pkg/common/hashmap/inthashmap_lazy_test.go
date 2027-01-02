@@ -94,6 +94,8 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 
 	t.Run("owner-change-adds-null-guard", func(t *testing.T) {
 		m := mpool.MustNewZero()
+		defer mpool.DeleteMPool(m)
+		defer func() { require.Zero(t, m.CurrNB()) }()
 		nonNullable, err := NewIntHashMap(false, m)
 		require.NoError(t, err)
 		defer nonNullable.Free()
@@ -102,12 +104,9 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 		defer nullable.Free()
 
 		nonNullVecs := newVectors(t, []types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
+		defer freeKeys(m, nonNullVecs)
 		nullVecs := newVectors(t, []types.Type{types.T_int64.ToType()}, true, UnitLimit, m)
-		defer func() {
-			for _, vec := range append(nonNullVecs, nullVecs...) {
-				vec.Free(m)
-			}
-		}()
+		defer freeKeys(m, nullVecs)
 
 		itr := nonNullable.NewIterator()
 		_, _, err = itr.Insert(0, UnitLimit, nonNullVecs)
