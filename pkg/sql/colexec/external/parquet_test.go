@@ -28,6 +28,7 @@ import (
 	"iter"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -207,11 +208,11 @@ func TestParquetDecimalScaleConversion(t *testing.T) {
 						vector.MustFixedColWithTypeCheck[types.Decimal64](vec))
 				case types.T_decimal128:
 					require.Equal(t, []types.Decimal128{
-						decimal128FromInt64(124), decimal128FromInt64(neg124), decimal128FromInt64(1235), {},
+						types.Decimal128FromInt64(124), types.Decimal128FromInt64(neg124), types.Decimal128FromInt64(1235), {},
 					}, vector.MustFixedColWithTypeCheck[types.Decimal128](vec))
 				case types.T_decimal256:
 					require.Equal(t, []types.Decimal256{
-						decimal256FromInt64(124), decimal256FromInt64(neg124), decimal256FromInt64(1235), {},
+						types.Decimal256FromInt64(124), types.Decimal256FromInt64(neg124), types.Decimal256FromInt64(1235), {},
 					}, vector.MustFixedColWithTypeCheck[types.Decimal256](vec))
 				}
 			})
@@ -1976,12 +1977,12 @@ func TestParquetCrossTypeHelperCoverage(t *testing.T) {
 	proc.Base.SessionInfo.TimeZone = time.UTC
 	require.Equal(t, time.UTC, parquetSessionLocation(proc))
 
-	dec256, err := parseStringToDecimal256("12.34", 10, 2)
+	dec256, err := parseDecimalString(types.ParseDecimal256, "12.34", 10, 2)
 	require.NoError(t, err)
 	wantDec256, err := types.ParseDecimal256("12.34", 10, 2)
 	require.NoError(t, err)
 	require.Equal(t, wantDec256, dec256)
-	_, err = parseStringToDecimal256("", 10, 2)
+	_, err = parseDecimalString(types.ParseDecimal256, "", 10, 2)
 	require.ErrorContains(t, err, "empty string")
 }
 
@@ -2499,58 +2500,75 @@ func TestParquet_Dictionary_Date_Time_Timestamp(t *testing.T) {
 	}
 }
 
-func TestParquet_Mappers_MoreIntsAndStringDict(t *testing.T) {
-	proc := testutil.NewProc(t)
-	// Non-dict small int mappings from INT32
-	for _, tc := range []struct {
-		name   string
-		dt     types.T
-		values []int32
-	}{
-		{name: "uint8", dt: types.T_uint8, values: []int32{0, 1, 128, 255}},
-		{name: "int8", dt: types.T_int8, values: []int32{-128, -1, 0, 127}},
-		{name: "uint16", dt: types.T_uint16, values: []int32{0, 1, 255, 65535}},
-		{name: "int16", dt: types.T_int16, values: []int32{-32768, -1, 255, 32767}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st := parquet.Int32Type
-			page := st.NewPage(0, len(tc.values), encoding.Int32Values(tc.values))
-			var buf bytes.Buffer
-			schema := parquet.NewSchema("x", parquet.Group{"c": parquet.Leaf(st)})
-			w := parquet.NewWriter(&buf, schema)
-			vals := make([]parquet.Value, page.NumRows())
-			_, _ = page.Values().ReadValues(vals)
-			_, err := w.WriteRows([]parquet.Row{parquet.MakeRow(vals)})
-			require.NoError(t, err)
-			require.NoError(t, w.Close())
-			f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-			require.NoError(t, err)
-			col := f.Root().Column("c")
+func TestParquetIntegerMappers(t *testing.T) {
+	checkParquetIntegers(t, types.T_int8, []int8{-128, -1, 0, 127})
+	checkParquetIntegers(t, types.T_uint8, []uint8{0, 1, 128, 255})
+	checkParquetIntegers(t, types.T_int16, []int16{-32768, -1, 255, 32767})
+	checkParquetIntegers(t, types.T_uint16, []uint16{0, 1, 255, 65535})
+	checkParquetIntegers(t, types.T_int32, []int32{math.MinInt32, 0, math.MaxInt32})
+	checkParquetIntegers(t, types.T_uint32, []uint32{0, math.MaxUint32})
+	checkParquetIntegers(t, types.T_int64, []int64{math.MinInt64, 0, math.MaxInt64})
+	checkParquetIntegers(t, types.T_uint64, []uint64{0, math.MaxUint64})
+}
 
-			vec := vector.NewVec(types.New(tc.dt, 0, 0))
-			var h ParquetHandler
-			mp := h.getMapper(col, plan.Type{Id: int32(tc.dt), NotNullable: true})
-			require.NotNil(t, mp, "mapper for %v", tc.dt)
-			require.NoError(t, mp.mapping(page, proc, vec))
-			require.Equal(t, len(tc.values), vec.Length())
-		})
-	}
-
-	// Dictionary-encoded string mapping
-	{
-		node := parquet.Encoded(parquet.Leaf(parquet.ByteArrayType), &parquet.RLEDictionary)
-		vals := []parquet.Value{parquet.ByteArrayValue([]byte("aa")), parquet.ByteArrayValue([]byte("bb")), parquet.ByteArrayValue([]byte("aa"))}
-		f2, page2 := writeDictAndGetPage(t, node, vals)
-		vec := vector.NewVec(types.New(types.T_varchar, 0, 0))
+func checkParquetIntegers[T types.Ints | types.UInts](t *testing.T, oid types.T, want []T) {
+	t.Helper()
+	t.Run(oid.String(), func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		defer mpool.DeleteMPool(proc.Mp())
+		defer proc.Free()
+		vec := vector.NewVec(oid.ToType())
+		defer vec.Free(proc.Mp())
 		var h ParquetHandler
-		mp := h.getMapper(f2.Root().Column("c"), plan.Type{Id: int32(types.T_varchar)})
-		require.NotNil(t, mp)
-		require.NoError(t, mp.mapping(page2, proc, vec))
-		require.Equal(t, 3, vec.Length())
-		require.Equal(t, "aa", vec.GetStringAt(0))
-		require.Equal(t, "bb", vec.GetStringAt(1))
-		require.Equal(t, "aa", vec.GetStringAt(2))
-	}
+		dt := plan.Type{Id: int32(oid), NotNullable: true}
+		check := func(node parquet.Node, rows []parquet.Row) {
+			t.Helper()
+			f, page := writeColumnAndGetPage(t, node, rows)
+			mp := h.getMapper(f.Root().Column("c"), dt)
+			require.NotNil(t, mp)
+			vec.SetLength(0)
+			require.NoError(t, mp.mapping(page, proc, vec))
+			require.Equal(t, want, vector.MustFixedColWithTypeCheck[T](vec))
+		}
+		rows := make([]parquet.Row, len(want))
+		for i, v := range want {
+			rows[i] = parquet.Row{parquet.ByteArrayValue([]byte(fmt.Sprint(v))).Level(0, 0, 0)}
+		}
+		check(parquet.String(), rows)
+		if oid.TypeLen() < 4 {
+			for i, v := range want {
+				rows[i] = parquet.Row{parquet.Int32Value(int32(v)).Level(0, 0, 0)}
+			}
+			check(parquet.Leaf(parquet.Int32Type), rows)
+		}
+		if oid.TypeLen() < 8 {
+			for _, v := range []int64{int64(want[0]) - 1, int64(want[len(want)-1]) + 1} {
+				f, page := writeColumnAndGetPage(t, parquet.Leaf(parquet.Int64Type), []parquet.Row{{parquet.Int64Value(v).Level(0, 0, 0)}})
+				mp := h.getMapper(f.Root().Column("c"), dt)
+				require.NotNil(t, mp)
+				require.Error(t, mp.mapping(page, proc, vec))
+			}
+		}
+	})
+}
+
+func TestParquetStringDictionary(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	node := parquet.Encoded(parquet.Leaf(parquet.ByteArrayType), &parquet.RLEDictionary)
+	vals := []parquet.Value{parquet.ByteArrayValue([]byte("aa")), parquet.ByteArrayValue([]byte("bb")), parquet.ByteArrayValue([]byte("aa"))}
+	f2, page2 := writeDictAndGetPage(t, node, vals)
+	vec := vector.NewVec(types.New(types.T_varchar, 0, 0))
+	defer vec.Free(proc.Mp())
+	var h ParquetHandler
+	mp := h.getMapper(f2.Root().Column("c"), plan.Type{Id: int32(types.T_varchar)})
+	require.NotNil(t, mp)
+	require.NoError(t, mp.mapping(page2, proc, vec))
+	require.Equal(t, 3, vec.Length())
+	require.Equal(t, "aa", vec.GetStringAt(0))
+	require.Equal(t, "bb", vec.GetStringAt(1))
+	require.Equal(t, "aa", vec.GetStringAt(2))
 }
 
 func TestParquet_Time_Timestamp_Datetime_Units(t *testing.T) {
@@ -2746,118 +2764,49 @@ func TestParquetTimestampToDatetimeUsesSessionTimeZone(t *testing.T) {
 	}
 }
 
-func TestParquet_Decimal_Mapping(t *testing.T) {
-	proc := testutil.NewProc(t)
-	// decimal64 from int32 non-dict
-	{
-		st := parquet.Int32Type
-		page := st.NewPage(0, 2, encoding.Int32Values([]int32{1, -2}))
-		var buf bytes.Buffer
-		schema := parquet.NewSchema("x", parquet.Group{"c": parquet.Leaf(st)})
-		w := parquet.NewWriter(&buf, schema)
-		vals := make([]parquet.Value, page.NumRows())
-		_, _ = page.Values().ReadValues(vals)
-		_, err := w.WriteRows([]parquet.Row{parquet.MakeRow(vals)})
-		require.NoError(t, err)
-		require.NoError(t, w.Close())
-		f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_decimal64, 0, 0))
-		var h ParquetHandler
-		mp := h.getMapper(f.Root().Column("c"), plan.Type{Id: int32(types.T_decimal64), NotNullable: true})
-		require.NotNil(t, mp)
-		require.NoError(t, mp.mapping(page, proc, vec))
-		got := vector.MustFixedColWithTypeCheck[types.Decimal64](vec)
-		require.Equal(t, int64(1), int64(got[0]))
-		require.Equal(t, int64(-2), int64(got[1]))
-	}
-	// decimal128 from int64 non-dict
-	{
-		st := parquet.Int64Type
-		page := st.NewPage(0, 2, encoding.Int64Values([]int64{5, -6}))
-		var buf bytes.Buffer
-		schema := parquet.NewSchema("x", parquet.Group{"c": parquet.Leaf(st)})
-		w := parquet.NewWriter(&buf, schema)
-		vals := make([]parquet.Value, page.NumRows())
-		_, _ = page.Values().ReadValues(vals)
-		_, err := w.WriteRows([]parquet.Row{parquet.MakeRow(vals)})
-		require.NoError(t, err)
-		require.NoError(t, w.Close())
-		f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-		require.NoError(t, err)
-		vec := vector.NewVec(types.New(types.T_decimal128, 0, 0))
-		var h ParquetHandler
-		mp := h.getMapper(f.Root().Column("c"), plan.Type{Id: int32(types.T_decimal128), NotNullable: true})
-		require.NotNil(t, mp)
-		require.NoError(t, mp.mapping(page, proc, vec))
-		got := vector.MustFixedColWithTypeCheck[types.Decimal128](vec)
-		require.Equal(t, uint64(5), got[0].B0_63)
-		require.Equal(t, uint64(0), got[0].B64_127)
-		require.Equal(t, uint64(^uint64(0)), got[1].B64_127) // sign extension for negative
-	}
-	// Note: decimal256 non-dictionary mapping is skipped because vector.New may not fully support it yet.
-}
-
-func TestParquet_Dictionary_Decimals(t *testing.T) {
-	proc := testutil.NewProc(t)
-	toDecimal64 := func(v int64) types.Decimal64 {
-		return types.Decimal64(v)
-	}
-
-	// DECIMAL64 dictionary
-	{
-		node := parquet.Encoded(parquet.Leaf(parquet.Int64Type), &parquet.RLEDictionary)
-		vals := []parquet.Value{
-			parquet.Int64Value(7), parquet.Int64Value(-3), parquet.Int64Value(7),
+func TestParquetDecimalMappers(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	var h ParquetHandler
+	for _, tc := range []struct {
+		node               parquet.Node
+		positive, negative parquet.Value
+	}{
+		{parquet.Leaf(parquet.Int32Type), parquet.Int32Value(11), parquet.Int32Value(-9)},
+		{parquet.Leaf(parquet.Int64Type), parquet.Int64Value(11), parquet.Int64Value(-9)},
+		{parquet.Decimal(2, 4, parquet.FixedLenByteArrayType(2)), parquet.FixedLenByteArrayValue([]byte{0, 11}), parquet.FixedLenByteArrayValue([]byte{0xff, 0xf7})},
+	} {
+		for _, dict := range []bool{false, true} {
+			node := tc.node
+			if dict {
+				node = parquet.Encoded(node, &parquet.RLEDictionary)
+			}
+			t.Run(fmt.Sprintf("%s/dict=%t", node.Type(), dict), func(t *testing.T) {
+				rows := []parquet.Row{{tc.positive.Level(0, 0, 0)}, {tc.negative.Level(0, 0, 0)}, {tc.positive.Level(0, 0, 0)}}
+				file, page := writeColumnAndGetPage(t, node, rows)
+				require.Equal(t, dict, page.Dictionary() != nil)
+				for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
+					dt := plan.Type{Id: int32(oid), NotNullable: true}
+					if node.Type().Kind() == parquet.FixedLenByteArray {
+						dt.Width, dt.Scale = 4, 2
+					}
+					vec := vector.NewVec(types.New(oid, dt.Width, dt.Scale))
+					defer vec.Free(proc.Mp())
+					mp := h.getMapper(file.Root().Column("c"), dt)
+					require.NotNil(t, mp)
+					require.NoError(t, mp.mapping(page, proc, vec))
+					switch oid {
+					case types.T_decimal64:
+						require.Equal(t, []types.Decimal64{11, math.MaxUint64 - 8, 11}, vector.MustFixedColWithTypeCheck[types.Decimal64](vec))
+					case types.T_decimal128:
+						require.Equal(t, []types.Decimal128{types.Decimal128FromInt64(11), types.Decimal128FromInt64(-9), types.Decimal128FromInt64(11)}, vector.MustFixedColWithTypeCheck[types.Decimal128](vec))
+					case types.T_decimal256:
+						require.Equal(t, []types.Decimal256{types.Decimal256FromInt64(11), types.Decimal256FromInt64(-9), types.Decimal256FromInt64(11)}, vector.MustFixedColWithTypeCheck[types.Decimal256](vec))
+					}
+				}
+			})
 		}
-		f, page := writeDictAndGetPage(t, node, vals)
-		vec := vector.NewVec(types.New(types.T_decimal64, 0, 0))
-		var h ParquetHandler
-		mp := h.getMapper(f.Root().Column("c"), plan.Type{Id: int32(types.T_decimal64), NotNullable: true})
-		require.NotNil(t, mp)
-		require.NoError(t, mp.mapping(page, proc, vec))
-		got := vector.MustFixedColWithTypeCheck[types.Decimal64](vec)
-		require.Equal(t, []types.Decimal64{toDecimal64(7), toDecimal64(-3), toDecimal64(7)}, got)
-	}
-
-	// DECIMAL128 dictionary
-	{
-		node := parquet.Encoded(parquet.Leaf(parquet.Int64Type), &parquet.RLEDictionary)
-		vals := []parquet.Value{
-			parquet.Int64Value(11), parquet.Int64Value(-9), parquet.Int64Value(11),
-		}
-		f, page := writeDictAndGetPage(t, node, vals)
-		vec := vector.NewVec(types.New(types.T_decimal128, 0, 0))
-		var h ParquetHandler
-		mp := h.getMapper(f.Root().Column("c"), plan.Type{Id: int32(types.T_decimal128), NotNullable: true})
-		require.NotNil(t, mp)
-		require.NoError(t, mp.mapping(page, proc, vec))
-		got := vector.MustFixedColWithTypeCheck[types.Decimal128](vec)
-		require.Equal(t, []types.Decimal128{
-			decimal128FromInt64(11),
-			decimal128FromInt64(-9),
-			decimal128FromInt64(11),
-		}, got)
-	}
-
-	// DECIMAL256 dictionary
-	{
-		node := parquet.Encoded(parquet.Leaf(parquet.Int64Type), &parquet.RLEDictionary)
-		vals := []parquet.Value{
-			parquet.Int64Value(13), parquet.Int64Value(-5), parquet.Int64Value(13),
-		}
-		f, page := writeDictAndGetPage(t, node, vals)
-		vec := vector.NewVec(types.New(types.T_decimal256, 0, 0))
-		var h ParquetHandler
-		mp := h.getMapper(f.Root().Column("c"), plan.Type{Id: int32(types.T_decimal256), NotNullable: true})
-		require.NotNil(t, mp)
-		require.NoError(t, mp.mapping(page, proc, vec))
-		got := vector.MustFixedColWithTypeCheck[types.Decimal256](vec)
-		require.Equal(t, []types.Decimal256{
-			decimal256FromInt64(13),
-			decimal256FromInt64(-5),
-			decimal256FromInt64(13),
-		}, got)
 	}
 }
 
@@ -3670,126 +3619,68 @@ func Test_parquet_copyDictPageToVec_indexError(t *testing.T) {
 	require.Error(t, err)
 }
 
-func Test_parquet_decimalBytes_Roundtrip_And_Overflow(t *testing.T) {
+func TestParquetDecimalPages(t *testing.T) {
+	testParquetDecimalPages(t, 8, func(v int64) types.Decimal64 { return types.Decimal64(v) }, 1<<63, math.MaxInt64)
+	testParquetDecimalPages(t, 16, types.Decimal128FromInt64,
+		types.Decimal128{B64_127: 1 << 63},
+		types.Decimal128{B64_127: math.MaxInt64, B0_63: math.MaxUint64})
+	testParquetDecimalPages(t, 32, types.Decimal256FromInt64,
+		types.Decimal256{B192_255: 1 << 63},
+		types.Decimal256{B192_255: math.MaxInt64, B128_191: math.MaxUint64, B64_127: math.MaxUint64, B0_63: math.MaxUint64})
+
 	ctx := context.Background()
-
-	// Roundtrip for 64/128/256 with small values
-	for _, v := range []int64{0, 1, -1, 1234567890, -987654321} {
-		// 64
-		b64, err := bigIntToTwosComplementBytes(ctx, big.NewInt(v), 8)
-		require.NoError(t, err)
-		d64, err := decimalBytesToDecimal64(ctx, b64)
-		require.NoError(t, err)
-		require.Equal(t, types.Decimal64(v), d64)
-
-		// 128
-		b128, err := bigIntToTwosComplementBytes(ctx, big.NewInt(v), 16)
-		require.NoError(t, err)
-		_, err = decimalBytesToDecimal128(ctx, b128)
-		require.NoError(t, err)
-
-		// 256
-		b256, err := bigIntToTwosComplementBytes(ctx, big.NewInt(v), 32)
-		require.NoError(t, err)
-		d256, err := decimalBytesToDecimal256(ctx, b256)
-		require.NoError(t, err)
-		_ = d256
-	}
-
-	// Positive not fit to size for bigIntToTwosComplementBytes
 	_, err := bigIntToTwosComplementBytes(ctx, new(big.Int).Lsh(big.NewInt(1), 64), 8)
 	require.Error(t, err)
-
-	// Negative out of range for size: -2^8 for size=1
-	_, err = bigIntToTwosComplementBytes(ctx, new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 8)), 1)
+	_, err = bigIntToTwosComplementBytes(ctx, big.NewInt(-256), 1)
 	require.Error(t, err)
 }
 
-func Test_parquet_decodeDecimal_AllBranches(t *testing.T) {
+func testParquetDecimalPages[T parquetDecimal](t *testing.T, width int, fromInt func(int64) T, minValue, maxValue T) {
+	t.Helper()
 	ctx := context.Background()
-	// decimal64 from int32/int64
-	vals64, err := decodeDecimal64Values(ctx, parquet.Int32, encoding.Int32Values([]int32{1, -2}))
-	require.NoError(t, err)
-	require.Len(t, vals64, 2)
-	require.Equal(t, int64(1), int64(vals64[0]))
-	require.Equal(t, int64(-2), int64(vals64[1]))
-	vals64, err = decodeDecimal64Values(ctx, parquet.Int64, encoding.Int64Values([]int64{3, -4}))
-	require.NoError(t, err)
-	require.Len(t, vals64, 2)
-	require.Equal(t, int64(3), int64(vals64[0]))
-	require.Equal(t, int64(-4), int64(vals64[1]))
-	// bytearray empty offsets -> nil
-	vals64, err = decodeDecimal64Values(ctx, parquet.ByteArray, encoding.ByteArrayValues(nil, nil))
-	require.NoError(t, err)
-	require.Nil(t, vals64)
-	// bytearray with two values 1 and -2
-	ba := []byte{0x01, 0xFE} // 0x01 -> 1, 0xFE -> -2 in 1-byte two's complement
-	vals64, err = decodeDecimal64Values(ctx, parquet.ByteArray, encoding.ByteArrayValues(ba, []uint32{0, 1, 2}))
-	require.NoError(t, err)
-	require.Len(t, vals64, 2)
-	require.Equal(t, int64(1), int64(vals64[0]))
-	require.Equal(t, int64(-2), int64(vals64[1]))
-	// fixed len incorrect size
-	_, err = decodeDecimal64Values(ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues([]byte{0, 1, 2}, 2))
-	require.Error(t, err)
-
-	// decimal128 branches
-	_, err = decodeDecimal128Values(ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues([]byte{0, 0, 0, 1}, 0))
-	require.Error(t, err)
-	_, err = decodeDecimal128Values(ctx, parquet.Boolean, encoding.BooleanValues([]byte{1}))
-	require.Error(t, err)
-	// decimal128 success from bytearray and fixed-len
-	{
-		b1, _ := bigIntToTwosComplementBytes(ctx, big.NewInt(1), 16)
-		bm1, _ := bigIntToTwosComplementBytes(ctx, big.NewInt(-1), 16)
-		buf := append([]byte{}, b1...)
-		buf = append(buf, bm1...)
-		vals128, err := decodeDecimal128Values(ctx, parquet.ByteArray, encoding.ByteArrayValues(buf, []uint32{0, 16, 32}))
+	check := func(kind parquet.Kind, data encoding.Values, want ...T) {
+		t.Helper()
+		got, err := decodeDecimalValues[T](ctx, kind, data)
 		require.NoError(t, err)
-		require.Equal(t, 2, len(vals128))
-		// fixed-len
-		vals128, err = decodeDecimal128Values(ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues(buf, 16))
-		require.NoError(t, err)
-		require.Equal(t, 2, len(vals128))
+		require.Equal(t, want, got)
 	}
-
-	// decimal256 branches
-	_, err = decodeDecimal256Values(ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues([]byte{0, 0, 0, 1}, 0))
-	require.Error(t, err)
-	_, err = decodeDecimal256Values(ctx, parquet.Boolean, encoding.BooleanValues([]byte{1}))
-	require.Error(t, err)
-	// decimal256 success from bytearray and fixed-len
-	{
-		b1, _ := bigIntToTwosComplementBytes(ctx, big.NewInt(1), 32)
-		bm1, _ := bigIntToTwosComplementBytes(ctx, big.NewInt(-1), 32)
-		buf := append([]byte{}, b1...)
-		buf = append(buf, bm1...)
-		vals256, err := decodeDecimal256Values(ctx, parquet.ByteArray, encoding.ByteArrayValues(buf, []uint32{0, 32, 64}))
+	check(parquet.Int32, encoding.Int32Values([]int32{math.MinInt32, math.MaxInt32}), fromInt(math.MinInt32), fromInt(math.MaxInt32))
+	check(parquet.Int64, encoding.Int64Values([]int64{math.MinInt64, math.MaxInt64}), fromInt(math.MinInt64), fromInt(math.MaxInt64))
+	check(parquet.ByteArray, encoding.ByteArrayValues(nil, nil))
+	// Sliced pages can have a nonzero first offset. Empty values decode as zero.
+	check(parquet.ByteArray, encoding.ByteArrayValues([]byte{1, 0x80, 0, 0x80, 0xff, 0x7f}, []uint32{1, 1, 2, 4, 6}), fromInt(0), fromInt(-128), fromInt(128), fromInt(-129))
+	for _, v := range []int64{0, 1, -1, 1234567890, -987654321} {
+		b, err := bigIntToTwosComplementBytes(ctx, big.NewInt(v), width)
 		require.NoError(t, err)
-		require.Equal(t, 2, len(vals256))
-		vals256, err = decodeDecimal256Values(ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues(buf, 32))
-		require.NoError(t, err)
-		require.Equal(t, 2, len(vals256))
+		check(parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues(b, width), fromInt(v))
 	}
-
-	// decimal128/256 from int32/int64 success
-	vals128, err := decodeDecimal128Values(ctx, parquet.Int32, encoding.Int32Values([]int32{1, -1}))
-	require.NoError(t, err)
-	require.Len(t, vals128, 2)
-	vals128, err = decodeDecimal128Values(ctx, parquet.Int64, encoding.Int64Values([]int64{2, -2}))
-	require.NoError(t, err)
-	require.Len(t, vals128, 2)
-	vals256, err := decodeDecimal256Values(ctx, parquet.Int32, encoding.Int32Values([]int32{1, -1}))
-	require.NoError(t, err)
-	require.Len(t, vals256, 2)
-	vals256, err = decodeDecimal256Values(ctx, parquet.Int64, encoding.Int64Values([]int64{2, -2}))
-	require.NoError(t, err)
-	require.Len(t, vals256, 2)
-}
-
-func Test_parquet_decimal256FromInt64(t *testing.T) {
-	d := decimal256FromInt64(-1)
-	require.Equal(t, uint64(^uint64(0)), d.B64_127)
+	minBytes := make([]byte, width)
+	minBytes[0] = 0x80
+	maxBytes := bytes.Repeat([]byte{0xff}, width)
+	maxBytes[0] = 0x7f
+	check(parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues(append(minBytes, maxBytes...), width), minValue, maxValue)
+	for _, tc := range []struct {
+		raw  []byte
+		pad  byte
+		want T
+	}{{minBytes, 0xff, minValue}, {maxBytes, 0, maxValue}} {
+		extended := append([]byte{tc.pad, tc.pad}, tc.raw...)
+		check(parquet.ByteArray, encoding.ByteArrayValues(extended, []uint32{0, uint32(len(extended))}), tc.want)
+		extended[1] ^= 0xff
+		_, err := decodeDecimalValues[T](ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues(extended[1:], width+1))
+		require.ErrorContains(t, err, "overflow")
+	}
+	for _, offsets := range [][]uint32{{0, 1, 0}, {0, 2}, {0, math.MaxUint32}} {
+		got, err := decodeDecimalValues[T](ctx, parquet.ByteArray, encoding.ByteArrayValues([]byte{1}, offsets))
+		require.Error(t, err)
+		require.Nil(t, got)
+	}
+	for _, size := range []int{0, 2} {
+		_, err := decodeDecimalValues[T](ctx, parquet.FixedLenByteArray, encoding.FixedLenByteArrayValues([]byte{1, 2, 3}, size))
+		require.Error(t, err)
+	}
+	_, err := decodeDecimalValues[T](ctx, parquet.Boolean, encoding.BooleanValues([]byte{1}))
+	require.Error(t, err)
 }
 
 func Test_prepareNullCheck_simplePaths(t *testing.T) {
@@ -3957,7 +3848,9 @@ func TestParquetS3ReadAmplificationRepro(t *testing.T) {
 }
 
 func Test_copyPageToVecMap_NullsHandled(t *testing.T) {
-	proc := testutil.NewProc(t)
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
 	// Create an optional int32 column with one null via writer to get real levels
 	var buf bytes.Buffer
 	schema := parquet.NewSchema("x", parquet.Group{"c": parquet.Optional(parquet.Leaf(parquet.Int32Type))})
@@ -3972,16 +3865,29 @@ func Test_copyPageToVecMap_NullsHandled(t *testing.T) {
 	f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
 	col := f.Root().Column("c")
-	page, err := col.Pages().ReadPage()
+	pages := col.Pages()
+	defer pages.Close()
+	page, err := pages.ReadPage()
 	require.NoError(t, err)
 
 	vec := vector.NewVec(types.New(types.T_int32, 0, 0))
+	defer vec.Free(proc.Mp())
 	var h ParquetHandler
 	mp := h.getMapper(col, plan.Type{Id: int32(types.T_int32) /* nullable */})
 	require.NotNil(t, mp)
 	require.NoError(t, mp.mapping(page, proc, vec))
 	require.Equal(t, 2, vec.Length())
-	// null index 1
+	// A broken second page must not append partial rows or shift the NULL bitmap.
+	for _, data := range [][]int32{nil, {1, 2}} {
+		require.Error(t, copyPageToVec(mp, page, proc, vec, data))
+		require.Error(t, copyDictPageToVec(mp, page, proc, vec, 3, data, func(idx int32) int32 { return idx }))
+		require.Equal(t, 2, vec.Length())
+	}
+	require.NoError(t, mp.mapping(page, proc, vec))
+	require.Equal(t, 4, vec.Length())
+	require.Equal(t, int32(42), vector.MustFixedColWithTypeCheck[int32](vec)[2])
+	require.False(t, vec.GetNulls().Contains(2))
+	require.True(t, vec.GetNulls().Contains(3))
 	require.True(t, vec.GetNulls().Contains(1))
 	got := vector.MustFixedColWithTypeCheck[int32](vec)[:2]
 	require.Equal(t, int32(42), got[0])
@@ -4458,4 +4364,25 @@ func TestParquet_getParquetExpectedColCnt(t *testing.T) {
 		},
 	}
 	require.Equal(t, 2, getParquetExpectedColCnt(param2))
+}
+
+func TestParquetPageCapacity(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	v := vector.NewVec(types.T_int64.ToType())
+	defer v.Free(proc.Mp())
+	require.NoError(t, v.PreExtend(1024, proc.Mp()))
+	capacity := v.Capacity()
+	data := make([]int64, capacity/2)
+	page := parquet.Int64Type.NewPage(0, len(data), encoding.Int64Values(data))
+	for i := 1; i <= 2; i++ {
+		data[0] = int64(i)
+		require.NoError(t, copyPageToVec(&columnMapper{}, page, proc, v, data))
+	}
+	require.Equal(t, 2*len(data), v.Length())
+	require.Equal(t, capacity, v.Capacity())
+	result := vector.MustFixedColWithTypeCheck[int64](v)
+	require.Equal(t, int64(1), result[0])
+	require.Equal(t, int64(2), result[len(data)])
 }

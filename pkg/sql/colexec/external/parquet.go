@@ -843,209 +843,15 @@ func (*ParquetHandler) getMapper(sc *parquet.Column, dt plan.Type) *columnMapper
 			}
 			return nil
 		}
-	case types.T_uint8:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint8(0), func(v parquet.Value) (uint8, error) {
-					val, err := parquetValueToRoundedUint64InRange(proc.Ctx, st, v, 255, "TINYINT UNSIGNED")
-					if err != nil {
-						return 0, err
-					}
-					return uint8(val), nil
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (uint8, error) {
-						intVal, err := strconv.ParseUint(util.UnsafeBytesToString(data), 10, 8)
-						if err != nil {
-							return 0, err
-						}
-						return uint8(intVal), nil
-					},
-					uint8(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint8(0), func(v parquet.Value) (uint8, error) {
-				val, err := parquetValueToUint64(proc.Ctx, st, v)
-				if err != nil {
-					return 0, err
-				}
-				if val > 255 {
-					return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows TINYINT UNSIGNED", val)
-				}
-				return uint8(val), nil
-			})
-		}
 	case types.T_int8:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int8(0), func(v parquet.Value) (int8, error) {
-					val, err := parquetValueToRoundedInt64InRange(proc.Ctx, st, v, -128, 127, "TINYINT")
-					if err != nil {
-						return 0, err
-					}
-					return int8(val), nil
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (int8, error) {
-						intVal, err := strconv.ParseInt(util.UnsafeBytesToString(data), 10, 8)
-						if err != nil {
-							return 0, err
-						}
-						return int8(intVal), nil
-					},
-					int8(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int8(0), func(v parquet.Value) (int8, error) {
-				val, err := parquetValueToInt64(proc.Ctx, st, v)
-				if err != nil {
-					return 0, err
-				}
-				if val < -128 || val > 127 {
-					return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows TINYINT", val)
-				}
-				return int8(val), nil
-			})
-		}
-	case types.T_uint16:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint16(0), func(v parquet.Value) (uint16, error) {
-					val, err := parquetValueToRoundedUint64InRange(proc.Ctx, st, v, 65535, "SMALLINT UNSIGNED")
-					if err != nil {
-						return 0, err
-					}
-					return uint16(val), nil
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (uint16, error) {
-						intVal, err := strconv.ParseUint(util.UnsafeBytesToString(data), 10, 16)
-						if err != nil {
-							return 0, err
-						}
-						return uint16(intVal), nil
-					},
-					uint16(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint16(0), func(v parquet.Value) (uint16, error) {
-				val, err := parquetValueToUint64(proc.Ctx, st, v)
-				if err != nil {
-					return 0, err
-				}
-				if val > 65535 {
-					return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows SMALLINT UNSIGNED", val)
-				}
-				return uint16(val), nil
-			})
-		}
+		setSignedMapper[int8](mp, st, "TINYINT")
+	case types.T_uint8:
+		setUnsignedMapper[uint8](mp, st, "TINYINT UNSIGNED")
 	case types.T_int16:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int16(0), func(v parquet.Value) (int16, error) {
-					val, err := parquetValueToRoundedInt64InRange(proc.Ctx, st, v, -32768, 32767, "SMALLINT")
-					if err != nil {
-						return 0, err
-					}
-					return int16(val), nil
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (int16, error) {
-						intVal, err := strconv.ParseInt(util.UnsafeBytesToString(data), 10, 16)
-						if err != nil {
-							return 0, err
-						}
-						return int16(intVal), nil
-					},
-					int16(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int16(0), func(v parquet.Value) (int16, error) {
-				val, err := parquetValueToInt64(proc.Ctx, st, v)
-				if err != nil {
-					return 0, err
-				}
-				if val < -32768 || val > 32767 {
-					return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows SMALLINT", val)
-				}
-				return int16(val), nil
-			})
-		}
+		setSignedMapper[int16](mp, st, "SMALLINT")
+	case types.T_uint16:
+		setUnsignedMapper[uint16](mp, st, "SMALLINT UNSIGNED")
 	case types.T_int32:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int32(0), func(v parquet.Value) (int32, error) {
-					val, err := parquetValueToRoundedInt64InRange(proc.Ctx, st, v, -2147483648, 2147483647, "INT")
-					if err != nil {
-						return 0, err
-					}
-					return int32(val), nil
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (int32, error) {
-						intVal, err := strconv.ParseInt(util.UnsafeBytesToString(data), 10, 32)
-						if err != nil {
-							return 0, err
-						}
-						return int32(intVal), nil
-					},
-					int32(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
 		if st.Kind() == parquet.Int32 && isPlainOrSignedIntegerLogical(st) {
 			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
 				data := page.Data()
@@ -1061,125 +867,13 @@ func (*ParquetHandler) getMapper(sc *parquet.Column, dt plan.Type) *columnMapper
 			}
 			break
 		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int32(0), func(v parquet.Value) (int32, error) {
-				val, err := parquetValueToInt64(proc.Ctx, st, v)
-				if err != nil {
-					return 0, err
-				}
-				if val < -2147483648 || val > 2147483647 {
-					return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows INT", val)
-				}
-				return int32(val), nil
-			})
-		}
-	case types.T_int64:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int64(0), func(v parquet.Value) (int64, error) {
-					return parquetValueToRoundedInt64(proc.Ctx, st, v)
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (int64, error) {
-						intVal, err := strconv.ParseInt(util.UnsafeBytesToString(data), 10, 64)
-						if err != nil {
-							return 0, err
-						}
-						return intVal, nil
-					},
-					int64(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, int64(0), func(v parquet.Value) (int64, error) {
-				return parquetValueToInt64(proc.Ctx, st, v)
-			})
-		}
+		setSignedMapper[int32](mp, st, "INT")
 	case types.T_uint32:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint32(0), func(v parquet.Value) (uint32, error) {
-					val, err := parquetValueToRoundedUint64InRange(proc.Ctx, st, v, 4294967295, "INT UNSIGNED")
-					if err != nil {
-						return 0, err
-					}
-					return uint32(val), nil
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (uint32, error) {
-						intVal, err := strconv.ParseUint(util.UnsafeBytesToString(data), 10, 32)
-						if err != nil {
-							return 0, err
-						}
-						return uint32(intVal), nil
-					},
-					uint32(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint32(0), func(v parquet.Value) (uint32, error) {
-				val, err := parquetValueToUint64(proc.Ctx, st, v)
-				if err != nil {
-					return 0, err
-				}
-				if val > 4294967295 {
-					return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows INT UNSIGNED", val)
-				}
-				return uint32(val), nil
-			})
-		}
+		setUnsignedMapper[uint32](mp, st, "INT UNSIGNED")
+	case types.T_int64:
+		setSignedMapper[int64](mp, st, "BIGINT")
 	case types.T_uint64:
-		if isParquetRoundedIntegerSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint64(0), func(v parquet.Value) (uint64, error) {
-					return parquetValueToRoundedUint64(proc.Ctx, st, v)
-				})
-			}
-			break
-		}
-		if st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (uint64, error) {
-						intVal, err := strconv.ParseUint(util.UnsafeBytesToString(data), 10, 64)
-						if err != nil {
-							return 0, err
-						}
-						return intVal, nil
-					},
-					uint64(0),
-				)
-			}
-			break
-		}
-		if !isParquetIntegerSource(st, true) {
-			break
-		}
-		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, uint64(0), func(v parquet.Value) (uint64, error) {
-				return parquetValueToUint64(proc.Ctx, st, v)
-			})
-		}
+		setUnsignedMapper[uint64](mp, st, "BIGINT UNSIGNED")
 	case types.T_bit:
 		if (st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray) && !isDecimalLogicalType(st.LogicalType()) {
 			bitWidth := parquetBitWidth(dt)
@@ -1769,174 +1463,11 @@ func (*ParquetHandler) getMapper(sc *parquet.Column, dt plan.Type) *columnMapper
 			return nil
 		}
 	case types.T_decimal64:
-		lt := st.LogicalType()
-		precision := int32(dt.Width)
-		scale := int32(dt.Scale)
-		if (st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray) && !isDecimalLogicalType(lt) {
-			// STRING to DECIMAL64
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (types.Decimal64, error) {
-						decVal, err := parseStringToDecimal64(util.UnsafeBytesToString(data), precision, scale)
-						if err != nil {
-							return 0, err
-						}
-						return decVal, nil
-					},
-					types.Decimal64(0),
-				)
-			}
-		} else if canUseRawDecimalMapping(st, precision, scale) {
-			// Binary DECIMAL
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				kind := st.Kind()
-				data := page.Data()
-				dict := page.Dictionary()
-				if dict == nil {
-					values, err := decodeDecimal64Values(proc.Ctx, kind, data)
-					if err != nil {
-						return err
-					}
-					return copyPageToVec(mp, page, proc, vec, values)
-				}
-
-				dictValues, err := decodeDecimal64Values(proc.Ctx, kind, dict.Page().Data())
-				if err != nil {
-					return err
-				}
-				indexes := data.Int32()
-				return copyDictPageToVec(mp, page, proc, vec, len(dictValues), indexes, func(idx int32) types.Decimal64 {
-					return dictValues[int(idx)]
-				})
-			}
-		} else if isDecimalLogicalType(lt) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Decimal64(0), func(v parquet.Value) (types.Decimal64, error) {
-					return parquetDecimalValueToDecimal64(proc.Ctx, st, v, precision, scale)
-				})
-			}
-		} else if isParquetDecimalCastSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Decimal64(0), func(v parquet.Value) (types.Decimal64, error) {
-					val, err := parquetValueToDecimalString(proc.Ctx, st, v)
-					if err != nil {
-						return 0, err
-					}
-					return parseStringToDecimal64(val, precision, scale)
-				})
-			}
-		}
+		setDecimalMapper(mp, st, dt, types.ParseDecimal64, parquetDecimalValueToDecimal64)
 	case types.T_decimal128:
-		lt := st.LogicalType()
-		precision := int32(dt.Width)
-		scale := int32(dt.Scale)
-		if (st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray) && !isDecimalLogicalType(lt) {
-			// STRING to DECIMAL128 conversion (no DECIMAL LogicalType means it's stored as string)
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (types.Decimal128, error) {
-						decVal, err := parseStringToDecimal128(util.UnsafeBytesToString(data), precision, scale)
-						if err != nil {
-							return types.Decimal128{}, err
-						}
-						return decVal, nil
-					},
-					types.Decimal128{},
-				)
-			}
-		} else if canUseRawDecimalMapping(st, precision, scale) {
-			// Binary DECIMAL (INT32/INT64/FixedLenByteArray/ByteArray with DECIMAL LogicalType)
-			// PyArrow stores DECIMAL as FixedLenByteArray with DECIMAL LogicalType (big-endian two's complement)
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				kind := st.Kind()
-				data := page.Data()
-				dict := page.Dictionary()
-				if dict == nil {
-					values, err := decodeDecimal128Values(proc.Ctx, kind, data)
-					if err != nil {
-						return err
-					}
-					return copyPageToVec(mp, page, proc, vec, values)
-				}
-
-				dictValues, err := decodeDecimal128Values(proc.Ctx, kind, dict.Page().Data())
-				if err != nil {
-					return err
-				}
-				indexes := data.Int32()
-				return copyDictPageToVec(mp, page, proc, vec, len(dictValues), indexes, func(idx int32) types.Decimal128 {
-					return dictValues[int(idx)]
-				})
-			}
-		} else if isDecimalLogicalType(lt) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Decimal128{}, func(v parquet.Value) (types.Decimal128, error) {
-					return parquetDecimalValueToDecimal128(proc.Ctx, st, v, precision, scale)
-				})
-			}
-		} else if isParquetDecimalCastSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Decimal128{}, func(v parquet.Value) (types.Decimal128, error) {
-					val, err := parquetValueToDecimalString(proc.Ctx, st, v)
-					if err != nil {
-						return types.Decimal128{}, err
-					}
-					return parseStringToDecimal128(val, precision, scale)
-				})
-			}
-		}
+		setDecimalMapper(mp, st, dt, types.ParseDecimal128, parquetDecimalValueToDecimal128)
 	case types.T_decimal256:
-		lt := st.LogicalType()
-		precision := int32(dt.Width)
-		scale := int32(dt.Scale)
-		if (st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray) && !isDecimalLogicalType(lt) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processStringToFixed(proc.Ctx, mp, page, proc, vec,
-					func(data []byte) (types.Decimal256, error) {
-						return parseStringToDecimal256(util.UnsafeBytesToString(data), precision, scale)
-					},
-					types.Decimal256{},
-				)
-			}
-		} else if canUseRawDecimalMapping(st, precision, scale) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				kind := st.Kind()
-				data := page.Data()
-				dict := page.Dictionary()
-				if dict == nil {
-					values, err := decodeDecimal256Values(proc.Ctx, kind, data)
-					if err != nil {
-						return err
-					}
-					return copyPageToVec(mp, page, proc, vec, values)
-				}
-
-				dictValues, err := decodeDecimal256Values(proc.Ctx, kind, dict.Page().Data())
-				if err != nil {
-					return err
-				}
-				indexes := data.Int32()
-				return copyDictPageToVec(mp, page, proc, vec, len(dictValues), indexes, func(idx int32) types.Decimal256 {
-					return dictValues[int(idx)]
-				})
-			}
-		} else if isDecimalLogicalType(lt) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Decimal256{}, func(v parquet.Value) (types.Decimal256, error) {
-					return parquetDecimalValueToDecimal256(proc.Ctx, st, v, precision, scale)
-				})
-			}
-		} else if isParquetDecimalCastSource(st) {
-			mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-				return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Decimal256{}, func(v parquet.Value) (types.Decimal256, error) {
-					val, err := parquetValueToDecimalString(proc.Ctx, st, v)
-					if err != nil {
-						return types.Decimal256{}, err
-					}
-					return parseStringToDecimal256(val, precision, scale)
-				})
-			}
-		}
+		setDecimalMapper(mp, st, dt, types.ParseDecimal256, parquetDecimalValueToDecimal256)
 	case types.T_json:
 		if isParquetValueJsonConvertibleSource(st) &&
 			(st.Kind() != parquet.ByteArray && st.Kind() != parquet.FixedLenByteArray || isDecimalLogicalType(st.LogicalType())) {
@@ -2274,7 +1805,7 @@ func processStringToFixedWithTrim[T any](
 	// ========== Phase 2: Extend vector (only after validation passes) ==========
 
 	length := vec.Length()
-	if err := vec.PreExtend(numRows+length, proc.Mp()); err != nil {
+	if err := vec.PreExtend(numRows, proc.Mp()); err != nil {
 		return err
 	}
 	vec.SetLength(numRows + length)
@@ -2351,7 +1882,7 @@ func processStringToJson(
 		}
 	}
 
-	if err := vec.PreExtend(vec.Length()+numRows, proc.Mp()); err != nil {
+	if err := vec.PreExtend(numRows, proc.Mp()); err != nil {
 		return err
 	}
 	for i := 0; i < numRows; i++ {
@@ -2423,7 +1954,7 @@ func processStringToArray[T types.ArrayElement](
 		}
 	}
 
-	if err := vec.PreExtend(vec.Length()+numRows, proc.Mp()); err != nil {
+	if err := vec.PreExtend(numRows, proc.Mp()); err != nil {
 		return err
 	}
 	for i := 0; i < numRows; i++ {
@@ -2521,7 +2052,7 @@ func processParquetListToArray[T types.ArrayElement](
 	if values[0].RepetitionLevel() != 0 {
 		return moerr.NewInvalidInputf(ctx, "malformed parquet list page: first repetition level is %d", values[0].RepetitionLevel())
 	}
-	if err := vec.PreExtend(vec.Length()+numRows, proc.Mp()); err != nil {
+	if err := vec.PreExtend(numRows, proc.Mp()); err != nil {
 		return err
 	}
 
@@ -2613,7 +2144,7 @@ func processParquetValuesToFixed[T any](
 	if err != nil {
 		return err
 	}
-	if err := vec.PreExtend(vec.Length()+len(values), proc.Mp()); err != nil {
+	if err := vec.PreExtend(len(values), proc.Mp()); err != nil {
 		return err
 	}
 	for i, v := range values {
@@ -2649,7 +2180,7 @@ func processParquetValuesToBytes(
 	if err != nil {
 		return err
 	}
-	if err := vec.PreExtend(vec.Length()+len(values), proc.Mp()); err != nil {
+	if err := vec.PreExtend(len(values), proc.Mp()); err != nil {
 		return err
 	}
 	for i, v := range values {
@@ -2685,7 +2216,7 @@ func processParquetValuesToJson(
 	if err != nil {
 		return err
 	}
-	if err := vec.PreExtend(vec.Length()+len(values), proc.Mp()); err != nil {
+	if err := vec.PreExtend(len(values), proc.Mp()); err != nil {
 		return err
 	}
 	for i, v := range values {
@@ -2784,26 +2315,51 @@ func isParquetRoundedIntegerSource(st parquet.Type) bool {
 	}
 }
 
-func parquetValueToRoundedInt64InRange(ctx context.Context, st parquet.Type, v parquet.Value, minVal, maxVal int64, target string) (int64, error) {
-	val, err := parquetValueToRoundedInt64(ctx, st, v)
-	if err != nil {
-		return 0, err
-	}
-	if val < minVal || val > maxVal {
-		return 0, moerr.NewInvalidInputf(ctx, "parquet value %d overflows %s", val, target)
-	}
-	return val, nil
+func setSignedMapper[T types.Ints](mp *columnMapper, st parquet.Type, target string) {
+	setIntegerMapper[T](mp, st, target, strconv.ParseInt, parquetIntegerType(st).asInt64, parquetValueToRoundedInt64)
 }
 
-func parquetValueToRoundedUint64InRange(ctx context.Context, st parquet.Type, v parquet.Value, maxVal uint64, target string) (uint64, error) {
-	val, err := parquetValueToRoundedUint64(ctx, st, v)
-	if err != nil {
-		return 0, err
+func setUnsignedMapper[T types.UInts](mp *columnMapper, st parquet.Type, target string) {
+	setIntegerMapper[T](mp, st, target, strconv.ParseUint, parquetIntegerType(st).asUint64, parquetValueToRoundedUint64)
+}
+
+func setIntegerMapper[T types.Ints | types.UInts, W int64 | uint64](
+	mp *columnMapper, st parquet.Type, target string,
+	parse func(string, int, int) (W, error),
+	convert func(context.Context, parquet.Value) (W, error),
+	round func(context.Context, parquet.Type, parquet.Value) (W, error),
+) {
+	// Physical byte arrays with DECIMAL annotations must be rounded, not parsed as text.
+	switch {
+	case isParquetRoundedIntegerSource(st):
+		convert = func(ctx context.Context, v parquet.Value) (W, error) { return round(ctx, st, v) }
+	case st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray:
+		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			return processStringToFixed(proc.Ctx, mp, page, proc, vec, func(data []byte) (T, error) {
+				v, err := parse(util.UnsafeBytesToString(data), 10, int(util.UnsafeSizeOf[T]())*8)
+				if err != nil {
+					return 0, err
+				}
+				return T(v), nil
+			}, T(0))
+		}
+		return
+	case !isParquetIntegerSource(st, true):
+		return
 	}
-	if val > maxVal {
-		return 0, moerr.NewInvalidInputf(ctx, "parquet value %d overflows %s", val, target)
+	mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+		return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, T(0), func(v parquet.Value) (T, error) {
+			value, err := convert(proc.Ctx, v)
+			if err != nil {
+				return 0, err
+			}
+			// T and W have the same signedness, so a lossless narrowing round-trips.
+			if W(T(value)) != value {
+				return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows %s", value, target)
+			}
+			return T(value), nil
+		})
 	}
-	return val, nil
 }
 
 func isParquetDecimalCastSource(st parquet.Type) bool {
@@ -3170,20 +2726,35 @@ func parquetValueToByteJson(ctx context.Context, st parquet.Type, v parquet.Valu
 	return types.ParseStringToByteJson(val)
 }
 
+// LogicalType can allocate. Resolve integer metadata once per column.
+type parquetIntegerSource struct {
+	kind     parquet.Kind
+	unsigned bool
+}
+
+func parquetIntegerType(st parquet.Type) parquetIntegerSource {
+	lt := st.LogicalType()
+	return parquetIntegerSource{kind: st.Kind(), unsigned: lt != nil && lt.Integer != nil && !lt.Integer.IsSigned}
+}
+
 func parquetValueToInt64(ctx context.Context, st parquet.Type, v parquet.Value) (int64, error) {
-	switch st.Kind() {
+	return parquetIntegerType(st).asInt64(ctx, v)
+}
+
+func (src parquetIntegerSource) asInt64(ctx context.Context, v parquet.Value) (int64, error) {
+	switch src.kind {
 	case parquet.Boolean:
 		if v.Boolean() {
 			return 1, nil
 		}
 		return 0, nil
 	case parquet.Int32:
-		if lt := st.LogicalType(); lt != nil && lt.Integer != nil && !lt.Integer.IsSigned {
+		if src.unsigned {
 			return int64(v.Uint32()), nil
 		}
 		return int64(v.Int32()), nil
 	case parquet.Int64:
-		if lt := st.LogicalType(); lt != nil && lt.Integer != nil && !lt.Integer.IsSigned {
+		if src.unsigned {
 			val := v.Uint64()
 			if val > uint64(math.MaxInt64) {
 				return 0, moerr.NewInvalidInputf(ctx, "parquet value %d overflows BIGINT", val)
@@ -3192,19 +2763,23 @@ func parquetValueToInt64(ctx context.Context, st parquet.Type, v parquet.Value) 
 		}
 		return v.Int64(), nil
 	default:
-		return 0, moerr.NewInvalidInputf(ctx, "cannot convert parquet %s to integer", st.Kind())
+		return 0, moerr.NewInvalidInputf(ctx, "cannot convert parquet %s to integer", src.kind)
 	}
 }
 
 func parquetValueToUint64(ctx context.Context, st parquet.Type, v parquet.Value) (uint64, error) {
-	switch st.Kind() {
+	return parquetIntegerType(st).asUint64(ctx, v)
+}
+
+func (src parquetIntegerSource) asUint64(ctx context.Context, v parquet.Value) (uint64, error) {
+	switch src.kind {
 	case parquet.Boolean:
 		if v.Boolean() {
 			return 1, nil
 		}
 		return 0, nil
 	case parquet.Int32:
-		if lt := st.LogicalType(); lt != nil && lt.Integer != nil && !lt.Integer.IsSigned {
+		if src.unsigned {
 			return uint64(v.Uint32()), nil
 		}
 		val := v.Int32()
@@ -3213,7 +2788,7 @@ func parquetValueToUint64(ctx context.Context, st parquet.Type, v parquet.Value)
 		}
 		return uint64(val), nil
 	case parquet.Int64:
-		if lt := st.LogicalType(); lt != nil && lt.Integer != nil && !lt.Integer.IsSigned {
+		if src.unsigned {
 			return v.Uint64(), nil
 		}
 		val := v.Int64()
@@ -3222,7 +2797,7 @@ func parquetValueToUint64(ctx context.Context, st parquet.Type, v parquet.Value)
 		}
 		return uint64(val), nil
 	default:
-		return 0, moerr.NewInvalidInputf(ctx, "cannot convert parquet %s to unsigned integer", st.Kind())
+		return 0, moerr.NewInvalidInputf(ctx, "cannot convert parquet %s to unsigned integer", src.kind)
 	}
 }
 
@@ -3414,11 +2989,11 @@ func parquetLocalTimestampMicrosToTimestamp(micros int64, loc *time.Location) ty
 func parquetValueToDecimal256(ctx context.Context, st parquet.Type, v parquet.Value) (types.Decimal256, error) {
 	switch st.Kind() {
 	case parquet.Int32:
-		return decimal256FromInt64(int64(v.Int32())), nil
+		return types.Decimal256FromInt64(int64(v.Int32())), nil
 	case parquet.Int64:
-		return decimal256FromInt64(v.Int64()), nil
+		return types.Decimal256FromInt64(v.Int64()), nil
 	case parquet.ByteArray, parquet.FixedLenByteArray:
-		return decimalBytesToDecimal256(ctx, v.ByteArray())
+		return decodeDecimalBytes[types.Decimal256](ctx, v.ByteArray())
 	default:
 		return types.Decimal256{}, moerr.NewInvalidInputf(ctx, "unsupported parquet physical type %s for decimal", st.Kind())
 	}
@@ -3469,37 +3044,38 @@ func (ld *strLoader) loadAt(i int32) []byte {
 }
 
 func copyPageToVec[T any](mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector, data []T) error {
+	if (!mp.srcNull || page.NumNulls() == 0) && int64(len(data)) == page.NumRows() {
+		return vector.AppendFixedList(vec, data, nil, proc.Mp())
+	}
 	return copyPageToVecMap(mp, page, proc, vec, data, func(v T) T { return v })
 }
 
 func copyPageToVecMap[T, U any](mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector, data []T, itee func(t T) U) error {
-	n := int(page.NumRows())
-
-	// Only skip NULL check if source doesn't allow null OR page has no nulls
-	noNulls := !mp.srcNull || page.NumNulls() == 0
-
-	// Fail early: if page has NULLs and destination doesn't allow them
-	if !noNulls && !mp.dstNull {
-		return moerr.NewConstraintViolationf(proc.Ctx,
-			"cannot load NULL value into NOT NULL column")
-	}
-
-	length := vec.Length()
-	err := vec.PreExtend(n+length, proc.Mp())
+	nc, err := prepareNullCheck(proc.Ctx, mp, page)
 	if err != nil {
 		return err
 	}
-	vec.SetLength(n + length)
-	ret := vector.MustFixedColWithTypeCheck[U](vec)
-	levels := page.DefinitionLevels()
+	if int64(len(data)) != nc.actualNonNulls {
+		return moerr.NewInvalidInputf(proc.Ctx, "malformed page: got %d values for %d non-null rows", len(data), nc.actualNonNulls)
+	}
+	n := int(page.NumRows())
+	if n == 0 {
+		return nil
+	}
+	length := vec.Length()
+	if err := vec.PreExtend(n, proc.Mp()); err != nil {
+		return err
+	}
+	vec.SetLength(length + n)
+	dst := vector.MustFixedColWithTypeCheck[U](vec)[length:]
 	j := 0
-	for i := 0; i < n; i++ {
-		if !noNulls && levels[i] != mp.maxDefinitionLevel {
-			nulls.Add(vec.GetNulls(), uint64(i+length))
-		} else {
-			ret[i+length] = itee(data[j])
-			j++
+	for i := range dst {
+		if nc.isNull(i) {
+			nulls.Add(vec.GetNulls(), uint64(length+i))
+			continue
 		}
+		dst[i] = itee(data[j])
+		j++
 	}
 	return nil
 }
@@ -3530,163 +3106,170 @@ var (
 	minInt256Big = new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 255))
 )
 
-func decodeDecimal64Values(ctx context.Context, kind parquet.Kind, data encoding.Values) ([]types.Decimal64, error) {
-	switch kind {
-	case parquet.Int32:
-		src := data.Int32()
-		dst := make([]types.Decimal64, len(src))
-		for i, v := range src {
-			dst[i] = types.Decimal64(int64(v))
+type parquetDecimal interface {
+	types.Decimal64 | types.Decimal128 | types.Decimal256
+}
+
+func setDecimalMapper[T parquetDecimal](
+	mp *columnMapper, st parquet.Type, dt plan.Type,
+	parse func(string, int32, int32) (T, error),
+	rescale func(context.Context, parquet.Type, parquet.Value, int32, int32) (T, error),
+) {
+	var zero T
+	precision, scale := dt.Width, dt.Scale
+	decimal := isDecimalLogicalType(st.LogicalType())
+	switch {
+	case !decimal && (st.Kind() == parquet.ByteArray || st.Kind() == parquet.FixedLenByteArray):
+		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			return processStringToFixed(proc.Ctx, mp, page, proc, vec, func(data []byte) (T, error) {
+				return parseDecimalString(parse, util.UnsafeBytesToString(data), precision, scale)
+			}, zero)
 		}
-		return dst, nil
-	case parquet.Int64:
-		src := data.Int64()
-		dst := make([]types.Decimal64, len(src))
-		for i, v := range src {
-			dst[i] = types.Decimal64(v)
-		}
-		return dst, nil
-	case parquet.ByteArray:
-		buf, offsets := data.ByteArray()
-		if len(offsets) == 0 {
-			return nil, nil
-		}
-		dst := make([]types.Decimal64, len(offsets)-1)
-		for i := 0; i < len(dst); i++ {
-			dec, err := decimalBytesToDecimal64(ctx, buf[offsets[i]:offsets[i+1]])
-			if err != nil {
-				return nil, err
+	case canUseRawDecimalMapping(st, precision, scale):
+		kind := st.Kind()
+		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			dict := page.Dictionary()
+			source := page
+			if dict != nil {
+				source = dict.Page()
 			}
-			dst[i] = dec
-		}
-		return dst, nil
-	case parquet.FixedLenByteArray:
-		buf, size := data.FixedLenByteArray()
-		if size <= 0 {
-			return nil, moerr.NewInvalidInputf(ctx, "invalid fixed length %d for decimal64", size)
-		}
-		if len(buf)%size != 0 {
-			return nil, moerr.NewInvalidInputf(ctx, "malformed fixed-len decimal64 data")
-		}
-		count := len(buf) / size
-		dst := make([]types.Decimal64, count)
-		for i := 0; i < count; i++ {
-			dec, err := decimalBytesToDecimal64(ctx, buf[i*size:(i+1)*size])
+			values, err := decodeDecimalValues[T](proc.Ctx, kind, source.Data())
 			if err != nil {
-				return nil, err
+				return err
 			}
-			dst[i] = dec
+			if dict == nil {
+				return copyPageToVec(mp, page, proc, vec, values)
+			}
+			data := page.Data()
+			return copyDictPageToVec(mp, page, proc, vec, len(values), data.Int32(), func(idx int32) T { return values[idx] })
 		}
-		return dst, nil
-	default:
-		return nil, moerr.NewInvalidInputf(ctx, "unsupported parquet physical type %s for decimal64", kind)
+	case decimal || isParquetDecimalCastSource(st):
+		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, zero, func(v parquet.Value) (T, error) {
+				if decimal {
+					return rescale(proc.Ctx, st, v, precision, scale)
+				}
+				val, err := parquetValueToDecimalString(proc.Ctx, st, v)
+				if err != nil {
+					return zero, err
+				}
+				return parseDecimalString(parse, val, precision, scale)
+			})
+		}
 	}
 }
 
-func decodeDecimal128Values(ctx context.Context, kind parquet.Kind, data encoding.Values) ([]types.Decimal128, error) {
+func parseDecimalString[T parquetDecimal](parse func(string, int32, int32) (T, error), s string, precision, scale int32) (T, error) {
+	if s == "" {
+		var zero T
+		return zero, moerr.NewInvalidInputNoCtx("empty string cannot be converted to DECIMAL")
+	}
+	// The decimal parsers expect a lowercase exponent and no leading plus.
+	return parse(strings.TrimPrefix(strings.ReplaceAll(s, "E", "e"), "+"), precision, scale)
+}
+
+func decodeDecimalIntegers[T parquetDecimal, I int32 | int64](src []I) []T {
+	dst := make([]T, len(src))
+	switch out := any(dst).(type) {
+	case []types.Decimal64:
+		for i, v := range src {
+			out[i] = types.Decimal64(v)
+		}
+	case []types.Decimal128:
+		for i, v := range src {
+			out[i] = types.Decimal128FromInt64(int64(v))
+		}
+	case []types.Decimal256:
+		for i, v := range src {
+			out[i] = types.Decimal256FromInt64(int64(v))
+		}
+	}
+	return dst
+}
+
+func decodeDecimalValues[T parquetDecimal](ctx context.Context, kind parquet.Kind, data encoding.Values) ([]T, error) {
+	bits := util.UnsafeSizeOf[T]() * 8
 	switch kind {
 	case parquet.Int32:
-		src := data.Int32()
-		dst := make([]types.Decimal128, len(src))
-		for i, v := range src {
-			dst[i] = decimal128FromInt64(int64(v))
-		}
-		return dst, nil
+		return decodeDecimalIntegers[T](data.Int32()), nil
 	case parquet.Int64:
-		src := data.Int64()
-		dst := make([]types.Decimal128, len(src))
-		for i, v := range src {
-			dst[i] = decimal128FromInt64(v)
-		}
-		return dst, nil
+		return decodeDecimalIntegers[T](data.Int64()), nil
 	case parquet.ByteArray:
 		buf, offsets := data.ByteArray()
 		if len(offsets) == 0 {
 			return nil, nil
 		}
-		dst := make([]types.Decimal128, len(offsets)-1)
-		for i := 0; i < len(dst); i++ {
-			dec, err := decimalBytesToDecimal128(ctx, buf[offsets[i]:offsets[i+1]])
+		dst := make([]T, len(offsets)-1)
+		for i := range dst {
+			start, end := offsets[i], offsets[i+1]
+			if start > end || uint64(end) > uint64(len(buf)) {
+				return nil, moerr.NewInvalidInputf(ctx, "invalid decimal%d byte range [%d,%d) in %d bytes", bits, start, end, len(buf))
+			}
+			v, err := decodeDecimalBytes[T](ctx, buf[start:end])
 			if err != nil {
 				return nil, err
 			}
-			dst[i] = dec
+			dst[i] = v
 		}
 		return dst, nil
 	case parquet.FixedLenByteArray:
 		buf, size := data.FixedLenByteArray()
 		if size <= 0 {
-			return nil, moerr.NewInvalidInputf(ctx, "invalid fixed length %d for decimal128", size)
+			return nil, moerr.NewInvalidInputf(ctx, "invalid fixed length %d for decimal%d", size, bits)
 		}
 		if len(buf)%size != 0 {
-			return nil, moerr.NewInvalidInputf(ctx, "malformed fixed-len decimal128 data")
+			return nil, moerr.NewInvalidInputf(ctx, "malformed fixed-len decimal%d data", bits)
 		}
-		count := len(buf) / size
-		dst := make([]types.Decimal128, count)
-		for i := 0; i < count; i++ {
-			dec, err := decimalBytesToDecimal128(ctx, buf[i*size:(i+1)*size])
+		dst := make([]T, len(buf)/size)
+		for i := range dst {
+			v, err := decodeDecimalBytes[T](ctx, buf[i*size:(i+1)*size])
 			if err != nil {
 				return nil, err
 			}
-			dst[i] = dec
+			dst[i] = v
 		}
 		return dst, nil
 	default:
-		return nil, moerr.NewInvalidInputf(ctx, "unsupported parquet physical type %s for decimal128", kind)
+		return nil, moerr.NewInvalidInputf(ctx, "unsupported parquet physical type %s for decimal%d", kind, bits)
 	}
 }
 
-func decodeDecimal256Values(ctx context.Context, kind parquet.Kind, data encoding.Values) ([]types.Decimal256, error) {
-	switch kind {
-	case parquet.Int32:
-		src := data.Int32()
-		dst := make([]types.Decimal256, len(src))
-		for i, v := range src {
-			dst[i] = decimal256FromInt64(int64(v))
+// Parquet stores signed decimals in big-endian two's complement. A prefix
+// can be discarded only if it repeats the sign of the remaining value.
+func decodeDecimalBytes[T parquetDecimal](ctx context.Context, src []byte) (T, error) {
+	var out T
+	width := int(util.UnsafeSizeOf[T]())
+	b := src
+	for len(b) > width {
+		if !(b[0] == 0 && b[1] < 0x80 || b[0] == 0xff && b[1] >= 0x80) {
+			return out, moerr.NewInvalidInputf(ctx, "decimal%d overflow for value %x", width*8, src)
 		}
-		return dst, nil
-	case parquet.Int64:
-		src := data.Int64()
-		dst := make([]types.Decimal256, len(src))
-		for i, v := range src {
-			dst[i] = decimal256FromInt64(v)
-		}
-		return dst, nil
-	case parquet.ByteArray:
-		buf, offsets := data.ByteArray()
-		if len(offsets) == 0 {
-			return nil, nil
-		}
-		dst := make([]types.Decimal256, len(offsets)-1)
-		for i := 0; i < len(dst); i++ {
-			dec, err := decimalBytesToDecimal256(ctx, buf[offsets[i]:offsets[i+1]])
-			if err != nil {
-				return nil, err
-			}
-			dst[i] = dec
-		}
-		return dst, nil
-	case parquet.FixedLenByteArray:
-		buf, size := data.FixedLenByteArray()
-		if size <= 0 {
-			return nil, moerr.NewInvalidInputf(ctx, "invalid fixed length %d for decimal256", size)
-		}
-		if len(buf)%size != 0 {
-			return nil, moerr.NewInvalidInputf(ctx, "malformed fixed-len decimal256 data")
-		}
-		count := len(buf) / size
-		dst := make([]types.Decimal256, count)
-		for i := 0; i < count; i++ {
-			dec, err := decimalBytesToDecimal256(ctx, buf[i*size:(i+1)*size])
-			if err != nil {
-				return nil, err
-			}
-			dst[i] = dec
-		}
-		return dst, nil
-	default:
-		return nil, moerr.NewInvalidInputf(ctx, "unsupported parquet physical type %s for decimal256", kind)
+		b = b[1:]
 	}
+	if len(b) < width {
+		var padded [types.Decimal256Size]byte
+		start := width - len(b)
+		if len(b) > 0 && b[0] >= 0x80 {
+			for i := range start {
+				padded[i] = 0xff
+			}
+		}
+		copy(padded[start:], b)
+		b = padded[:width]
+	}
+	switch d := any(&out).(type) {
+	case *types.Decimal64:
+		*d = types.Decimal64(binary.BigEndian.Uint64(b))
+	case *types.Decimal128:
+		d.B64_127 = binary.BigEndian.Uint64(b)
+		d.B0_63 = binary.BigEndian.Uint64(b[8:])
+	case *types.Decimal256:
+		d.B192_255 = binary.BigEndian.Uint64(b)
+		d.B128_191 = binary.BigEndian.Uint64(b[8:])
+		d.B64_127 = binary.BigEndian.Uint64(b[16:])
+		d.B0_63 = binary.BigEndian.Uint64(b[24:])
+	}
+	return out, nil
 }
 
 func isDecimalLogicalType(lt *format.LogicalType) bool {
@@ -3706,79 +3289,6 @@ func parquetDecimalScale(st parquet.Type) int32 {
 		return lt.Decimal.Scale
 	}
 	return 0
-}
-
-func decimalBytesToDecimal64(ctx context.Context, b []byte) (types.Decimal64, error) {
-	if len(b) == 0 {
-		return 0, nil
-	}
-	bi := decimalBytesToBigInt(b)
-	if bi.Cmp(minInt64Big) < 0 || bi.Cmp(maxInt64Big) > 0 {
-		return 0, moerr.NewInvalidInputf(ctx, "decimal64 overflow for value %x", b)
-	}
-	return types.Decimal64(bi.Int64()), nil
-}
-
-func decimalBytesToDecimal128(ctx context.Context, b []byte) (types.Decimal128, error) {
-	if len(b) == 0 {
-		return types.Decimal128{}, nil
-	}
-	bi := decimalBytesToBigInt(b)
-	if bi.Cmp(minInt128Big) < 0 || bi.Cmp(maxInt128Big) > 0 {
-		return types.Decimal128{}, moerr.NewInvalidInputf(ctx, "decimal128 overflow for value %x", b)
-	}
-	buf, err := bigIntToTwosComplementBytes(ctx, bi, 16)
-	if err != nil {
-		return types.Decimal128{}, err
-	}
-	return types.Decimal128{
-		B0_63:   binary.BigEndian.Uint64(buf[8:]),
-		B64_127: binary.BigEndian.Uint64(buf[:8]),
-	}, nil
-}
-
-func decimalBytesToDecimal256(ctx context.Context, b []byte) (types.Decimal256, error) {
-	if len(b) == 0 {
-		return types.Decimal256{}, nil
-	}
-	bi := decimalBytesToBigInt(b)
-	if bi.Cmp(minInt256Big) < 0 || bi.Cmp(maxInt256Big) > 0 {
-		return types.Decimal256{}, moerr.NewInvalidInputf(ctx, "decimal256 overflow for value %x", b)
-	}
-	buf, err := bigIntToTwosComplementBytes(ctx, bi, 32)
-	if err != nil {
-		return types.Decimal256{}, err
-	}
-	return types.Decimal256{
-		B0_63:    binary.BigEndian.Uint64(buf[24:]),
-		B64_127:  binary.BigEndian.Uint64(buf[16:24]),
-		B128_191: binary.BigEndian.Uint64(buf[8:16]),
-		B192_255: binary.BigEndian.Uint64(buf[:8]),
-	}, nil
-}
-
-func decimal128FromInt64(v int64) types.Decimal128 {
-	var hi uint64
-	if v < 0 {
-		hi = ^uint64(0)
-	}
-	return types.Decimal128{
-		B0_63:   uint64(v),
-		B64_127: hi,
-	}
-}
-
-func decimal256FromInt64(v int64) types.Decimal256 {
-	var hi uint64
-	if v < 0 {
-		hi = ^uint64(0)
-	}
-	return types.Decimal256{
-		B0_63:    uint64(v),
-		B64_127:  hi,
-		B128_191: hi,
-		B192_255: hi,
-	}
 }
 
 func decimalBytesToBigInt(b []byte) *big.Int {
@@ -4094,81 +3604,6 @@ func (r *fsReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 		r.param.addParquetProfile(process.ParquetProfileStats{BytesRead: int64(n)})
 	}
 	return n, nil
-}
-
-// parseStringToDecimal64 converts a string to DECIMAL64 with given precision and scale.
-// It supports:
-// - Normal decimal numbers: "123.45"
-// - Scientific notation: "1.23e10", "1E5", "1.23E10" (both lowercase e and uppercase E)
-// - Negative numbers: "-123.45"
-// - Positive sign: "+123.45"
-// - Leading zeros: "0123.45"
-// The string should already be trimmed of whitespace.
-func parseStringToDecimal64(s string, precision, scale int32) (types.Decimal64, error) {
-	if s == "" {
-		return 0, moerr.NewInvalidInputNoCtx("empty string cannot be converted to DECIMAL")
-	}
-
-	// Normalize the string to be more user-friendly:
-	// 1. Convert uppercase E to lowercase e (for scientific notation)
-	// 2. Remove leading positive sign (ParseDecimal64 doesn't support it)
-	s = normalizeDecimalString(s)
-
-	// Use existing ParseDecimal64 which handles:
-	// - Scientific notation (lowercase e only)
-	// - Normal decimals
-	// - Precision and scale validation
-	result, err := types.ParseDecimal64(s, precision, scale)
-	if err != nil {
-		return 0, err
-	}
-
-	return result, nil
-}
-
-// normalizeDecimalString normalizes a decimal string to match ParseDecimal expectations.
-// This allows us to support more user-friendly formats (like uppercase E and positive sign)
-// while using the existing ParseDecimal functions.
-func normalizeDecimalString(s string) string {
-	// Convert uppercase E to lowercase e (for scientific notation like "1E5" → "1e5")
-	// This makes us compatible with PostgreSQL, MySQL, SQL Server, Oracle
-	s = strings.ReplaceAll(s, "E", "e")
-
-	// Remove leading positive sign ("+123.45" → "123.45")
-	// ParseDecimal doesn't support it, but all major databases do
-	if len(s) > 0 && s[0] == '+' {
-		s = s[1:]
-	}
-
-	return s
-}
-
-// parseStringToDecimal128 converts a string to DECIMAL128 with given precision and scale.
-// It supports the same formats as parseStringToDecimal64.
-func parseStringToDecimal128(s string, precision, scale int32) (types.Decimal128, error) {
-	if s == "" {
-		return types.Decimal128{}, moerr.NewInvalidInputNoCtx("empty string cannot be converted to DECIMAL")
-	}
-
-	// Normalize the string (same as DECIMAL64)
-	s = normalizeDecimalString(s)
-
-	// Use existing ParseDecimal128
-	result, err := types.ParseDecimal128(s, precision, scale)
-	if err != nil {
-		return types.Decimal128{}, err
-	}
-
-	return result, nil
-}
-
-// parseStringToDecimal256 converts a string to DECIMAL256 with given precision and scale.
-func parseStringToDecimal256(s string, precision, scale int32) (types.Decimal256, error) {
-	if s == "" {
-		return types.Decimal256{}, moerr.NewInvalidInputNoCtx("empty string cannot be converted to DECIMAL")
-	}
-	s = normalizeDecimalString(s)
-	return types.ParseDecimal256(s, precision, scale)
 }
 
 // getParquetExpectedColCnt calculates the expected column count for parquet loading.
