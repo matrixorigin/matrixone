@@ -511,9 +511,21 @@ func TestConvertTzOffsetBounds(t *testing.T) {
 	}
 }
 
-func TestConvSemantics(t *testing.T) {
+func newConvTestProcess(t *testing.T) *process.Process {
+	t.Helper()
 	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	mp := proc.Mp()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	})
+	return proc
+}
+
+func TestConvSemantics(t *testing.T) {
+	proc := newConvTestProcess(t)
 	base := func(n int64) FunctionTestInput { return constValue(types.T_int64, n) }
 	for _, tc := range []struct {
 		name     string
@@ -552,8 +564,7 @@ func TestConvSemantics(t *testing.T) {
 }
 
 func TestConvFixedInputs(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newConvTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("+08:00", 8*60*60)
 	ts, err := types.ParseTimestamp(time.UTC, "2023-12-31 20:00:00", 0)
 	require.NoError(t, err)
@@ -582,8 +593,7 @@ func TestConvFixedInputs(t *testing.T) {
 }
 
 func TestConvSelection(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newConvTestProcess(t)
 	inputs := []FunctionTestInput{
 		inputColumn(types.T_varchar, []string{"", "bad", "  ", "1", "255"}, 3),
 		constValue(types.T_int64, int64(10)), constValue(types.T_int64, int64(16)),
