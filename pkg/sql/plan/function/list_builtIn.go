@@ -1294,8 +1294,11 @@ var supportedStringBuiltIns = []FuncNew{
 			if len(inputs) != 3 {
 				return newCheckResultWithFailure(failedFunctionParametersWrong)
 			}
-			// First parameter can be any type (string or numeric)
-			// Second and third parameters must be int64, but NULL constants arrive as ANY
+			n := inputs[0]
+			if !n.IsNumeric() && !n.Oid.IsMySQLString() && !n.Oid.IsDateRelate() && n.Oid != types.T_bool && n.Oid != types.T_any {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			// NULL constants arrive as ANY.
 			if (inputs[1].Oid != types.T_int64 && inputs[1].Oid != types.T_any) ||
 				(inputs[2].Oid != types.T_int64 && inputs[2].Oid != types.T_any) {
 				return newCheckResultWithFailure(failedFunctionParametersWrong)

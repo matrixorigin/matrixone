@@ -351,4 +351,10 @@ select conv('+FFFFFFFFFFFFFFFF', 16, 10) as plus_prefixed_hex_uint64_max;
 select conv('+', 10, 16) as sign_only_invalid;
 -- expected: MO returns error on sign-only invalid input
 
+-- Typed constants and nullable columns must use the same conversion.
+select conv(cast(15.5 as decimal(4,1)), 10, 16) as d, conv(true, 10, 16) as b, conv(date '2024-05-06', 10, 16) as dt;
+create table conv_typed(id int, d decimal(22,2), b boolean, dt date, ts datetime, tm time);
+insert into conv_typed values (1, 15.5, true, '2024-05-06', '2024-05-06 12:34:56', '12:34:56'), (2, null, null, null, null, null), (3, -17.9, false, '2025-01-01', '2025-01-01 00:00:00', '-12:30:00');
+select id, conv(d, 10, -16) as d, conv(b, 10, 16) as b, conv(dt, 10, 16) as dt, conv(ts, 10, 16) as ts, conv(tm, 10, -16) as tm from conv_typed order by id;
+
 drop database conv_func;
