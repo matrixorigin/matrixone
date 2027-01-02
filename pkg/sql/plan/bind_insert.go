@@ -2066,11 +2066,16 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
+	fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
+	if err != nil {
+		return 0, err
+	}
 	var warningOrdinal *plan.Expr
 	singleInput := builder.odkuSourceAtMostOne(lastNodeID)
-	if onDupAction == plan.Node_IGNORE && !singleInput && (!isFakePK || firstUniqueIdxPos >= 0 || len(tableDef.EnforcedChecks()) > 0) {
-		// Number the complete input before CHECK and duplicate probes. Keep the
-		// ordinal in the same row image as the physical key columns.
+	if onDupAction == plan.Node_IGNORE && !singleInput &&
+		(!isFakePK || firstUniqueIdxPos >= 0 || fkEnabled || len(tableDef.EnforcedChecks()) > 0) {
+		// Number the input before any constraint can drop a row. Even an FK
+		// alone can compete with assignment warnings for the retained prefix.
 		project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
 		window, seq, e := builder.numberDMLRows(bindCtx, lastNodeID)
 		if e != nil {
@@ -2097,21 +2102,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
 	}
-	if onDupAction == plan.Node_FAIL || onDupAction == plan.Node_IGNORE {
-		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
+	if fkEnabled && (onDupAction == plan.Node_FAIL || onDupAction == plan.Node_IGNORE) {
+		lastNodeID, selectTag, err = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag,
+			colName2Idx, onDupAction, warningOrdinal)
 		if err != nil {
 			return 0, err
 		}
-		if fkEnabled {
-			lastNodeID, selectTag, err = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag,
-				colName2Idx, onDupAction, warningOrdinal)
-			if err != nil {
-				return 0, err
-			}
-			selectNode = builder.qry.Nodes[lastNodeID]
-			if warningOrdinal != nil {
-				warningOrdinal.GetCol().RelPos = selectTag
-			}
+		selectNode = builder.qry.Nodes[lastNodeID]
+		if warningOrdinal != nil {
+			warningOrdinal.GetCol().RelPos = selectTag
 		}
 	}
 	if onDupAction == plan.Node_FAIL && (len(irregularIndexes) > 0 || builder.returningRequested) {
@@ -2924,19 +2923,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, admission)
 
-		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
-		// so the main plan, the irregular-index maintenance, and the row-scoped
-		// child→parent foreign-key check can all read it.
-		//
-		// The FK check runs over this final image (the statement's own rows), not a
-		// whole-table DetectSql, so it never false-positives on unrelated orphan rows
-		// (e.g. inserted earlier under FOREIGN_KEY_CHECKS=0) and its cost does not
-		// scale with table size. It is deferred to finishIndexMaintenance
-		// (post-createQuery) like the plain-INSERT FK check.
-		odkuNeedFkCheck, err := builder.modernInsertFkCheckEnabled(tableDef)
-		if err != nil {
-			return 0, err
-		}
 		// ON DUPLICATE KEY UPDATE enforces child->parent FKs in the data flow with the
 		// same per-FK MARK-join check as INSERT, over this final merged image. Each FK is
 		// asserted independently (its parent exists OR one of that FK's own columns is
@@ -2946,7 +2932,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// Unlike plain INSERT this does NOT re-project to a fresh tag: ODKU's downstream
 		// MULTI_UPDATE reads both the merged image (finalProjTag) and the delete columns
 		// (delColName2Idx) from this subtree, which a re-project would hide.
-		if onDupAction == plan.Node_UPDATE && odkuNeedFkCheck {
+		if onDupAction == plan.Node_UPDATE && fkEnabled {
 			var oks []*plan.Expr
 			if lastNodeID, oks, err = builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, finalProjTag,
 				func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] }); err != nil {
