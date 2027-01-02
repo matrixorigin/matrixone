@@ -243,6 +243,7 @@ func inferViewColumns(
 			previous = stored.CompilerContext.GetContext()
 		}
 		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
+		binding = function.WithPersistedJSONDecimalBinding(binding, hasStoredDefinition && !stored.exactJSONDecimal)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -438,8 +439,10 @@ func genViewTableDef(
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
 	radixMagnitude := true
+	exactJSONDecimal := true
 	if stored, ok := ctx.(*viewRegenerationContext); ok {
 		radixMagnitude = stored.radixMagnitude
+		exactJSONDecimal = stored.exactJSONDecimal
 	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
@@ -505,6 +508,7 @@ func genViewTableDef(
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
 		RadixMagnitude:          radixMagnitude,
+		ExactJSONDecimal:        exactJSONDecimal,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written
@@ -3140,7 +3144,8 @@ func bindLegacyChecks(
 	tableDef *plan.TableDef,
 	sqlMode string,
 ) ([]*plan.CheckDef, bool, error) {
-	binding := function.WithPersistedRadixBinding(ctx.GetContext(), true)
+	binding := function.WithPersistedJSONDecimalBinding(
+		function.WithPersistedRadixBinding(ctx.GetContext(), true), true)
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -4676,7 +4681,15 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 							}
 							defaultDef = &copy
 						}
-						defaultValue, err = buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetContext()), defaultDef, colType, ctx.GetProcess(), allColDefs, crc32CopyColumn(replay, colName))
+						source := crc32CopyColumn(replay, colName)
+						bindCtx := ddlExpressionContext(ctx, ctx.GetContext())
+						defaultValue, err = replayPreservedJSONDecimalDefault(bindCtx, replay, source, defaultDef, colType, ctx.GetProcess())
+						if err == nil && defaultValue == nil {
+							defaultValue, err = buildDefaultExprWithColumns(bindCtx, defaultDef, colType, ctx.GetProcess(), allColDefs, source)
+							if err == nil && source != nil {
+								err = preserveRetainedJSONDecimalCasts(ctx.GetContext(), source.GetDefault().GetExpr(), defaultValue.GetExpr())
+							}
+						}
 					}
 				}
 				if err != nil && isEnumPlanType(&colType) && moerr.IsMoErrCode(err, moerr.ErrInvalidDefault) {
@@ -5715,9 +5728,11 @@ func bindCheckDef(
 			return nil
 		}
 	}
+	var retainedCheck *plan.Expr
 	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
+				retainedCheck = check.Check
 				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
@@ -5760,6 +5775,9 @@ func bindCheckDef(
 	bindCtx := ddlExpressionContext(ctx, binding)
 	if legacy, explicit := function.PersistedRadixBinding(binding); explicit {
 		bindCtx = function.WithPersistedRadixBinding(bindCtx, legacy)
+	}
+	if legacy, explicit := function.PersistedJSONDecimalBinding(binding); explicit {
+		bindCtx = function.WithPersistedJSONDecimalBinding(bindCtx, legacy)
 	}
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
@@ -5810,6 +5828,9 @@ func bindCheckDef(
 		if err != nil {
 			return err
 		}
+	}
+	if err := preserveRetainedJSONDecimalCasts(binding, retainedCheck, checkExpr); err != nil {
+		return err
 	}
 	if name == "" {
 		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))

@@ -3605,11 +3605,9 @@ func jsonToDecimal256(ctx context.Context, source vector.FunctionParameterWrappe
 		var d types.Decimal256
 		var err error
 		switch bj.Type {
-		case bytejson.TpCodeInt64, bytejson.TpCodeUint64:
-			text, _ := jsonIntegerText(bj)
+		case bytejson.TpCodeInt64, bytejson.TpCodeUint64, bytejson.TpCodeString, bytejson.TpCodeDecimal:
+			text, _ := jsonDecimalText(bj)
 			d, err = jsonDecimal256Text(ctx, text, width, scale)
-		case bytejson.TpCodeString, bytejson.TpCodeDecimal:
-			d, err = jsonDecimal256Text(ctx, string(bj.GetString()), width, scale)
 		case bytejson.TpCodeFloat64:
 			d, err = types.Decimal256FromFloat64(bj.GetFloat64(), width, scale)
 		default:
@@ -3648,9 +3646,17 @@ func jsonDecimal256Text(ctx context.Context, text string, width, scale int32) (t
 	return d, err
 }
 
-// jsonToNumeric implements JSON -> numeric types other than DECIMAL256 in one loop; append per row via type switch.
+// jsonToNumeric selects the decimal conversion once per vector.
 func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[types.Varlena],
 	result vector.FunctionResultWrapper, length int, toType types.Type) error {
+	switch toType.Oid {
+	case types.T_decimal64:
+		return jsonToDecimal(ctx, source, vector.MustFunctionResult[types.Decimal64](result), length, toType,
+			types.Decimal64FromCoefficient, types.Decimal64FromFloat64)
+	case types.T_decimal128:
+		return jsonToDecimal(ctx, source, vector.MustFunctionResult[types.Decimal128](result), length, toType,
+			types.Decimal128FromCoefficient, types.Decimal128FromFloat64)
+	}
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := source.GetStrValue(i)
 		if null {
@@ -3689,30 +3695,6 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 			if err := jsonAppendUint64(ctx, result, toType.Oid, value); err != nil {
 				return err
 			}
-		case types.T_decimal64, types.T_decimal128:
-			if text, exact := jsonIntegerText(bj); exact {
-				// An exact JSON integer converts through its digits, not a
-				// float64, so values above 2^53 keep every digit. Values the
-				// target cannot hold keep the float path's error below.
-				if appended, err := jsonAppendDecimalText(result, toType, text); err != nil {
-					return err
-				} else if appended {
-					continue
-				}
-			}
-			f, isNull, ok := jsonToScalar(bj)
-			if !ok {
-				return jsonCastErr(ctx, toType.Oid)
-			}
-			if isNull {
-				if err := jsonAppendNull(result); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := jsonAppendValue(ctx, result, toType, f); err != nil {
-				return err
-			}
 		default:
 			f, isNull, ok := jsonToScalar(bj)
 			if !ok {
@@ -3732,35 +3714,85 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 	return nil
 }
 
-// jsonIntegerText returns the decimal digits of an INT64/UINT64 JSON scalar.
-func jsonIntegerText(bj bytejson.ByteJson) (string, bool) {
+// jsonDecimalText exposes the original digits before any float64 conversion.
+func jsonDecimalText(bj bytejson.ByteJson) (string, bool) {
 	switch bj.Type {
 	case bytejson.TpCodeInt64:
 		return strconv.FormatInt(bj.GetInt64(), 10), true
 	case bytejson.TpCodeUint64:
 		return strconv.FormatUint(bj.GetUint64(), 10), true
+	case bytejson.TpCodeString, bytejson.TpCodeDecimal:
+		return convertByteSliceToString(bj.GetString()), true
 	default:
 		return "", false
 	}
 }
 
-func jsonAppendDecimalText(result vector.FunctionResultWrapper, toType types.Type, text string) (bool, error) {
-	switch toType.Oid {
-	case types.T_decimal64:
-		d, err := types.ParseDecimal64(text, toType.Width, toType.Scale)
-		if err != nil {
-			return false, nil
+func jsonToDecimal[T interface {
+	types.Decimal
+	Minus() T
+}](ctx context.Context, source vector.FunctionParameterWrapper[types.Varlena], result *vector.FunctionResult[T],
+	length int, target types.Type, fromDigits func([]byte) (T, error), fromFloat func(float64, int32, int32) (T, error)) error {
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := source.GetStrValue(i)
+		if null {
+			result.AppendMustNull()
+			continue
 		}
-		return true, vector.MustFunctionResult[types.Decimal64](result).Append(d, false)
-	case types.T_decimal128:
-		d, err := types.ParseDecimal128(text, toType.Width, toType.Scale)
-		if err != nil {
-			return false, nil
+		bj := types.DecodeJson(v)
+		var d T
+		var err error
+		if text, exact := jsonDecimalText(bj); exact {
+			d, err = jsonDecimalFromText(ctx, target, text, fromDigits, fromFloat)
+		} else {
+			f, isNull, ok := jsonToScalar(bj)
+			if !ok {
+				return jsonCastErr(ctx, target.Oid)
+			}
+			if isNull {
+				result.AppendMustNull()
+				continue
+			}
+			d, err = fromFloat(f, target.Width, target.Scale)
 		}
-		return true, vector.MustFunctionResult[types.Decimal128](result).Append(d, false)
-	default:
-		return false, nil
+		if err != nil {
+			return err
+		}
+		if err := result.Append(d, false); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func jsonDecimalFromText[T interface {
+	types.Decimal
+	Minus() T
+}](ctx context.Context, target types.Type, text string,
+	fromDigits func([]byte) (T, error), fromFloat func(float64, int32, int32) (T, error)) (T, error) {
+	// As for DECIMAL256, validate the whole token and round once at the target scale.
+	var scratch [76]byte
+	token := castNumericToken{digits: text, base: 10}
+	digits, negative, overflow, err := decimalCastCoefficient(token, target.Width, target.Scale, &scratch)
+	var d T
+	if err == nil && !overflow {
+		d, err = fromDigits(digits)
+		if negative {
+			d = d.Minus()
+		}
+	} else {
+		// Preserve legacy ParseFloat spellings (e.g. 0x1p4) and diagnostics.
+		// A rounded float must never turn an exact overflow (e.g. 1e24) into a fit.
+		f, parseErr := strconv.ParseFloat(text, 64)
+		if parseErr != nil {
+			return d, jsonCastErr(ctx, target.Oid)
+		}
+		d, err = fromFloat(f, target.Width, target.Scale)
+		if overflow && err == nil {
+			return d, jsonCastErr(ctx, target.Oid)
+		}
+	}
+	return d, err
 }
 
 func jsonAppendInt64(ctx context.Context, result vector.FunctionResultWrapper, oid types.T, value int64) error {
@@ -3967,24 +3999,6 @@ func jsonAppendValue(ctx context.Context, result vector.FunctionResultWrapper, t
 		return vector.MustFunctionResult[float32](result).Append(float32(f), false)
 	case types.T_float64:
 		return vector.MustFunctionResult[float64](result).Append(f, false)
-	case types.T_decimal64:
-		d, err := types.Decimal64FromFloat64(f, int32(toType.Width), int32(toType.Scale))
-		if err != nil {
-			return err
-		}
-		return vector.MustFunctionResult[types.Decimal64](result).Append(d, false)
-	case types.T_decimal128:
-		d, err := types.Decimal128FromFloat64(f, int32(toType.Width), int32(toType.Scale))
-		if err != nil {
-			return err
-		}
-		return vector.MustFunctionResult[types.Decimal128](result).Append(d, false)
-	case types.T_decimal256:
-		d, err := types.Decimal256FromFloat64(f, int32(toType.Width), int32(toType.Scale))
-		if err != nil {
-			return err
-		}
-		return vector.MustFunctionResult[types.Decimal256](result).Append(d, false)
 	default:
 		panic("jsonAppendValue: unsupported type")
 	}

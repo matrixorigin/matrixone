@@ -1,0 +1,53 @@
+{
+  "Commit": "6c05e42f9f660a207077b050b8ec285ccf3f8103",
+  "TableSQL": "create table json_prices (j json)",
+  "SQLMode": "ONLY_FULL_GROUP_BY",
+  "ScalarUdf": {
+    "Name": "f_json_price_v429",
+    "Args": "[{\"name\":\"j\",\"type\":\"json\"}]",
+    "RetType": "decimal",
+    "Language": "sql",
+    "Body": "cast($1 as decimal(18,2))"
+  },
+  "ScalarQueryUdf": {
+    "Name": "f_json_price_query_v429",
+    "Args": "[{\"name\":\"j\",\"type\":\"json\"}]",
+    "RetType": "decimal",
+    "Language": "sql",
+    "Body": "select cast($1 as decimal(30,2))"
+  },
+  "TableUdf": {
+    "Name": "tf_json_prices_v429",
+    "CreateSQL": "create function tf_json_prices_v429() returns table(a decimal(18,2), b decimal(30,2)) language sql as 'select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices'",
+    "Body": "select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices"
+  },
+  "ImplicitTableUdf": {
+    "Name": "tf_json_prices_implicit_v429",
+    "CreateSQL": "create function tf_json_prices_implicit_v429() returns table(a decimal(18,2)) language sql as 'select j from json_prices'",
+    "Body": "select j from json_prices"
+  },
+  "Procedure": {
+    "Name": "p_json_price_v429",
+    "Args": "[]",
+    "Lang": "sql",
+    "Body": "begin declare d decimal(18,2) default cast(cast('\"1000000000000000.01\"' as json) as decimal(18,2)); select d; end"
+  },
+  "Inputs": [
+    "\"1000000000000000.01\"",
+    "\"1000000000000000.02\"",
+    "\"2.50\"",
+    "\"-1.005\""
+  ],
+  "ReleasedRows": [
+    "1000000000000000.00",
+    "1000000000000000.00",
+    "2.50",
+    "-1.00"
+  ],
+  "FreshRows": [
+    "1000000000000000.01",
+    "1000000000000000.02",
+    "2.50",
+    "-1.01"
+  ]
+}

@@ -65,6 +65,7 @@ type Interpreter struct {
 	outParamMap  map[string]interface{}       // used for storing and updating OUT type arg
 
 	radixMagnitude      bool
+	exactJSONDecimal    bool
 	bodySQLMode         string
 	lastAffectedRows    int64
 	initialAffectedRows int64
@@ -109,6 +110,11 @@ func (interpreter *Interpreter) storedProcedureContext() context.Context {
 	return context.WithValue(ctx, defines.InSp{}, true)
 }
 
+func (interpreter *Interpreter) savedBodyContext() context.Context {
+	ctx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	return function.WithPersistedJSONDecimalBinding(ctx, !interpreter.exactJSONDecimal)
+}
+
 func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetType *plan.Type) (interface{}, error) {
 	// Bound ownership: keep only the base procedure-scoped context on the
 	// interpreter. storedProcedureContext returns interpreter.ctx while the
@@ -119,7 +125,7 @@ func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetT
 	// context is still restored by evaluateExprInContext's deferred
 	// cleanup.
 	interpreter.ctx = interpreter.storedProcedureContext()
-	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	savedBodyCtx := interpreter.savedBodyContext()
 	// Only the saved body owns this policy, not the initial CALL arguments.
 	proc := interpreter.ses.GetTxnCompileCtx().GetProcess()
 	return withProcedureExpressionSequenceState(interpreter.ses, proc, func() (interface{}, error) {
@@ -255,7 +261,7 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
-	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	savedBodyCtx := interpreter.savedBodyContext()
 	var input = UserInput{sql: interpreter.GetStatementString(stmt), procedureStatement: true}
 	switch st := stmt.(type) {
 	case *tree.Do:
@@ -454,7 +460,7 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	// Conditions bind under the saved body's own authoring policy.
-	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	savedBodyCtx := interpreter.savedBodyContext()
 	err := interpreter.bh.Exec(savedBodyCtx, "select "+cond)
 	if err != nil {
 		return 0, err
@@ -511,7 +517,7 @@ func (interpreter *Interpreter) EvalCaseWhenCond(cond string) (int, bool, error)
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	savedBodyCtx := interpreter.savedBodyContext()
 	if err := interpreter.bh.Exec(savedBodyCtx, "select "+cond); err != nil {
 		return 0, false, err
 	}

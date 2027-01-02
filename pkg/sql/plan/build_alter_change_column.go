@@ -173,14 +173,39 @@ func buildColumnAndConstraint(
 		if err != nil {
 			return nil, err
 		}
-		return buildDefaultExprWithColumns(
-			ddlExpressionContext(ctx, ctx.GetContext()),
+		// CHANGE and MODIFY repeat the DEFAULT even for a rename or comment.
+		// Preserve an unchanged folded historical JSON-to-DECIMAL literal when
+		// lossless for the destination, or bind fresh and restore surviving
+		// historical JSON-to-DECIMAL casts for non-folded defaults.
+		bindCtx := ddlExpressionContext(ctx, ctx.GetContext())
+		if unchanged.GetDefault() == nil {
+			preservedDefault, err := preserveUnchangedFoldedJSONDecimalDefault(
+				bindCtx,
+				oldCol,
+				specNewColumn,
+				colType,
+				ctx.GetProcess(),
+				targetTableDef.Cols,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if preservedDefault != nil {
+				return preservedDefault, nil
+			}
+		}
+		defaultValue, err := buildDefaultExprWithColumns(
+			bindCtx,
 			specNewColumn,
 			colType,
 			ctx.GetProcess(),
 			defaultScope,
 			unchanged,
 		)
+		if err == nil && unchanged.GetDefault() == nil {
+			restoreUnchangedJSONDecimalDefaultCasts(bindCtx, oldCol, specNewColumn, colType, defaultValue)
+		}
+		return defaultValue, err
 	}
 
 	// If the column null property is not specified, it defaults to allowing null
@@ -278,9 +303,11 @@ func buildColumnAndConstraint(
 				// preserve its bound session settings. COPY checks the final
 				// DEFAULT dependencies after all ALTER clauses have been applied.
 				if old := oldCol.GeneratedCol; err == nil && old != nil && old.Expr != nil &&
-					oldCol.Name == newColName && old.IsStored == generatedCol.IsStored &&
+					old.IsStored == generatedCol.IsStored && old.OriginString != "" &&
 					old.OriginString == generatedCol.OriginString && sameGeneratedBindingType(oldCol.Typ, colType) &&
-					astContainsDefaultFunc(attribute.Expr) {
+					(oldCol.Name == newColName && astContainsDefaultFunc(attribute.Expr) || hasLegacyJSONDecimalCast(old.Expr)) {
+					// A renamed output still computes the same value. COPY's replay
+					// checks the final input types and remaps column positions.
 					generatedCol.Expr = DeepCopyExpr(old.Expr)
 				}
 				if err == nil {

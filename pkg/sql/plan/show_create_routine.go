@@ -205,8 +205,8 @@ func ShowCreateProcedureSQL(ctx context.Context, row ProcedureCatalogRow) (strin
 		return "", moerr.NewInternalErrorf(ctx, "procedure %s has invalid arguments: %v", row.Name, err)
 	}
 	body := row.Body
-	if row.Lang == string(tree.SQL) {
-		body, _ = function.DecodeSQLRadixBody(body)
+	if strings.ToLower(row.Lang) == string(tree.SQL) {
+		body, _, _ = function.DecodeSQLProcedurePolicy(body)
 	}
 	inOut := map[tree.InOutArgType]string{tree.TYPE_IN: "IN ", tree.TYPE_OUT: "OUT ", tree.TYPE_INOUT: "INOUT "}
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL)

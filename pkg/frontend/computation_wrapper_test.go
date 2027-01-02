@@ -7956,12 +7956,15 @@ func TestRebuildPreparePlanRetainsRadixBinding(t *testing.T) {
 			ses, prepared, _, execCtx := newPreparedExecuteEnv(t, 121)
 			defer prepared.Close()
 			prepared.legacyRadixBinding = legacy
-			caller := function.WithPersistedRadixBinding(execCtx.reqCtx, !legacy)
+			prepared.legacyJSONDecimalBinding = legacy
+			caller := function.WithPersistedJSONDecimalBinding(function.WithPersistedRadixBinding(execCtx.reqCtx, !legacy), !legacy)
 			ses.GetTxnCompileCtx().SetContext(caller)
 			for _, reject := range []bool{false, true} {
 				_, err := rebuildPreparePlan(execCtx, ses, prepared, func(ctx context.Context, _ FeSession, compiler plan2.CompilerContext, _ tree.Statement) (*plan2.Plan, error) {
 					require.Equal(t, legacy, function.LegacyPersistedRadixBinding(ctx))
 					require.Equal(t, legacy, function.LegacyPersistedRadixBinding(compiler.GetContext()))
+					require.Equal(t, legacy, function.LegacyPersistedJSONDecimalBinding(ctx))
+					require.Equal(t, legacy, function.LegacyPersistedJSONDecimalBinding(compiler.GetContext()))
 					if reject {
 						return nil, moerr.NewInternalErrorNoCtx("rebuild rejected")
 					}
@@ -7986,9 +7989,9 @@ func TestPreparedCompileRetryRetainsRadixBinding(t *testing.T) {
 			defer prepared.Close()
 			caller := function.WithPersistedRadixBinding(execCtx.reqCtx, !legacy)
 			ses.GetTxnCompileCtx().SetContext(caller)
-			owner := legacy
+			owner := preparedPersistedBindings{legacyRadix: legacy}
 			retry := preparedExecutionBuildPlanFunc(ses, prepared.PrepareStmt, false, nil, "", false, nil, &owner)
-			owner = !owner // the callback captured a value, not a retained handle
+			owner.legacyRadix = !legacy // the callback captured a value, not a retained handle
 			p, err := retry(caller)
 			require.NoError(t, err)
 			var coeffs []int64
@@ -8004,6 +8007,38 @@ func TestPreparedCompileRetryRetainsRadixBinding(t *testing.T) {
 				expected = 65
 			}
 			require.Contains(t, coeffs, expected)
+			require.Same(t, caller, execCtx.reqCtx)
+		})
+	}
+}
+
+func TestPreparedCompileRetryRetainsJSONDecimalBinding(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint(legacy), func(t *testing.T) {
+			ses, prepared, _, execCtx := newPreparedExecuteEnvForSQL(t, 123, `select cast(cast('"1000000000000000.01"' as json) as decimal(18,2))`)
+			defer prepared.Close()
+			caller := function.WithPersistedJSONDecimalBinding(execCtx.reqCtx, !legacy)
+			ses.GetTxnCompileCtx().SetContext(caller)
+			owner := preparedPersistedBindings{legacyJSONDecimal: legacy}
+			retry := preparedExecutionBuildPlanFunc(ses, prepared.PrepareStmt, false, nil, "", false, nil, &owner)
+			owner.legacyJSONDecimal = !legacy // callback captured by value
+			p, err := retry(caller)
+			require.NoError(t, err)
+			var vals []string
+			for _, n := range p.GetQuery().GetNodes() {
+				for _, e := range n.ProjectList {
+					if d := e.GetLit().GetDecimal64Val(); d != nil {
+						vals = append(vals, types.Decimal64(d.A).Format(2))
+					} else if d := e.GetLit().GetDecimal128Val(); d != nil {
+						vals = append(vals, types.Decimal128{B0_63: uint64(d.A), B64_127: uint64(d.B)}.Format(2))
+					}
+				}
+			}
+			expected := "1000000000000000.01"
+			if legacy {
+				expected = "1000000000000000.00"
+			}
+			require.Contains(t, vals, expected)
 			require.Same(t, caller, execCtx.reqCtx)
 		})
 	}

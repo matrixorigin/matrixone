@@ -103,10 +103,11 @@ func TableDumpSchemaReplay(ctx context.Context) (TableDumpCheckOrdinals, bool) {
 // re-authoring unaffected computation using the current session.
 type persistedDDLReplay struct {
 	tableName string
-	// target is borrowed and remains immutable while this replay is active.
-	target  *planpb.TableDef
-	columns map[string]*replayedColumnExpressions
-	checks  map[string]*planpb.CheckDef
+	// original and target are borrowed and remain immutable while this replay is active.
+	original *planpb.TableDef
+	target   *planpb.TableDef
+	columns  map[string]*replayedColumnExpressions
+	checks   map[string]*planpb.CheckDef
 	// Inverse of the visible CREATE coordinates, used by in-place MODIFY.
 	rawPositions map[int32]int32
 	err          error
@@ -190,6 +191,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 	}
 	replay := &persistedDDLReplay{
 		tableName:    strings.ToLower(target.Name),
+		original:     original,
 		target:       target,
 		columns:      make(map[string]*replayedColumnExpressions),
 		checks:       make(map[string]*planpb.CheckDef),

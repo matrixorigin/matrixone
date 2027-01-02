@@ -37,6 +37,8 @@ func TestMixedJSONNumericEquality(t *testing.T) {
 		want bool
 	}{
 		{"nil", nil, false}, {"mixed", mixed, true}, {"reversed", expr(function.EQUAL, col(types.T_float32), col(types.T_json)), true},
+		{"json_bool", expr(function.EQUAL, col(types.T_json), col(types.T_bool)), true},
+		{"bool_json", expr(function.EQUAL, col(types.T_bool), col(types.T_json)), true},
 		{"same_json", expr(function.EQUAL, col(types.T_json), col(types.T_json)), false},
 		{"json_string", expr(function.EQUAL, col(types.T_json), col(types.T_varchar)), false},
 		{"not_equality", expr(function.GREAT_EQUAL, col(types.T_json), col(types.T_int64)), false},

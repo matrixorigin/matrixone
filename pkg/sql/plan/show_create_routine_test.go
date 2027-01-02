@@ -56,7 +56,10 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 
 	// A body with a quote, a backslash and a line break.
 	sqlSource := "select a + b\n  from t where s = 'x\\y'"
-	multiSQL, err := function.EncodeSQLReturnsBody(function.EncodeSQLRadixBody(sqlSource, true), values)
+	multiSQL, err := function.EncodeSQLReturnsBody(
+		function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(sqlSource, true), true),
+		values,
+	)
 	require.NoError(t, err)
 	starlark, err := starlarkudf.EncodeBody(starlarkudf.NewBody("f", "def f(a):\n  return a"))
 	require.NoError(t, err)
@@ -197,7 +200,7 @@ func TestShowCreateProcedureSQL(t *testing.T) {
 	argsJSON, err := json.Marshal(args)
 	require.NoError(t, err)
 	row := ProcedureCatalogRow{Name: "p", Args: string(argsJSON), Lang: "sql",
-		Body: function.EncodeSQLRadixBody(cp.Body, true)}
+		Body: function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(cp.Body, true), true)}
 	got, err := ShowCreateProcedureSQL(t.Context(), row)
 	require.NoError(t, err)
 	require.Equal(t, "CREATE PROCEDURE `p`(IN `a` int, OUT `unit price` varchar(10), INOUT `a``b` decimal(8, 2)) LANGUAGE 'sql' 'begin set b = ''x''; end'", got)

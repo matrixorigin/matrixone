@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -149,14 +150,21 @@ func (builder *QueryBuilder) groupByIncludesPrimaryKey(ctx *BindContext, binding
 func filterListHasSingleValueEqualityOnCol(filters []*Expr, tag, columnPos int32) bool {
 	for _, filter := range filters {
 		fn := filter.GetF()
-		if fn == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 || isJSONNumericComparisonArgs(fn.Args) {
+		if fn == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
 			continue
 		}
-		if exprIsCol(fn.Args[0], tag, columnPos) && isMySQLFullGroupBySingleValueExpr(fn.Args[1]) {
-			return true
-		}
-		if exprIsCol(fn.Args[1], tag, columnPos) && isMySQLFullGroupBySingleValueExpr(fn.Args[0]) {
-			return true
+		for i, column := range fn.Args {
+			if !exprIsCol(column, tag, columnPos) {
+				continue
+			}
+			// A fixed JSON scalar determines at most one BOOL. The converse
+			// fails because JSON 1 and 2 both match TRUE.
+			if types.T(column.Typ.Id) != types.T_bool && isJSONNumericComparisonArgs(fn.Args) {
+				continue
+			}
+			if isMySQLFullGroupBySingleValueExpr(fn.Args[1-i]) {
+				return true
+			}
 		}
 	}
 	return false

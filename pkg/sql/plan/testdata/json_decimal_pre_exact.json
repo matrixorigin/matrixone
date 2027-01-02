@@ -1,0 +1,37 @@
+[
+  {
+    "SQL": "create table prc(a decimal(16,2) default (cast(cast('\"1.004999999999999999\"' as json) as decimal(16,2))))",
+    "Base": "EgNwcmMiaxIBYSABKgYIICAQKAI6WAoSCgYIICAQKAISCIoBAghl6AEBEkAoY2FzdChjYXN0KCciMS4wMDQ5OTk5OTk5OTk5OTk5OTkiJyBhcyBqc29uKSBhcyBkZWNpbWFsKDE2LCAyKSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZUBCpIBCgwKB3JlbGtpbmQSAXIKgQEKDXJlbF9jcmVhdGVzcWwScGNyZWF0ZSB0YWJsZSBgcHJjYCAoYGFgIGRlY2ltYWwoMTYsIDIpIGRlZmF1bHQgKGNhc3QoY2FzdCgnIjEuMDA0OTk5OTk5OTk5OTk5OTk5IicgYXMganNvbikgYXMgZGVjaW1hbCgxNiwgMikpKSm4AgM=",
+    "BaseValue": 101,
+    "FreshValue": 100,
+    "ReleaseValue": 100
+  },
+  {
+    "SQL": "create table prc(a decimal(30,2) default (cast(cast('\"1.004999999999999999\"' as json) as decimal(30,2))))",
+    "Base": "EgNwcmMiaxIBYSABKgYIISAeKAI6WAoSCgYIISAeKAISCJIBAghl6AEBEkAoY2FzdChjYXN0KCciMS4wMDQ5OTk5OTk5OTk5OTk5OTkiJyBhcyBqc29uKSBhcyBkZWNpbWFsKDMwLCAyKSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZUBCpIBCgwKB3JlbGtpbmQSAXIKgQEKDXJlbF9jcmVhdGVzcWwScGNyZWF0ZSB0YWJsZSBgcHJjYCAoYGFgIGRlY2ltYWwoMzAsIDIpIGRlZmF1bHQgKGNhc3QoY2FzdCgnIjEuMDA0OTk5OTk5OTk5OTk5OTk5IicgYXMganNvbikgYXMgZGVjaW1hbCgzMCwgMikpKSm4AgM=",
+    "BaseValue": 101,
+    "FreshValue": 100,
+    "ReleaseValue": 100
+  },
+  {
+    "SQL": "create table prc(a decimal(18,2) default (cast(cast('\"1.004999999999999999\"' as json) as decimal(18,2))))",
+    "Base": "EgNwcmMiaxIBYSABKgYIISASKAI6WAoSCgYIISASKAISCJIBAghl6AEBEkAoY2FzdChjYXN0KCciMS4wMDQ5OTk5OTk5OTk5OTk5OTkiJyBhcyBqc29uKSBhcyBkZWNpbWFsKDE4LCAyKSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZUBCpIBCgwKB3JlbGtpbmQSAXIKgQEKDXJlbF9jcmVhdGVzcWwScGNyZWF0ZSB0YWJsZSBgcHJjYCAoYGFgIGRlY2ltYWwoMTgsIDIpIGRlZmF1bHQgKGNhc3QoY2FzdCgnIjEuMDA0OTk5OTk5OTk5OTk5OTk5IicgYXMganNvbikgYXMgZGVjaW1hbCgxOCwgMikpKSm4AgM=",
+    "BaseValue": 101,
+    "FreshValue": 100,
+    "ReleaseValue": 100
+  },
+  {
+    "SQL": "create table prc(a decimal(16,2) default (cast(cast('\"-1.004999999999999999\"' as json) as decimal(16,2))))",
+    "Base": "EgNwcmMidRIBYSABKgYIICAQKAI6YgobCgYIICAQKAISEYoBCwib//////////8B6AEBEkEoY2FzdChjYXN0KCciLTEuMDA0OTk5OTk5OTk5OTk5OTk5IicgYXMganNvbikgYXMgZGVjaW1hbCgxNiwgMikpKRgBmgEBYSIiCAESEF9fbW9fZmFrZV9wa19jb2wYASoECBwYATABOgBoAVokIhBfX21vX2Zha2VfcGtfY29sKhBfX21vX2Zha2VfcGtfY29sygGWAQqTAQoMCgdyZWxraW5kEgFyCoIBCg1yZWxfY3JlYXRlc3FsEnFjcmVhdGUgdGFibGUgYHByY2AgKGBhYCBkZWNpbWFsKDE2LCAyKSBkZWZhdWx0IChjYXN0KGNhc3QoJyItMS4wMDQ5OTk5OTk5OTk5OTk5OTkiJyBhcyBqc29uKSBhcyBkZWNpbWFsKDE2LCAyKSkpKbgCAw==",
+    "BaseValue": -101,
+    "FreshValue": -100,
+    "ReleaseValue": -100
+  },
+  {
+    "SQL": "create table prc(a decimal(30,0) default (cast(cast('9007199254740993' as json) as decimal(30,0))))",
+    "Base": "EgNwcmMiZRIBYSABKgQIISAeOlQKFwoECCEgHhIPkgEJCIGAgICAgIAQ6AEBEjcoY2FzdChjYXN0KCc5MDA3MTk5MjU0NzQwOTkzJyBhcyBqc29uKSBhcyBkZWNpbWFsKDMwKSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAYgBCoUBCgwKB3JlbGtpbmQSAXIKdQoNcmVsX2NyZWF0ZXNxbBJkY3JlYXRlIHRhYmxlIGBwcmNgIChgYWAgZGVjaW1hbCgzMCkgZGVmYXVsdCAoY2FzdChjYXN0KCc5MDA3MTk5MjU0NzQwOTkzJyBhcyBqc29uKSBhcyBkZWNpbWFsKDMwKSkpKbgCAw==",
+    "BaseValue": 9007199254740993,
+    "FreshValue": 9007199254740993,
+    "ReleaseValue": 9007199254740992
+  }
+]

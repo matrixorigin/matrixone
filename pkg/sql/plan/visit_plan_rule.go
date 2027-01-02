@@ -1859,14 +1859,23 @@ func rebindExplicitPreparedCast(ctx context.Context, original *Expr, args []*Exp
 		return nil, moerr.NewInternalError(ctx, "invalid prepared CAST arguments")
 	}
 	_, overload := planfunction.DecodeOverloadID(original.GetF().Func.Obj)
-	_, err := planfunction.GetFunctionByNameWithOverload(ctx, "cast", []types.Type{
+	checkOverload := overload
+	if overload == planfunction.ReleasedJSONDecimalCastOverload {
+		ctx = planfunction.WithPersistedJSONDecimalBinding(ctx, true)
+		checkOverload = 1
+	}
+	fGet, err := planfunction.GetFunctionByNameWithOverload(ctx, "cast", []types.Type{
 		makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1]),
-	}, overload)
+	}, checkOverload)
 	if err != nil {
 		return nil, err
 	}
 	bound := DeepCopyExpr(original)
 	bound.GetF().Args = args
+	if (overload == 1 || overload == planfunction.ReleasedJSONDecimalCastOverload) &&
+		fGet.GetEncodedOverloadID() != original.GetF().Func.Obj {
+		bound.GetF().Func.Obj = fGet.GetEncodedOverloadID()
+	}
 	return bound, nil
 }
 

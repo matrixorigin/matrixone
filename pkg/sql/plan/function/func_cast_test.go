@@ -3431,6 +3431,37 @@ func TestCastJsonToNumeric(t *testing.T) {
 		require.True(t, succeed, "case %s: %s", name, info)
 	}
 
+	t.Run("json_text_to_decimal", func(t *testing.T) {
+		target := types.New(types.T_decimal128, 38, 30)
+		const first = "1.123456789012345678901234567890"
+		const second = "1.123456789012345678901234567891"
+		a, err := types.ParseDecimal128(first, 38, 30)
+		require.NoError(t, err)
+		b, err := types.ParseDecimal128(second, 38, 30)
+		require.NoError(t, err)
+		require.NotEqual(t, a, b)
+		run(t, "adjacent", []string{`"` + first + `"`, `"` + second + `"`, "null", ""},
+			[]bool{false, false, false, true}, target, []types.Decimal128{a, b, {}, {}},
+			[]bool{false, false, true, true}, false)
+
+		// A DECIMAL cast to JSON also stores exact text, with a distinct type tag.
+		encoded := encodeJSONCastValue(t, newTypedByteJson(bytejson.TpCodeDecimal, second))
+		checkFunction(t, proc, NewCast, NewFunctionTestResult(target, false, []types.Decimal128{b}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), []string{encoded}, nil),
+			NewFunctionTestInput(target, []types.Decimal128{}, nil))
+
+		d64 := types.New(types.T_decimal64, 18, 2)
+		run(t, "round once", []string{`"9007199254740993.01"`, `"-1.234999999999999999"`, `"+1235e-3"`, `"1e-9999"`},
+			nil, d64, []types.Decimal64{900719925474099301, types.Decimal64(123).Minus(), 124, 0}, nil, false)
+		for _, doc := range []string{`" 1"`, `"1 "`, `"1e+"`, `"12tail"`, `"0x10"`, `"1e9999"`, "true", "[]"} {
+			run(t, doc, []string{doc}, nil, target, nil, nil, true)
+		}
+		run(t, "legacy spellings", []string{`"1_000"`, `"0x1p4"`}, nil, d64, []types.Decimal64{100000, 1600}, nil, false)
+		run(t, "rounding overflow", []string{`"9999999999999999.995"`}, nil, d64, nil, nil, true)
+		// The nearest float64 to 1e24 is smaller and spuriously fits DECIMAL(24,0).
+		run(t, "exact overflow", []string{`"1e24"`}, nil, types.New(types.T_decimal128, 24, 0), nil, nil, true)
+	})
+
 	t.Run("json_to_decimal256", func(t *testing.T) {
 		target := types.New(types.T_decimal256, 65, 30)
 		want := make([]types.Decimal256, 5)
@@ -4840,4 +4871,86 @@ func strToFloat[T constraints.Float](
 	to *vector.FunctionResult[T], bitSize int,
 	length int) error {
 	return strToFloatWithProc(ctx, nil, mode, from, to, bitSize, length)
+}
+
+func TestJSONDecimalCastBindings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, target := range []types.Type{types.New(types.T_decimal64, 18, 2), types.New(types.T_decimal128, 30, 2)} {
+		args := []types.Type{types.T_json.ToType(), target}
+		for _, id := range []int32{0, 1} {
+			old, err := GetFunctionByNameWithOverload(WithV42TableDumpBinding(proc.Ctx), "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, id), old.GetEncodedOverloadID())
+			fresh, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, exactJSONDecimalCastOverload), fresh.GetEncodedOverloadID())
+			for _, tc := range []struct {
+				bound FuncGetResult
+				want  string
+			}{{FuncGetResult{fid: CAST, overloadId: ReleasedJSONDecimalCastOverload}, "-1.00"}, {fresh, "-1.01"}} {
+				ov, err := GetFunctionById(proc.Ctx, tc.bound.GetEncodedOverloadID())
+				require.NoError(t, err)
+				nulls := []bool{false, false, true}
+				encoded := makeJSONEncodedFromText(t, []string{`"-1.005"`, "null", ""}, nulls)
+				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(args[0], encoded, nulls),
+					NewFunctionTestInput(target, emptySliceForCastTarget(target.Oid), nil),
+				}, NewFunctionTestResult(target, false, nil, nil), ov.testEval(t))
+				t.Cleanup(fc.Free)
+				out, err := fc.DebugRun()
+				require.NoError(t, err)
+				require.Equal(t, tc.want, explicitCastDecimalTestValue(out, 0))
+				require.True(t, out.IsNull(1))
+				require.True(t, out.IsNull(2))
+			}
+		}
+		// Persisted view/definition scopes bind directly to CAST 15 when legacy
+		// and override an enclosing legacy scope back to CAST 14 when fresh.
+		legacyViewCtx := WithPersistedJSONDecimalBinding(proc.Ctx, true)
+		freshNestedCtx := WithPersistedJSONDecimalBinding(legacyViewCtx, false)
+		for _, id := range []int32{0, 1} {
+			releasedView, err := GetFunctionByNameWithOverload(legacyViewCtx, "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, ReleasedJSONDecimalCastOverload), releasedView.GetEncodedOverloadID())
+			freshNested, err := GetFunctionByNameWithOverload(freshNestedCtx, "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, exactJSONDecimalCastOverload), freshNested.GetEncodedOverloadID())
+
+			// Prepared rebinding preserves whichever JSON-decimal overload was bound.
+			reboundReleased, err := GetFunctionByNameWithOverload(
+				WithBoundJSONDecimalBinding(proc.Ctx, releasedView.GetEncodedOverloadID()), "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, ReleasedJSONDecimalCastOverload), reboundReleased.GetEncodedOverloadID())
+			reboundFresh, err := GetFunctionByNameWithOverload(
+				WithBoundJSONDecimalBinding(legacyViewCtx, freshNested.GetEncodedOverloadID()), "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, exactJSONDecimalCastOverload), reboundFresh.GetEncodedOverloadID())
+		}
+		// Direct explicit selection of ReleasedJSONDecimalCastOverload remains rejected.
+		_, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, ReleasedJSONDecimalCastOverload)
+		require.Error(t, err)
+		// CAST 13 remains reserved for 4.2-dev (CAST 12 is TextTimeCastOverload on main).
+		_, err = GetFunctionByNameWithOverload(proc.Ctx, "cast", args, 13)
+		require.Error(t, err)
+	}
+}
+
+func TestReleasedJSONDecimalOverflow(t *testing.T) {
+	for _, x := range []float64{1e308, -1e308, 1e280, -1e280, math.Inf(1), math.Inf(-1), math.NaN()} {
+		for _, scale := range []int32{2, 38} {
+			done := make(chan error, 1)
+			go func() {
+				_, err := releasedDecimal128(x, 38, scale)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("decimal128 scaling did not terminate for %g at scale %d", x, scale)
+			}
+			_, err := releasedDecimal64(x, 18, 2)
+			require.Error(t, err)
+		}
+	}
 }

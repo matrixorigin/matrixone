@@ -74,6 +74,7 @@ type viewRegenerationContext struct {
 	lowerCaseTableNames             int64
 	powerNullOnNonFinite            bool
 	radixMagnitude                  bool
+	exactJSONDecimal                bool
 	publishedViewSource             PublishedViewSource
 	publishedViewSubscription       *SubscriptionMeta
 	publishedViewInPublisherCatalog bool
@@ -340,6 +341,7 @@ func parsePersistedViewDefinition(
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 		radixMagnitude:       viewData.RadixMagnitude,
+		exactJSONDecimal:     viewData.ExactJSONDecimal,
 		legacyCTEScope:       viewData.CTEScopeProtocol == nil,
 	}
 	regenerationCtx.restoredLegacy = restoredViewDefinition{

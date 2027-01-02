@@ -193,7 +193,7 @@ def main(a):
 func TestSQLReturnsBody(t *testing.T) {
 	i64, vc := types.T_int64.ToType(), types.T_varchar.ToType()
 	values := []ReturnValue{NewReturnValue("n", i64), NewReturnValue("s\n}", vc)}
-	inner := EncodeSQLRadixBody(EncodeSQLUdfBody("select $1, concat($2, '}')"), true)
+	inner := EncodeSQLJSONDecimalBody(EncodeSQLRadixBody(EncodeSQLUdfBody("select $1, concat($2, '}')"), true), true)
 	raw, err := EncodeSQLReturnsBody(inner, values)
 	require.NoError(t, err)
 	got, err := DecodeSQLReturns(raw)
@@ -204,12 +204,25 @@ func TestSQLReturnsBody(t *testing.T) {
 	require.Equal(t, "select $1, concat($2, '}')", sql)
 	require.True(t, nullOnNonFinite)
 	require.True(t, magnitude)
+	sql, nullOnNonFinite, magnitude, exactJSONDecimal := DecodeSQLUdfBodyPolicy(raw)
+	require.Equal(t, "select $1, concat($2, '}')", sql)
+	require.True(t, nullOnNonFinite)
+	require.True(t, magnitude)
+	require.True(t, exactJSONDecimal)
+
+	// Procedure decoder tolerates either order of radix and JSON-decimal markers.
+	swapped := EncodeSQLRadixBody(EncodeSQLJSONDecimalBody("begin select 1; end", true), true)
+	procSQL, procRadix, procExact := DecodeSQLProcedurePolicy(swapped)
+	require.Equal(t, "begin select 1; end", procSQL)
+	require.True(t, procRadix)
+	require.True(t, procExact)
 
 	u := &Udf{Language: "sql", RetType: MultiReturnTypeName(2)}
 	require.NoError(t, u.SetCatalogBody(raw))
 	require.Equal(t, sql, u.Body)
 	require.False(t, u.LegacyPower)
 	require.True(t, u.RadixMagnitude)
+	require.True(t, u.ExactJSONDecimal)
 	rv, err := u.ReturnValues()
 	require.NoError(t, err)
 	require.Equal(t, values, rv)

@@ -68,6 +68,7 @@ type Udf struct {
 	ReturnDescriptor string       `json:"-"`
 	LegacyPower      bool         `json:"-"`
 	RadixMagnitude   bool         `json:"-"`
+	ExactJSONDecimal bool         `json:"-"`
 	ArgsType         []types.Type `json:"-"`
 	// PythonArgTypes and PythonReturnType preserve the exact SQL declaration
 	// for Python's Arrow contract. The legacy catalog's args/rettype columns
@@ -107,7 +108,7 @@ func (u *Udf) SetCatalogBody(raw string) error {
 			u.NativeReturnType = &typ
 		}
 	}
-	u.Body, u.LegacyPower, u.RadixMagnitude = DecodeUdfCatalogBodyWithRadix(u.Language, raw)
+	u.Body, u.LegacyPower, u.RadixMagnitude, u.ExactJSONDecimal = DecodeUdfCatalogBodyPolicy(u.Language, raw)
 	return nil
 }
 
@@ -123,6 +124,11 @@ func EncodeSQLUdfBody(body string) string {
 // procedure text. Neither marker can be confused with executable SQL.
 const sqlRadixMagnitudeHeader = "{mo_sql_radix_magnitude_v1}\n"
 
+// The JSON-to-DECIMAL marker is independent of POW and radix, and applies to
+// both SQL UDFs and SQL procedures. Unmarked catalog text retains the released
+// float-backed conversion policy.
+const sqlExactJSONDecimalHeader = "{mo_sql_exact_json_decimal_v1}\n"
+
 func EncodeSQLRadixBody(body string, magnitude bool) string {
 	if magnitude {
 		return sqlRadixMagnitudeHeader + body
@@ -134,32 +140,74 @@ func DecodeSQLRadixBody(body string) (string, bool) {
 	return strings.CutPrefix(body, sqlRadixMagnitudeHeader)
 }
 
-// DecodeSQLUdfBodyWithRadix returns the SQL and its two independent policies.
-// The outer radix marker wraps the optional older POW marker; the values of a
-// multi-value function, when present, wrap both.
-func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+func EncodeSQLJSONDecimalBody(body string, exact bool) string {
+	if exact {
+		return sqlExactJSONDecimalHeader + body
+	}
+	return body
+}
+
+func DecodeSQLJSONDecimalBody(body string) (string, bool) {
+	return strings.CutPrefix(body, sqlExactJSONDecimalHeader)
+}
+
+// DecodeSQLProcedurePolicy strips routine policy headers from a SQL procedure
+// body in any order, accepting each marker at most once.
+func DecodeSQLProcedurePolicy(body string) (sql string, radixMagnitude, exactJSONDecimal bool) {
+	for {
+		if !exactJSONDecimal {
+			if rest, ok := DecodeSQLJSONDecimalBody(body); ok {
+				body, exactJSONDecimal = rest, true
+				continue
+			}
+		}
+		if !radixMagnitude {
+			if rest, ok := DecodeSQLRadixBody(body); ok {
+				body, radixMagnitude = rest, true
+				continue
+			}
+		}
+		return body, radixMagnitude, exactJSONDecimal
+	}
+}
+
+// DecodeSQLUdfBodyPolicy returns the SQL body and its three independent
+// authoring policies. Multi-value return metadata, when present, is outermost.
+func DecodeSQLUdfBodyPolicy(body string) (sql string, nullOnNonFinite, magnitude, exactJSONDecimal bool) {
 	body, _ = cutSQLReturnsHeader(body)
-	body, magnitude = DecodeSQLRadixBody(body)
+	body, magnitude, exactJSONDecimal = DecodeSQLProcedurePolicy(body)
 	sql, nullOnNonFinite = strings.CutPrefix(body, sqlUdfPowerNullHeader)
 	return
 }
 
+// DecodeSQLUdfBodyWithRadix returns the SQL and its POW and radix policies.
+func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+	sql, nullOnNonFinite, magnitude, _ = DecodeSQLUdfBodyPolicy(body)
+	return
+}
+
 func DecodeSQLUdfBody(body string) (string, bool) {
-	sql, nullOnNonFinite, _ := DecodeSQLUdfBodyWithRadix(body)
+	sql, nullOnNonFinite, _, _ := DecodeSQLUdfBodyPolicy(body)
 	return sql, nullOnNonFinite
+}
+
+// DecodeUdfCatalogBodyPolicy leaves non-SQL bodies opaque.
+func DecodeUdfCatalogBodyPolicy(language, body string) (string, bool, bool, bool) {
+	if language != string(tree.SQL) {
+		return body, false, false, false
+	}
+	sql, nullOnNonFinite, magnitude, exactJSONDecimal := DecodeSQLUdfBodyPolicy(body)
+	return sql, !nullOnNonFinite, magnitude, exactJSONDecimal
 }
 
 // DecodeUdfCatalogBodyWithRadix leaves non-SQL bodies opaque.
 func DecodeUdfCatalogBodyWithRadix(language, body string) (string, bool, bool) {
-	if language != string(tree.SQL) {
-		return body, false, false
-	}
-	sql, nullOnNonFinite, magnitude := DecodeSQLUdfBodyWithRadix(body)
-	return sql, !nullOnNonFinite, magnitude
+	sql, legacyPower, magnitude, _ := DecodeUdfCatalogBodyPolicy(language, body)
+	return sql, legacyPower, magnitude
 }
 
 func DecodeUdfCatalogBody(language, body string) (string, bool) {
-	sql, legacyPower, _ := DecodeUdfCatalogBodyWithRadix(language, body)
+	sql, legacyPower, _, _ := DecodeUdfCatalogBodyPolicy(language, body)
 	return sql, legacyPower
 }
 

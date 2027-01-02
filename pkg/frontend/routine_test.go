@@ -3088,6 +3088,28 @@ func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
 	require.Equal(t, current.Name, resp.PrepareStmts[0].Name)
 }
 
+func TestMigrateConnectionFromRejectsLegacyJSONDecimalPreparedStmt(t *testing.T) {
+	ses := newTestSession(t)
+	t.Cleanup(ses.Close)
+	current := &PrepareStmt{Name: "current", Sql: "select cast(j as decimal(18,2)) from json_prices", rewritePolicyCaptured: true}
+	legacy := &PrepareStmt{Name: "historical", Sql: current.Sql, rewritePolicyCaptured: true, legacyJSONDecimalBinding: true}
+	safeLegacy := &PrepareStmt{Name: "historical_safe", Sql: "select 1", rewritePolicyCaptured: true, legacyJSONDecimalBinding: true}
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), current.Name, current))
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), legacy.Name, legacy))
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), safeLegacy.Name, safeLegacy))
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+	err := rt.migrateConnectionFrom(&query.MigrateConnFromResponse{})
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
+	retained, err := ses.getPrepareStmtAllowInvalidated(t.Context(), legacy.Name)
+	require.NoError(t, err)
+	require.Same(t, legacy, retained, "rejected migration must not discard the live handle")
+	require.True(t, ses.RemovePrepareStmt(legacy.Name))
+	resp := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+	require.Len(t, resp.PrepareStmts, 2)
+}
+
 func TestMigrateConnectionFromAllowsLosslessLegacyRadixPreparedStmt(t *testing.T) {
 
 	ses := newTestSession(t)

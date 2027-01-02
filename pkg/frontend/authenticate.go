@@ -13013,11 +13013,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 			return err
 		}
 	} else if !isPython {
-		body = encodeSQLUdfDefinitionBody(cf.Body, sqlMode)
 		returns, returnsErr := multiReturnValues(cf)
 		if returnsErr != nil {
 			return returnsErr
 		}
+		body = encodeSQLUdfDefinitionBodyWithSignature(
+			cf.Body,
+			sqlMode,
+			sqlUdfSignatureUsesJSONOrDecimal(typeList, retTypeStr, returns, returnDescriptor),
+		)
 		if returns != nil {
 			if body, err = function.EncodeSQLReturnsBody(body, returns); err != nil {
 				return err
@@ -13196,11 +13200,57 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 // Calls to other SQL functions bind with the callee's own persisted policy.
 func encodeSQLUdfDefinitionBody(body, sqlMode string) string {
+	return encodeSQLUdfDefinitionBodyWithSignature(body, sqlMode, false)
+}
+
+func encodeSQLUdfDefinitionBodyWithSignature(body, sqlMode string, signatureUsesJSONDecimal bool) string {
 	radix := plan2.SQLBodyReferencesRadix(body, sqlMode)
+	exactJSONDecimal := signatureUsesJSONDecimal || plan2.SQLBodyReferencesJSONDecimal(body, sqlMode)
 	if plan2.SQLUdfBodyReferencesPower(body, sqlMode) {
 		body = function.EncodeSQLUdfBody(body)
 	}
-	return function.EncodeSQLRadixBody(body, radix)
+	body = function.EncodeSQLRadixBody(body, radix)
+	return function.EncodeSQLJSONDecimalBody(body, exactJSONDecimal)
+}
+
+func sqlUdfSignatureUsesJSONOrDecimal(
+	argTypes []string,
+	retType string,
+	returns []function.ReturnValue,
+	returnDescriptor string,
+) bool {
+	isJSONOrDecimal := func(t string) bool {
+		t = strings.ToLower(strings.TrimSpace(t))
+		return strings.HasPrefix(t, "json") || strings.HasPrefix(t, "decimal") || strings.HasPrefix(t, "numeric")
+	}
+	if isJSONOrDecimal(retType) {
+		return true
+	}
+	for _, t := range argTypes {
+		if isJSONOrDecimal(t) {
+			return true
+		}
+	}
+	for _, rv := range returns {
+		oid := rv.Type().Oid
+		if oid == types.T_json || function.IsJSONDecimalTarget(oid) {
+			return true
+		}
+	}
+	return plan2.TableUdfReturnDescriptorUsesJSONOrDecimal(returnDescriptor)
+}
+
+func storedProcedureArgsUseJSONOrDecimal(args []tree.ProcedureArgForMarshal) bool {
+	for _, arg := range args {
+		if arg.Type == nil {
+			continue
+		}
+		switch defines.MysqlType(arg.Type.InternalType.Oid) {
+		case defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
+			return true
+		}
+	}
+	return false
 }
 
 func escapeSQLStringForDoubleQuotes(s string) string {
@@ -14033,8 +14083,15 @@ func newStoredProcedureDefinition(ctx context.Context, ses *Session, cp *tree.Cr
 		return storedProcedureDefinition{}, err
 	}
 	definition.args = string(argsJSON)
-	if definition.lang == string(tree.SQL) {
-		definition.body = function.EncodeSQLRadixBody(definition.body, plan2.SQLProcedureBodyReferencesRadix(definition.body, definition.sqlMode))
+	if strings.ToLower(definition.lang) == string(tree.SQL) {
+		rawBody := definition.body
+		radix := plan2.SQLProcedureBodyReferencesRadix(rawBody, definition.sqlMode)
+		exactJSONDecimal := storedProcedureArgsUseJSONOrDecimal(argList) ||
+			plan2.SQLProcedureBodyReferencesJSONDecimal(rawBody, definition.sqlMode)
+		definition.body = function.EncodeSQLJSONDecimalBody(
+			function.EncodeSQLRadixBody(rawBody, radix),
+			exactJSONDecimal,
+		)
 	}
 	return definition, nil
 }
@@ -14550,7 +14607,7 @@ func doInterpretCall(
 
 	switch spLang {
 	case "sql":
-		spBody, interpreter.radixMagnitude = function.DecodeSQLRadixBody(spBody)
+		spBody, interpreter.radixMagnitude, interpreter.exactJSONDecimal = function.DecodeSQLProcedurePolicy(spBody)
 		stmt, err := parseStoredProcedureBody(ctx, ses, spBody, spSQLMode)
 		if err != nil {
 			return nil, err

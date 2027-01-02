@@ -599,7 +599,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				preparedRetry,
 				cwft.preparedStmt.groupConcatMaxLenFloor,
 				nil,
-				&cwft.preparedStmt.legacyRadixBinding,
+				cwft.preparedStmt.persistedBindings(),
 			)
 
 			cwft.compile = runtimeCompile
@@ -622,7 +622,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.preparedStmt.defaultDatabase,
 				true,
 				nil,
-				&cwft.preparedStmt.legacyRadixBinding,
+				cwft.preparedStmt.persistedBindings(),
 			)
 			if cwft.preparedStmt.storedSQLMode {
 				build = withPreparedRetrySQLMode(cwft.ses, cwft.preparedStmt.schedulingSQLMode, build)
@@ -678,9 +678,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			}
 		}
 		var planSnapshotTS *timestamp.Timestamp
-		var preparedRadixBinding *bool
+		var preparedBindings *preparedPersistedBindings
 		if cwft.preparedStmt != nil {
-			preparedRadixBinding = &cwft.preparedStmt.legacyRadixBinding
+			preparedBindings = cwft.preparedStmt.persistedBindings()
 			// Executable EXPLAIN uses the already bound prepared plan. Carry the
 			// binding's diagnostic proof and snapshot into Compile as EXECUTE does.
 			preparedExprRetry = cwft.preparedExecutionRetry()
@@ -712,7 +712,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				preparedExprRetry,
 				0,
 				cwft.validatedExecutionIntent(),
-				preparedRadixBinding,
+				preparedBindings,
 			)
 		}
 		cwft.compile, err = compileCurrentPlan()
@@ -1049,7 +1049,7 @@ func rebuildPreparePlan(
 		if warningContext == nil {
 			warningContext = execCtx.reqCtx
 		}
-		warningContext = function.WithPersistedRadixBinding(warningContext, prepareStmt.legacyRadixBinding)
+		warningContext = prepareStmt.persistedBindings().apply(warningContext)
 		if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
 			warningContext = plan2.ForceCopyAddColumn(warningContext)
 		}
@@ -1058,7 +1058,7 @@ func rebuildPreparePlan(
 		defer compilerCtx.SetContext(currentContext)
 		compilerCtx.SetDatabase(prepareStmt.defaultDatabase)
 		defer compilerCtx.SetDatabase(currentDatabase)
-		bindingContext := function.WithPersistedRadixBinding(execCtx.reqCtx, prepareStmt.legacyRadixBinding)
+		bindingContext := prepareStmt.persistedBindings().apply(execCtx.reqCtx)
 		if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
 			bindingContext = plan2.ForceCopyAddColumn(bindingContext)
 		}
@@ -1905,7 +1905,7 @@ func initExecuteStmtParamWithResolverInSession(
 				compiler.SetDatabase(prepareStmt.defaultDatabase)
 				defer compiler.SetDatabase(database)
 				var buildErr error
-				planningCtx := function.WithPersistedRadixBinding(reqCtx, prepareStmt.legacyRadixBinding)
+				planningCtx := prepareStmt.persistedBindings().apply(reqCtx)
 				if strings.IndexByte(originSQL, '@') >= 0 {
 					planningCtx = plan2.WithPreparedUserVariableBindings(planningCtx, preparePlan.Plan)
 				}
@@ -3102,7 +3102,7 @@ func newPreparedCompile(
 		nil,
 		groupConcatMaxLenFloor,
 		nil,
-		&prepareStmt.legacyRadixBinding,
+		prepareStmt.persistedBindings(),
 	)
 	if err != nil {
 		if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -3137,7 +3137,7 @@ func createCompile(
 	preparedRetry *preparedExecutionRetry,
 	groupConcatMaxLenFloor uint64,
 	executionIntent *plan2.ExecutionIntent,
-	preparedRadixBinding *bool,
+	preparedBindings *preparedPersistedBindings,
 ) (retCompile *compile.Compile, err error) {
 
 	if executionIntent != nil {
@@ -3257,7 +3257,7 @@ func createCompile(
 	}
 	planBuilder := func(intent *plan2.ExecutionIntent) func(context.Context) (*plan2.Plan, error) {
 		build := preparedExecutionBuildPlanFunc(
-			ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, intent, preparedRadixBinding)
+			ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, intent, preparedBindings)
 		if hasMode {
 			build = withPreparedRetrySQLMode(ses, mode, build)
 		}
@@ -3488,6 +3488,29 @@ func withPreparedRetrySQLMode(
 	}
 }
 
+type preparedPersistedBindings struct {
+	legacyRadix       bool
+	legacyJSONDecimal bool
+}
+
+func (b *preparedPersistedBindings) apply(ctx context.Context) context.Context {
+	if b == nil {
+		return ctx
+	}
+	ctx = function.WithPersistedRadixBinding(ctx, b.legacyRadix)
+	return function.WithPersistedJSONDecimalBinding(ctx, b.legacyJSONDecimal)
+}
+
+func (prepareStmt *PrepareStmt) persistedBindings() *preparedPersistedBindings {
+	if prepareStmt == nil {
+		return nil
+	}
+	return &preparedPersistedBindings{
+		legacyRadix:       prepareStmt.legacyRadixBinding,
+		legacyJSONDecimal: prepareStmt.legacyJSONDecimalBinding,
+	}
+}
+
 func preparedExecutionBuildPlanFunc(
 	ses FeSession,
 	stmt tree.Statement,
@@ -3496,12 +3519,15 @@ func preparedExecutionBuildPlanFunc(
 	bindingDatabase string,
 	useBindingDatabase bool,
 	executionIntent *plan2.ExecutionIntent,
-	preparedRadixBinding *bool,
+	preparedBindings *preparedPersistedBindings,
 ) func(context.Context) (*plan2.Plan, error) {
-	// Retain only the authored policy value, never a mutable prepared handle
+	// Retain only the authored policy values, never a mutable prepared handle
 	// or a previous EXECUTE request context.
-	hasRadixBinding := preparedRadixBinding != nil
-	legacyRadixBinding := hasRadixBinding && *preparedRadixBinding
+	hasBindings := preparedBindings != nil
+	var bindings preparedPersistedBindings
+	if hasBindings {
+		bindings = *preparedBindings
+	}
 	var intent *plan2.ExecutionIntent
 	if executionIntent != nil {
 		copy := *executionIntent
@@ -3509,14 +3535,14 @@ func preparedExecutionBuildPlanFunc(
 	}
 	return func(ctx context.Context) (*plan2.Plan, error) {
 		compilerCtx := ses.GetTxnCompileCtx()
-		if hasRadixBinding {
+		if hasBindings {
 			previous := compilerCtx.GetContext()
 			base := previous
 			if base == nil {
 				base = ctx
 			}
-			ctx = function.WithPersistedRadixBinding(ctx, legacyRadixBinding)
-			compilerCtx.SetContext(function.WithPersistedRadixBinding(base, legacyRadixBinding))
+			ctx = bindings.apply(ctx)
+			compilerCtx.SetContext(bindings.apply(base))
 			defer compilerCtx.SetContext(previous)
 		}
 		if useBindingDatabase {

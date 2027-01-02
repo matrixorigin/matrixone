@@ -2376,6 +2376,9 @@ var supportedOperators = []FuncNew{
 					return newCheckResultWithSuccess(int(TextTimeCastOverload))
 				}
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
+					if isJSONDecimalCast(inputs[0].Oid, inputs[1].Oid) {
+						return newCheckResultWithSuccess(exactJSONDecimalCastOverload)
+					}
 					return newCheckResultWithSuccess(0)
 				}
 			}
@@ -2388,14 +2391,14 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: legacyImplicitCast,
+				eval: withHistoricalJSONDecimal(legacyImplicitCast),
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: NewExplicitCast,
+				eval: withHistoricalJSONDecimal(NewExplicitCast),
 			},
 			{
 				overloadId: 2,
@@ -2466,6 +2469,17 @@ var supportedOperators = []FuncNew{
 				overloadId: int(TextTimeCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       NewCast,
+			},
+			// Leave CAST 13 to its 4.2-dev owner.
+			exactJSONDecimalCastOverload: {
+				overloadId: exactJSONDecimalCastOverload,
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       NewCast,
+			},
+			ReleasedJSONDecimalCastOverload: {
+				overloadId: ReleasedJSONDecimalCastOverload,
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       verifiedReleaseJSONDecimal,
 			},
 		},
 	},

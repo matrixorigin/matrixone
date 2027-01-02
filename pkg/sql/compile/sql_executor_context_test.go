@@ -432,11 +432,12 @@ func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, language, storedBody, decodedBody string
-		legacy, radix                           bool
+		legacy, radix, exactJSONDec             bool
 	}{
 		{name: "marked SQL", language: "sql", storedBody: function.EncodeSQLUdfBody(body), decodedBody: body},
 		{name: "radix + POW SQL", language: "sql", storedBody: function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(body), true), decodedBody: body, radix: true},
 		{name: "radix only SQL", language: "sql", storedBody: function.EncodeSQLRadixBody(body, true), decodedBody: body, legacy: true, radix: true},
+		{name: "exact json decimal SQL", language: "sql", storedBody: function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(body), true), true), decodedBody: body, radix: true, exactJSONDec: true},
 		{name: "unmarked SQL", language: "sql", storedBody: body, decodedBody: body, legacy: true},
 		{
 			name: "opaque Python", language: "python",
@@ -485,6 +486,7 @@ func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
 			require.Equal(t, tc.decodedBody, udf.Body)
 			require.Equal(t, tc.legacy, udf.LegacyPower)
 			require.Equal(t, tc.radix, udf.RadixMagnitude)
+			require.Equal(t, tc.exactJSONDec, udf.ExactJSONDecimal)
 			require.Equal(t, tc.language, udf.Language)
 			require.NotNil(t, udf.SQLMode)
 			require.Equal(t, sqlMode, *udf.SQLMode)

@@ -233,12 +233,12 @@ func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
 	return false
 }
 
-// Mixed JSON/numeric equality is a typed comparison, not a shared key domain.
+// Include BOOL here because JSON/BOOL equality maps nonzero numbers to TRUE.
 // Retain it as a residual predicate; key extraction and equality propagation
 // must not replace either operand with the other physical representation.
 func isJSONNumericComparisonArgs(args []*plan.Expr) bool {
 	return len(args) == 2 && args[0] != nil && args[1] != nil &&
-		function.IsJSONNumericComparison(types.T(args[0].Typ.Id), types.T(args[1].Typ.Id))
+		function.IsMixedJSONComparison(types.T(args[0].Typ.Id), types.T(args[1].Typ.Id))
 }
 
 func isEquiCond(expr *plan.Expr, leftTags, rightTags map[int32]bool) bool {

@@ -100,6 +100,9 @@ func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Con
 	if legacy, explicit := function.PersistedRadixBinding(ctx.GetContext()); explicit {
 		bound = function.WithPersistedRadixBinding(bound, legacy)
 	}
+	if legacy, explicit := function.PersistedJSONDecimalBinding(ctx.GetContext()); explicit {
+		bound = function.WithPersistedJSONDecimalBinding(bound, legacy)
+	}
 	if archive, ok := ctx.GetContext().Value(tableDumpRadixReplayKey{}).(bool); ok {
 		bound = context.WithValue(bound, tableDumpRadixReplayKey{}, archive)
 	}
@@ -17515,6 +17518,7 @@ func (builder *QueryBuilder) bindView(
 	previousWarningContext := builder.compCtx.GetContext()
 	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
 	storedViewContext = function.WithPersistedRadixBinding(storedViewContext, !viewData.RadixMagnitude)
+	storedViewContext = function.WithPersistedJSONDecimalBinding(storedViewContext, !viewData.ExactJSONDecimal)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
 		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)

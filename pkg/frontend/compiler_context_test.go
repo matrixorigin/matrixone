@@ -352,12 +352,13 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, baseBody, revisionBody string
-		legacy, radix                bool
+		legacy, radix, exactJSONDec  bool
 	}{
-		{"released revision", function.EncodeSQLUdfBody(sql), sql, true, false},
-		{"current revision", sql, function.EncodeSQLUdfBody(sql), false, false},
-		{"current radix and power revision", sql, function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(sql), true), false, true},
-		{"radix only revision", function.EncodeSQLUdfBody(sql), function.EncodeSQLRadixBody(sql, true), true, true},
+		{"released revision", function.EncodeSQLUdfBody(sql), sql, true, false, false},
+		{"current revision", sql, function.EncodeSQLUdfBody(sql), false, false, false},
+		{"current radix and power revision", sql, function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(sql), true), false, true, false},
+		{"radix only revision", function.EncodeSQLUdfBody(sql), function.EncodeSQLRadixBody(sql, true), true, true, false},
+		{"exact json decimal revision", sql, function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(sql), true), true), false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			background.sql2result[candidateSQL] = resolveUdfCatalogResult(
@@ -393,6 +394,7 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 			require.Equal(t, sql, resolved.Body)
 			require.Equal(t, tc.legacy, resolved.LegacyPower)
 			require.Equal(t, tc.radix, resolved.RadixMagnitude)
+			require.Equal(t, tc.exactJSONDec, resolved.ExactJSONDecimal)
 			require.Equal(t, fingerprint, resolved.DefinitionFingerprint)
 			require.NotNil(t, resolved.SQLMode)
 			require.Equal(t, "ANSI_QUOTES", *resolved.SQLMode)

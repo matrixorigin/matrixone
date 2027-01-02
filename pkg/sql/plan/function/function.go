@@ -468,7 +468,8 @@ func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 func validFunctionOverloadID(fid, oIndex int32) bool {
 	return fid >= 0 && int(fid) < len(allSupportedFunctions) &&
 		int(fid) == allSupportedFunctions[fid].functionId &&
-		oIndex >= 0 && int(oIndex) < len(allSupportedFunctions[fid].Overloads)
+		oIndex >= 0 && int(oIndex) < len(allSupportedFunctions[fid].Overloads) &&
+		(fid != CAST || allSupportedFunctions[fid].Overloads[oIndex].retType != nil)
 }
 
 // IsConstant applies the existing folding policy, including prepare-time
@@ -648,7 +649,7 @@ func CanUseZoneMapComparison(overloadID int64, args []*plan.Expr) bool {
 			return false
 		}
 	case EQUAL, NULL_SAFE_EQUAL, NOT_EQUAL, GREAT_THAN, GREAT_EQUAL, LESS_THAN, LESS_EQUAL, BETWEEN:
-		if len(args) == 2 && args[0] != nil && args[1] != nil && IsJSONNumericComparison(types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)) {
+		if len(args) == 2 && args[0] != nil && args[1] != nil && IsMixedJSONComparison(types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)) {
 			return false
 		}
 		if len(args) == 0 {
@@ -769,6 +770,15 @@ func getFunctionByName(
 
 	checkInputs := mixedBitIntegerOperands(ctx, r.fid, args)
 	check := f.checkArgumentTypesWidening(checkInputs, stringDomainModes)
+	if r.fid == CAST && check.idx == exactJSONDecimalCastOverload {
+		if legacy, explicit := PersistedJSONDecimalBinding(ctx); explicit {
+			if legacy {
+				check.idx = ReleasedJSONDecimalCastOverload
+			}
+		} else if legacyJSONDecimalBinding(ctx) {
+			check.idx = 0
+		}
+	}
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
@@ -984,7 +994,12 @@ func GetFunctionByNameWithOverload(
 		return r, nil
 	}
 	f := allSupportedFunctions[r.fid]
-	if overloadID < 0 || int(overloadID) >= len(f.Overloads) {
+	// The binder requests either the ordinary or explicit cast. Both forms
+	// keep the exact or persisted-release wire ID for JSON decimal conversions.
+	if r.fid == CAST && (r.overloadId == exactJSONDecimalCastOverload || r.overloadId == ReleasedJSONDecimalCastOverload) && (overloadID == 0 || overloadID == 1) {
+		return r, nil
+	}
+	if !validFunctionOverloadID(r.fid, overloadID) || r.fid == CAST && overloadID == ReleasedJSONDecimalCastOverload {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d not found", name, overloadID)
 	}
 	if !f.bindsOverload(int(overloadID)) {
