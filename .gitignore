@@ -36,6 +36,7 @@
 !test/mongodb/test_compare_results.py
 *.sh
 !etc/launch-minio-local/tier-b/seed-nyc-tlc-iceberg.sh
+!etc/launch-tls/gen-certs.sh
 !optools/jstfu_bvt.sh
 !optools/images/gpu/stage-runtime-libs.sh
 !docs/mo-ha-deploy/mo-ha-deploy.sh
@@ -126,6 +127,10 @@ docker-compose-log/
 # docker-multi-cn-local-disk generated configuration files
 etc/docker-multi-cn-local-disk/*.toml
 !etc/docker-multi-cn-local-disk/launch.toml
+
+# keys and certificates from gen-certs.sh: never commit them
+etc/launch-tls/certs/
+etc/launch-tls/certs.*/
 
 # Allow Python SDK files
 !clients/python/matrixone/**/*.py

@@ -78,7 +78,14 @@ func BuildTimeWindowLayout(node *plan.Node) TimeWindowLayout {
 	return layout
 }
 
-// TimeWindowBoundaryType is the logical type exposed by `_wstart` and `_wend`.
+// timeWindowOutputType describes one projected boundary. A window end can
+// exceed year 9999. A TIMESTAMP start can also fall below the UTC lower bound.
+func timeWindowOutputType(typ plan.Type, name string) plan.Type {
+	typ.NotNullable = name == TimeWindowStart && types.T(typ.Id) != types.T_timestamp
+	return typ
+}
+
+// TimeWindowBoundaryType is the shared carrier type used by the operator.
 // DATE input windows can have sub-day boundaries, so their boundaries are
 // DATETIME. DATETIME and TIMESTAMP keep their wall-clock/instant semantics and
 // fractional scale.

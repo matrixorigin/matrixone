@@ -8321,7 +8321,8 @@ func TestCreateTableAsSelectTimeWindowBoundaryType(t *testing.T) {
 			for _, idx := range []int{0, 1} {
 				require.Equal(t, int32(test.oid), cols[idx].Typ.Id, cols[idx].Name)
 				require.Equal(t, test.scale, cols[idx].Typ.Scale, cols[idx].Name)
-				require.False(t, cols[idx].Default.NullAbility, cols[idx].Name)
+				wantNullable := idx == 1 || test.oid == types.T_timestamp
+				require.Equal(t, wantNullable, cols[idx].Default.NullAbility, cols[idx].Name)
 			}
 		})
 	}

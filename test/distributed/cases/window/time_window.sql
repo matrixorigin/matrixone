@@ -44,6 +44,10 @@ insert into time_window03 values ('2021-01-14 00:00:00', 34);
 insert into time_window03 values ('2020-01-16 12:00:12', 20);
 select * from time_window03;
 select _wstart, _wend, max(col2), min(col2) from time_window03 where ts > '2020-01-11 12:00:12.000' and ts < '2021-01-13 00:00:00.000' interval(ts, 100, day) fill(prev);
+-- The first DAY count that overflows int64 microseconds must not wrap the window grid.
+select _wstart, _wend, max(col2) from time_window03 interval(ts, 106751992, day);
+-- The largest representable DAY width covers both starts. Neither end fits DATETIME.
+select * from (select _wstart, _wend, max(col2) as peak from time_window03 interval(ts, 106751991, day) sliding(500000, day) limit 3) w order by _wstart;
 drop table time_window03;
 
 -- abnormal test: the aggr column is char/varchar/text
