@@ -1172,3 +1172,48 @@ func TestPipelineEdgeResetForReuseDrainsOldChannel(t *testing.T) {
 		t.Fatal("new channel not usable after ResetForReuse")
 	}
 }
+
+func TestPipelineEdgeOrdersDataBeforeEnd(t *testing.T) {
+	edge := NewPipelineEdge(2, 1)
+	signal := NewPipelineSignalToDirectly(batch.EmptyBatch, nil, nil)
+	require.True(t, edge.SendSignalWithContext(t.Context(), signal))
+	require.True(t, edge.SendEnd())
+	require.Len(t, edge.Ch2, 2)
+	require.Equal(t, EventData, (<-edge.Ch2).EventType)
+	require.Equal(t, EventEnd, (<-edge.Ch2).EventType)
+	require.False(t, edge.TrySendSignal(signal))
+	require.False(t, edge.SendSignalWithTimeout(signal, 0))
+	require.False(t, edge.SendDataDirect(t.Context(), batch.EmptyBatch, nil))
+	require.Empty(t, edge.Ch2)
+}
+
+func TestPipelineEdgeFullChannelOrdersAcceptedData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		edge := NewPipelineEdge(1, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		require.True(t, edge.SendDataDirect(ctx, batch.EmptyBatch, nil))
+		done := make(chan struct{})
+		var accepted bool
+		go func() {
+			defer close(done)
+			accepted = edge.SendDataDirect(ctx, batch.EmptyForConstFoldBatch, nil)
+		}()
+		defer func() { cancel(); <-done }()
+		synctest.Wait()
+		// A receive makes room at the same time the producer is retiring.
+		require.Len(t, edge.Ch2, 1)
+		require.Equal(t, EventData, (<-edge.Ch2).EventType)
+		require.True(t, edge.SendEnd())
+		synctest.Wait()
+		receiver := InitPipelineSignalReceiver(ctx, []*WaitRegister{edge})
+		if accepted {
+			_, data := receiver.receiveSignalOrTerminal(0)
+			require.Equal(t, EventData, data.EventType)
+			require.Same(t, batch.EmptyForConstFoldBatch, data.directly)
+		}
+		_, end := receiver.receiveSignalOrTerminal(0)
+		require.Equal(t, EventEnd, end.EventType)
+		require.Empty(t, edge.Ch2)
+	})
+}

@@ -114,6 +114,31 @@ func (ps *PipelineSpool) SendBatch(
 	return false, nil
 }
 
+// CancelUnsent rolls back the producer's most recent single-receiver send
+// when its notification failed. Only the producer owns the tail. Earlier
+// notifications may still be queued or in use by the receiver.
+func (ps *PipelineSpool) CancelUnsent(idx int, source *batch.Batch) error {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.aborted {
+		return ps.abortErr
+	}
+	r := &ps.rs[idx]
+	tail := (r.tail - 1) & r.andBase
+	slot := r.elements[tail]
+	msg := ps.shardPool[slot]
+	// Copying moves an owned payload into the spool. Return it before
+	// the producer retries locally or encodes the original batch remotely.
+	if msg.owned && len(msg.dataContent.ExtraBuf()) != 0 && len(source.ExtraBuf()) == 0 {
+		if err := source.MoveExtraBufferFrom(msg.dataContent, ps.cache.mp); err != nil {
+			return err
+		}
+	}
+	r.tail = tail
+	ps.recycleSlotLocked(slot)
+	return nil
+}
+
 // ReleaseCurrent force to release the last received one.
 func (ps *PipelineSpool) ReleaseCurrent(idx int) {
 	ps.mu.RLock()
@@ -304,15 +329,19 @@ func (ps *PipelineSpool) releaseCurrentLocked(idx int) {
 				ps.cleanSlotLocked(last)
 			}
 		} else if !ps.doRefCheck[last] || ps.shardRefs[last].TryRelease() {
-			msg := ps.shardPool[last]
-			ps.clearSlotLocked(last)
-			if msg.owned && msg.dataContent != nil {
-				ps.cache.put(msg.dataContent, msg.aliased)
-			}
-			ps.freeShardPool <- last
+			ps.recycleSlotLocked(last)
 		}
 		ps.rs[idx].flagLastPopRelease()
 	}
+}
+
+func (ps *PipelineSpool) recycleSlotLocked(slot uint32) {
+	msg := ps.shardPool[slot]
+	ps.clearSlotLocked(slot)
+	if msg.owned && msg.dataContent != nil {
+		ps.cache.put(msg.dataContent, msg.aliased)
+	}
+	ps.freeShardPool <- slot
 }
 
 func (ps *PipelineSpool) abortLocked() {

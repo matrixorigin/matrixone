@@ -107,16 +107,8 @@ func (dispatch *Dispatch) sendRemoteBatch(ctx context.Context, data []byte, rece
 	return outcome, err
 }
 
-func (dispatch *Dispatch) enqueueLocalBatch(proc *process.Process, receiver int, bat *batch.Batch) (bool, error) {
-	started := time.Now()
-	defer func() { dispatch.ctr.observation.localEnqueueTime += time.Since(started) }()
-	return dispatch.ctr.sp.SendBatch(proc.Ctx, receiver, bat, nil)
-}
-
-func (dispatch *Dispatch) notifyLocalBatch(proc *process.Process, receiver int) bool {
-	started := time.Now()
-	defer func() { dispatch.ctr.observation.localEnqueueTime += time.Since(started) }()
-	return dispatch.LocalRegs[receiver].SendData(proc.Ctx, dispatch.ctr.sp, receiver)
+func (ctr *container) recordLocalEnqueue(started time.Time) {
+	ctr.observation.localEnqueueTime += time.Since(started)
 }
 
 var (
@@ -158,7 +150,8 @@ func (ctr *container) removeIdxReceiver(idx int) {
 
 // common sender: send to all LocalReceiver
 func sendToAllLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
-	queryDone, err := ap.enqueueLocalBatch(proc, pSpool.SendToAllLocal, bat)
+	defer ap.ctr.recordLocalEnqueue(time.Now())
+	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, pSpool.SendToAllLocal, bat, nil)
 	if err != nil {
 		return queryDone, err
 	}
@@ -166,7 +159,7 @@ func sendToAllLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (
 		return true, process.ResolvePipelineSendError(proc, ap.LocalRegs...)
 	}
 	for i := range ap.LocalRegs {
-		if !ap.notifyLocalBatch(proc, i) {
+		if !ap.LocalRegs[i].SendData(proc.Ctx, ap.ctr.sp, i) {
 			return true, process.ResolvePipelineSendError(proc, ap.LocalRegs[i:]...)
 		}
 	}
@@ -342,7 +335,8 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 }
 
 func sendStrictLocalShuffle(ap *Dispatch, proc *process.Process, bat *batch.Batch, i int) (bool, error) {
-	queryDone, err := ap.enqueueLocalBatch(proc, i, bat)
+	defer ap.ctr.recordLocalEnqueue(time.Now())
+	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
 	if err != nil {
 		return queryDone, err
 	}
@@ -350,7 +344,7 @@ func sendStrictLocalShuffle(ap *Dispatch, proc *process.Process, bat *batch.Batc
 	if queryDone {
 		return true, process.ResolvePipelineSendError(proc, reg)
 	}
-	if !ap.notifyLocalBatch(proc, i) {
+	if !ap.LocalRegs[i].SendData(proc.Ctx, ap.ctr.sp, i) {
 		if err = process.ResolvePipelineSendError(proc, reg); err == nil {
 			err = context.Canceled
 		}
@@ -392,27 +386,41 @@ func sendToAllFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 	return sendToAllLocalFunc(bat, ap, proc)
 }
 
-func onlyOneRegToDealThis(sendto int, ap *Dispatch, proc *process.Process) bool {
-	return ap.notifyLocalBatch(proc, sendto)
-}
-
-// common sender: send to any LocalReceiver
-// if the reg which you want to send to is closed
-// send it to next one.
+// A local End retires just that receiver. Keep spool indexes stable and
+// try at most one rotation, including when End races with notification.
 func sendToAnyLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
-	sendto := ap.ctr.sendCnt % ap.ctr.localRegsCnt
-
-	queryDone, err := ap.enqueueLocalBatch(proc, sendto, bat)
-	if err != nil || queryDone {
-		return true, err
+	defer ap.ctr.recordLocalEnqueue(time.Now())
+	ctr := ap.ctr
+	for range ctr.localRegsCnt {
+		idx := ctr.sendCnt % ctr.localRegsCnt
+		reg := ap.LocalRegs[idx]
+		select {
+		case <-reg.Done():
+		default:
+			done, err := ctr.sp.SendBatch(proc.Ctx, idx, bat, nil)
+			if err != nil {
+				return true, err
+			}
+			if done {
+				return true, process.ResolvePipelineSendError(proc, reg)
+			}
+			if reg.SendData(proc.Ctx, ctr.sp, idx) {
+				ctr.sendCnt++
+				return false, nil
+			}
+			if err := ctr.sp.CancelUnsent(idx, bat); err != nil {
+				return true, err
+			}
+		}
+		if err := process.ResolvePipelineSendError(proc, reg); err != nil {
+			return true, err
+		}
+		if proc.Ctx.Err() != nil {
+			return true, nil
+		}
+		ctr.sendCnt++
 	}
-	if !onlyOneRegToDealThis(sendto, ap, proc) {
-		return true, nil
-	}
-
-	ap.ctr.sendCnt++
-
-	return false, nil
+	return true, nil
 }
 
 // common sender: send to any RemoteReceiver

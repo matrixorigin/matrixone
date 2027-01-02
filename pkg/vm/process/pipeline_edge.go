@@ -61,6 +61,9 @@ type PipelineEdge struct {
 
 	initOnce sync.Once
 
+	// Only sends that could not publish immediately need to rendezvous
+	// with the final terminal. Registration is protected by terminalMu.
+	pendingData sync.WaitGroup
 	terminalMu  sync.Mutex
 	terminalErr error
 
@@ -372,6 +375,9 @@ func (e *PipelineEdge) closeDoneLocked() {
 	if !e.doneClosed {
 		close(e.done)
 		e.doneClosed = true
+		// Blocked senders now have a ready cancellation case. Let any
+		// accepted data reach Ch2 before the terminal can be observed.
+		e.pendingData.Wait()
 	}
 }
 
@@ -453,11 +459,11 @@ func (e *PipelineEdge) publishTerminal(signal PipelineSignal) (PipelineSignal, b
 		// message.  Record it even when buffered data occupies Ch2.  Once all
 		// expected senders have ended, Done wakes the receiver; the receiver
 		// drains Ch2 first and then synthesizes any End that did not fit.
+		e.recordEndLocked()
 		select {
 		case e.Ch2 <- signal:
 		default:
 		}
-		e.recordEndLocked()
 		return signal, true, true
 	}
 
@@ -493,18 +499,11 @@ func (e *PipelineEdge) sendTerminalWithContext(ctx context.Context, signal Pipel
 }
 
 func (e *PipelineEdge) sendSignal(ctx context.Context, signal PipelineSignal) bool {
-	if e == nil {
+	if e == nil || e.Ch2 == nil {
 		return false
 	}
 	if signal.EventType.IsTerminal() {
 		return e.sendTerminalWithContext(ctx, signal)
-	}
-	e.initTerminalState()
-	e.terminalMu.Lock()
-	closedForData := e.doneClosed || e.fatalTerminal
-	e.terminalMu.Unlock()
-	if closedForData {
-		return false
 	}
 	if ctx == nil {
 		ctx = context.TODO()
@@ -512,18 +511,9 @@ func (e *PipelineEdge) sendSignal(ctx context.Context, signal PipelineSignal) bo
 	if ctx.Err() != nil {
 		return false
 	}
-	select {
-	case e.Ch2 <- signal:
-		return true
-	case <-ctx.Done():
-	case <-e.abrt:
-	case <-e.done:
-	}
-	return false
+	return e.publishData(signal, ctx)
 }
 
-// trySend is the non-blocking path for data signals. Terminal signals are
-// routed through trySendTerminal so Done() and Err() are updated consistently.
 func (e *PipelineEdge) trySend(signal PipelineSignal) bool {
 	if e == nil || e.Ch2 == nil {
 		return false
@@ -531,23 +521,39 @@ func (e *PipelineEdge) trySend(signal PipelineSignal) bool {
 	if signal.EventType.IsTerminal() {
 		return e.trySendTerminal(signal)
 	}
-	e.initTerminalState()
-	e.terminalMu.Lock()
-	closedForData := e.doneClosed || e.fatalTerminal
-	e.terminalMu.Unlock()
-	if closedForData {
-		return false
-	}
-	delivered := false
-	select {
-	case e.Ch2 <- signal:
-		delivered = true
-	default:
-	}
-	return delivered
+	return e.publishData(signal, nil)
 }
 
-// --- send helpers ---
+// A nil context selects a nonblocking attempt. Never wait for channel
+// capacity while holding the terminal lock.
+func (e *PipelineEdge) publishData(signal PipelineSignal, ctx context.Context) bool {
+	e.initTerminalState()
+	e.terminalMu.Lock()
+	if e.doneClosed {
+		e.terminalMu.Unlock()
+		return false
+	}
+	select {
+	case e.Ch2 <- signal:
+		e.terminalMu.Unlock()
+		return true
+	default:
+	}
+	if ctx == nil {
+		e.terminalMu.Unlock()
+		return false
+	}
+	e.pendingData.Add(1)
+	e.terminalMu.Unlock()
+	defer e.pendingData.Done()
+	select {
+	case e.Ch2 <- signal:
+		return true
+	case <-ctx.Done():
+	case <-e.done:
+	}
+	return false
+}
 
 // SendSignalWithTimeout sends data with an optional timeout. Terminal state is
 // published without blocking; in particular, End does not wait for Ch2 space.
