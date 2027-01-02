@@ -36,7 +36,7 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 							require.NoError(t, err)
 							defer mp.Free()
 
-							vecs := newVectorsWithNull([]types.Type{typ}, false, max(count, 1), m)
+							vecs := newVectors(t, []types.Type{typ}, true, max(count, 1), m)
 							defer func() {
 								for _, vec := range vecs {
 									vec.Free(m)
@@ -101,8 +101,8 @@ func TestIntHashMapIteratorLazyBuffers(t *testing.T) {
 		require.NoError(t, err)
 		defer nullable.Free()
 
-		nonNullVecs := newVectors([]types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
-		nullVecs := newVectorsWithNull([]types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
+		nonNullVecs := newVectors(t, []types.Type{types.T_int64.ToType()}, false, UnitLimit, m)
+		nullVecs := newVectors(t, []types.Type{types.T_int64.ToType()}, true, UnitLimit, m)
 		defer func() {
 			for _, vec := range append(nonNullVecs, nullVecs...) {
 				vec.Free(m)
@@ -261,7 +261,7 @@ func BenchmarkIntHashMapEncodeFlatFixed(b *testing.B) {
 				}
 				vecs := make([]*vector.Vector, columns)
 				for i := range vecs {
-					vec := newVector(UnitLimit+1, vecType.ToType(), mp, false, nil)
+					vec := generatedKey(b, mp, vecType.ToType(), UnitLimit+1, rowNumber)
 					b.Cleanup(func() { vec.Free(mp) })
 					if mode == "null-outside-range" {
 						vec.GetNulls().Add(UnitLimit)
@@ -293,7 +293,7 @@ func BenchmarkIntHashMapIteratorFirstInsert(b *testing.B) {
 			}
 			defer mp.Free()
 
-			vec := newVector(count, types.T_int64.ToType(), m, false, nil)
+			vec := generatedKey(b, m, types.T_int64.ToType(), count, rowNumber)
 			defer vec.Free(m)
 			vecs := []*vector.Vector{vec}
 

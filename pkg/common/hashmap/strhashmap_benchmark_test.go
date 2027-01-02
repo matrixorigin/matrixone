@@ -53,7 +53,7 @@ func BenchmarkStrHashIteratorFirstFind(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer hashMap.Free()
-			vec := newVector(count, types.T_varchar.ToType(), mp, false, nil)
+			vec := generatedKey(b, mp, types.T_varchar.ToType(), count, rowNumber)
 			defer vec.Free(mp)
 
 			b.ReportAllocs()
@@ -78,7 +78,7 @@ func BenchmarkStrHashIteratorReuseFind(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer hashMap.Free()
-			vec := newVector(count, types.T_varchar.ToType(), mp, false, nil)
+			vec := generatedKey(b, mp, types.T_varchar.ToType(), count, rowNumber)
 			defer vec.Free(mp)
 			itr := hashMap.NewIterator()
 			if _, _, err := itr.Find(0, count, []*vector.Vector{vec}); err != nil {
