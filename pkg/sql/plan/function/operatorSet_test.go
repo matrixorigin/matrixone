@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -2959,4 +2960,115 @@ func TestConditionalTemporalTextBoundaries(t *testing.T) {
 	raw := types.NewWithCharset(types.T_varchar, 3, 0, types.CharsetBinary)
 	_, ok := mixedConditionalStringType([]types.Type{d, raw})
 	require.False(t, ok)
+}
+
+func TestCaseDateIntegerStringDomain(t *testing.T) {
+	ctx := context.Background()
+	date := types.T_date.ToType()
+	boolean := types.T_bool.ToType()
+	json := types.T_json.ToType()
+	for _, tc := range []struct {
+		name   string
+		inputs []types.Type
+		width  int32
+		when   types.Type
+	}{
+		{"date is wider", []types.Type{boolean, types.T_int16.ToType(), date}, 10, boolean},
+		{"signed INT width", []types.Type{types.T_int32.ToType(), date, types.T_int32.ToType()}, 11, boolean},
+		{"unsigned BIGINT width", []types.Type{json, types.T_uint64.ToType(), date}, 20, json},
+		{"FLOAT16 WHEN integer THEN", []types.Type{types.T_float16.ToType(), types.T_int32.ToType(), date}, 11, boolean},
+		{"FLOAT16 WHEN date THEN", []types.Type{types.T_float16.ToType(), date, types.T_int32.ToType()}, 11, boolean},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, err := GetFunctionByName(ctx, "case", tc.inputs)
+			require.NoError(t, err)
+			ret := bound.GetReturnType()
+			require.Equal(t, types.T_varchar, ret.Oid)
+			require.Equal(t, tc.width, ret.Width)
+			casts, ok := bound.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			require.Equal(t, []types.Type{tc.when, ret, ret}, casts)
+			ordinary := allSupportedFunctions[CASE].checkArgumentTypesWidening(tc.inputs, nil)
+			require.Equal(t, succeedWithCast, ordinary.status)
+			require.Equal(t, ordinary.finalType[0], casts[0], "preserve WHEN target after ordinary widening")
+			speculative, ok := GetFunctionByNameWithoutError("case", tc.inputs)
+			require.True(t, ok)
+			require.Equal(t, ret, speculative.GetReturnType())
+			speculativeCasts, ok := speculative.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			require.Equal(t, casts, speculativeCasts)
+		})
+	}
+}
+
+func TestCaseDateIntegerStringDomainBoundaries(t *testing.T) {
+	ctx := context.Background()
+	cond := types.T_bool.ToType()
+	date := types.T_date.ToType()
+	integer := types.T_int32.ToType()
+	any := types.T_any.ToType()
+	inputs := []types.Type{cond, date, cond, integer, any}
+
+	args := make([]*plan.Expr, len(inputs))
+	args[4] = plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})
+	bound, err := GetCaseFunctionByArguments(ctx, inputs, args)
+	require.NoError(t, err)
+	ret := bound.GetReturnType()
+	require.Equal(t, types.T_varchar, ret.Oid)
+	require.Equal(t, int32(11), ret.Width)
+	casts, ok := bound.ShouldDoImplicitTypeCast()
+	require.True(t, ok)
+	require.Equal(t, []types.Type{cond, ret, cond, ret, ret}, casts)
+
+	for _, peer := range []types.T{
+		types.T_any, types.T_bool, types.T_bit, types.T_year, types.T_datetime,
+		types.T_float64, types.T_decimal64, types.T_varchar, types.T_varbinary,
+	} {
+		t.Run(peer.String(), func(t *testing.T) {
+			inputs := []types.Type{cond, date, cond, integer, peer.ToType()}
+			ordinary := allSupportedFunctions[CASE].checkArgumentTypesWidening(inputs, nil)
+			require.Equal(t, ordinary, caseDateIntegerCheck(inputs, nil, ordinary),
+				"a third value domain must keep its existing resolver")
+		})
+	}
+
+	// The expression-aware path must not mistake an unbound parameter for
+	// a literal NULL, nor turn a rejected condition into an admitted one.
+	unknownArgs := append([]*plan.Expr(nil), args...)
+	unknownArgs[4] = &plan.Expr{Typ: plan.Type{Id: int32(types.T_any)}, Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
+	ordinary := allSupportedFunctions[CASE].checkArgumentTypesWidening(inputs, nil)
+	require.Equal(t, ordinary, caseDateIntegerCheck(inputs, unknownArgs, ordinary))
+	badInputs := []types.Type{types.T_array_float32.ToType(), date, integer}
+	rejected := allSupportedFunctions[CASE].checkArgumentTypesWidening(badInputs, nil)
+	require.Equal(t, failedFunctionParametersWrong, rejected.status)
+	require.Equal(t, rejected, caseDateIntegerCheck(badInputs, nil, rejected))
+
+	for _, tc := range []struct {
+		name   string
+		ctx    context.Context
+		legacy func([]types.Type) checkResult
+	}{
+		{"native", WithMySQLConditionalBooleanContracts(ctx, false), legacyCaseBooleanCheck},
+		{"v4.2 replay", WithV42TableDumpBinding(ctx), func(input []types.Type) checkResult {
+			return caseCheck(nil, input)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, err := GetCaseFunctionByArguments(tc.ctx, inputs, args)
+			expected := tc.legacy(inputs)
+			switch expected.status {
+			case succeedWithCast:
+				require.NoError(t, err)
+				actual, ok := resolved.ShouldDoImplicitTypeCast()
+				require.True(t, ok)
+				require.Equal(t, expected.finalType, actual)
+			case succeedMatched:
+				require.NoError(t, err)
+				_, ok := resolved.ShouldDoImplicitTypeCast()
+				require.False(t, ok)
+			default:
+				require.Error(t, err)
+			}
+		})
+	}
 }

@@ -10718,6 +10718,8 @@ func bindFuncExprImplByPlanExpr(
 	if stringDomainModes != nil {
 		fGet, err = function.GetFunctionByNameWithStringDomainCheckModes(
 			ctx, name, lookupTypes, stringDomainModes)
+	} else if name == "case" {
+		fGet, err = function.GetCaseFunctionByArguments(ctx, lookupTypes, args)
 	} else {
 		fGet, err = function.GetFunctionByName(ctx, name, lookupTypes)
 	}

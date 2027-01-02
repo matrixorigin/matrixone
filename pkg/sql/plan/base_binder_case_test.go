@@ -1789,3 +1789,56 @@ func findPlanFunctionExpr(queryPlan *planpb.Plan, name string) *planpb.Expr {
 	}
 	return nil
 }
+
+func TestBuildCaseAndIfNullDateIntegerDomain(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		width    int32
+		first    types.T
+		second   types.T
+		prepared bool
+	}{
+		{"CASE", "select case when l_linenumber = 1 then l_partkey else l_shipdate end from lineitem", 11, types.T_int32, types.T_date, false},
+		{"IFNULL", "select ifnull(l_shipdate, l_linenumber) from lineitem", 11, types.T_int32, types.T_date, false},
+		{"implicit NULL else", "select case when l_linenumber = 1 then l_shipdate when l_linenumber = 2 then l_partkey end from lineitem", 11, types.T_date, types.T_int32, false},
+		{"FLOAT16 WHEN integer THEN", "select case when cast(l_quantity as float16) then l_linenumber else l_shipdate end from lineitem", 11, types.T_int32, types.T_date, false},
+		{"FLOAT16 WHEN date THEN", "select case when cast(l_quantity as float16) then l_shipdate else l_linenumber end from lineitem", 11, types.T_date, types.T_int32, false},
+		{"prepared condition", "select case when ? then l_receiptdate else l_orderkey end from lineitem", 20, types.T_date, types.T_int64, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := mustParseStmt(t, ctx, tc.sql)
+			query, err := BuildPlan(newTestCompiler(t, true), stmt, tc.prepared, nil)
+			require.NoError(t, err)
+			requireCase := func(query *planpb.Plan) {
+				t.Helper()
+				expr := findPlanFunctionExpr(query, "case")
+				require.NotNil(t, expr)
+				require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
+				require.Equal(t, tc.width, expr.Typ.Width)
+				args := expr.GetF().Args
+				require.GreaterOrEqual(t, len(args), 3)
+				second := 2
+				if len(args) == 5 {
+					second = 3 // the second THEN precedes the implicit NULL ELSE
+				}
+				for _, branch := range []struct {
+					arg    *Expr
+					source types.T
+				}{{args[1], tc.first}, {args[second], tc.second}} {
+					require.Equal(t, int32(types.T_varchar), branch.arg.Typ.Id)
+					require.True(t, isCastExpr(branch.arg))
+					require.Equal(t, int32(branch.source), branch.arg.GetF().Args[0].Typ.Id)
+				}
+			}
+			requireCase(query)
+			if tc.prepared {
+				require.NoError(t, NormalizePrepareParamRefs(ctx, query))
+				filled, err := FillValuesOfParamsInPlan(ctx, query, []any{"1"})
+				require.NoError(t, err)
+				requireCase(filled)
+			}
+		})
+	}
+}
