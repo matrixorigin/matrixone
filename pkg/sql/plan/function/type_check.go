@@ -311,66 +311,54 @@ func unixTimestampTypeMatch(overloads []overload, inputs []types.Type) checkResu
 	return result
 }
 
-// a fixed type match method.
+// Prefer the first exact match. For casts, keep the earliest signature
+// at the lowest cost so ties preserve the registered order.
 func fixedTypeMatch(overloads []overload, inputs []types.Type) checkResult {
-	minIndex := -1
-	minCost := math.MaxInt
-	for i, ov := range overloads {
-		if len(ov.args) != len(inputs) {
+	best, bestCost := -1, math.MaxInt
+	for i := range overloads {
+		args := overloads[i].args
+		if len(args) != len(inputs) {
 			continue
 		}
-
-		sta, cos := tryToMatch(inputs, ov.args)
-		if sta == matchFailed {
-			continue
-		} else if sta == matchDirectly {
+		status, cost := tryToMatch(inputs, args)
+		if status == matchDirectly {
 			return newCheckResultWithSuccess(i)
-		} else {
-			if cos < minCost {
-				minIndex = i
-				minCost = cos
-			}
+		}
+		if status == matchByCast && cost < bestCost {
+			best, bestCost = i, cost
 		}
 	}
-	if minIndex == -1 {
+	if best < 0 {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
 
-	castType := make([]types.Type, len(inputs))
-	ov := overloads[minIndex]
-	for i := range castType {
-		if ov.args[i] == inputs[i].Oid {
-			castType[i] = inputs[i]
-		} else {
-			castType[i] = ov.args[i].ToType()
-			SetTargetScaleFromSource(&inputs[i], &castType[i])
-		}
-	}
-	return newCheckResultWithCast(minIndex, castType)
-}
-
-// a fixed type match method without any type convert. (const null exception)
-// if all parameters were `constant null`, match the first one whose number of parameters was same.
-func fixedDirectlyTypeMatch(overload []overload, inputs []types.Type) checkResult {
-	for i, o := range overload {
-		if len(o.args) != len(inputs) {
+	args := overloads[best].args
+	targets := make([]types.Type, len(inputs))
+	for i, src := range inputs {
+		if args[i] == src.Oid {
+			targets[i] = src
 			continue
 		}
-		allSame := true
-		allNull := true
-		for j := range o.args {
-			if inputs[j].Oid == types.T_any {
-				continue
-			}
-			allNull = false
-			if o.args[j] != inputs[j].Oid {
-				allSame = false
-				break
+		targets[i] = args[i].ToType()
+		SetTargetScaleFromSource(&inputs[i], &targets[i])
+	}
+	return newCheckResultWithCast(best, targets)
+}
+
+// Untyped NULL matches any argument, including in an all-NULL call.
+func fixedDirectlyTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+nextSignature:
+	for i := range overloads {
+		args := overloads[i].args
+		if len(args) != len(inputs) {
+			continue
+		}
+		for j, arg := range args {
+			if oid := inputs[j].Oid; oid != types.T_any && oid != arg {
+				continue nextSignature
 			}
 		}
-		if allSame || allNull {
-			return newCheckResultWithSuccess(i)
-		}
+		return newCheckResultWithSuccess(i)
 	}
 	return newCheckResultWithFailure(failedFunctionParametersWrong)
 }
