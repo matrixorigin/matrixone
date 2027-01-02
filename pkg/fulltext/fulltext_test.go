@@ -15,7 +15,7 @@
 package fulltext
 
 import (
-	"fmt"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -254,836 +254,184 @@ func TestPatternNLFail(t *testing.T) {
 	}
 }
 
-func TestFullTextNL(t *testing.T) {
-
-	pattern := "apple banana"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_NL), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	sql, err := PatternToSql(s.Pattern, int64(tree.FULLTEXT_NL), "indextbl", "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	fmt.Println(sql)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	//fmt.Println(PatternListToString(s.Pattern))
-
-	// pretend adding records from database
-	// init the word "apple"
-	//apple_idx := word2idx["apple"]
-	//banna_idx := word2idx["banna"]
-	agghtab[0] = []uint8{uint8(2), uint8(2)}  // apple, banna
-	agghtab[1] = []uint8{uint8(3), uint8(0)}  // apple
-	agghtab[11] = []uint8{uint8(0), uint8(3)} // banna
-	agghtab[12] = []uint8{uint8(0), uint8(4)} // banna
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 4)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-		}
-
-		if len(result) > 0 {
-			test_result[key] = result[0]
-		}
-		i++
+func TestFullTextScores(t *testing.T) {
+	type document struct {
+		id    int
+		terms []uint8
+	}
+	docsNatural := []document{
+		{0, []uint8{2, 2}},
+		{1, []uint8{3, 0}},
+		{11, []uint8{0, 3}},
+		{12, []uint8{0, 4}},
+	}
+	docsDisjunction := []document{
+		{0, []uint8{2, 0, 0, 0}},
+		{1, []uint8{3, 0, 0, 0}},
+		{10, []uint8{0, 2, 0, 0}},
+		{11, []uint8{0, 3, 0, 0}},
+		{12, []uint8{0, 4, 0, 0}},
+		{20, []uint8{0, 0, 5, 0}},
+		{21, []uint8{0, 0, 6, 0}},
+		{22, []uint8{0, 0, 7, 0}},
+		{23, []uint8{0, 0, 8, 0}},
+		{30, []uint8{0, 0, 0, 1}},
+		{31, []uint8{0, 0, 0, 2}},
+		{32, []uint8{0, 0, 0, 3}},
+		{33, []uint8{0, 0, 0, 4}},
+	}
+	docsRequired := []document{
+		{0, []uint8{2, 2, 2, 2}},
+		{1, []uint8{3, 0, 0, 0}},
+		{11, []uint8{0, 3, 0, 0}},
+		{12, []uint8{0, 4, 0, 0}},
+		{21, []uint8{0, 0, 6, 0}},
+		{22, []uint8{0, 0, 7, 0}},
+		{23, []uint8{0, 0, 8, 0}},
+		{31, []uint8{0, 0, 0, 2}},
+		{32, []uint8{0, 0, 0, 3}},
+		{33, []uint8{0, 0, 0, 4}},
+	}
+	docsExcluded := []document{
+		{0, []uint8{2, 2, 0, 0}},
+		{1, []uint8{3, 0, 0, 0}},
+		{11, []uint8{0, 3, 0, 0}},
+		{12, []uint8{0, 4, 0, 0}},
+		{20, []uint8{0, 0, 5, 0}},
+		{21, []uint8{0, 0, 6, 0}},
+		{22, []uint8{0, 0, 7, 0}},
+		{23, []uint8{0, 0, 8, 0}},
+		{30, []uint8{0, 0, 0, 1}},
+		{31, []uint8{0, 0, 0, 2}},
+		{32, []uint8{0, 0, 0, 3}},
+		{33, []uint8{0, 0, 0, 4}},
+	}
+	docsMissingRequired := []document{
+		{0, []uint8{0, 2, 0, 0}},
+		{1, []uint8{0, 3, 0, 0}},
+		{11, []uint8{0, 0, 3, 0}},
+		{12, []uint8{0, 0, 4, 0}},
+	}
+	docsGroup := []document{
+		{0, []uint8{2, 2, 0, 0}},
+		{1, []uint8{3, 0, 5, 0}},
+		{11, []uint8{0, 3, 0, 0}},
+		{12, []uint8{0, 4, 0, 0}},
+		{20, []uint8{0, 0, 5, 0}},
+		{21, []uint8{0, 0, 6, 0}},
+		{22, []uint8{0, 0, 7, 0}},
+		{23, []uint8{0, 0, 8, 0}},
+	}
+	docsRequiredGroup := []document{
+		{0, []uint8{2, 2, 0}},
+		{1, []uint8{3, 0, 5}},
+		{11, []uint8{0, 3, 0}},
+		{12, []uint8{0, 4, 0}},
+		{20, []uint8{0, 0, 5}},
+		{21, []uint8{0, 0, 6}},
+		{22, []uint8{0, 0, 7}},
+		{23, []uint8{0, 0, 8}},
+	}
+	docsStar := []document{
+		{0, []uint8{2, 2, 0, 0}},
+		{1, []uint8{3, 0, 5, 0}},
+	}
+	docsPhrase := []document{
+		{0, []uint8{2, 2, 2, 2}},
+		{1, []uint8{3, 2, 0, 0}},
+		{10, []uint8{0, 2, 0, 0}},
+		{11, []uint8{0, 3, 0, 0}},
+		{12, []uint8{0, 4, 0, 0}},
+		{20, []uint8{0, 0, 5, 0}},
+		{21, []uint8{0, 0, 6, 0}},
+		{22, []uint8{0, 0, 7, 0}},
+		{23, []uint8{0, 0, 8, 0}},
+		{30, []uint8{0, 0, 0, 1}},
+		{31, []uint8{0, 0, 0, 2}},
+		{32, []uint8{0, 0, 0, 3}},
+		{33, []uint8{0, 0, 0, 4}},
 	}
 
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[11]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[12]
-	assert.Equal(t, ok, true)
-
-}
-
-func TestFullTextOr(t *testing.T) {
-
-	pattern := "apple banana"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	agghtab[0] = []uint8{uint8(2), uint8(2)}  // apple, banna
-	agghtab[1] = []uint8{uint8(3), uint8(0)}  // apple
-	agghtab[11] = []uint8{uint8(0), uint8(3)} // banna
-	agghtab[12] = []uint8{uint8(0), uint8(4)} // banna
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 4)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
+	for _, tc := range []struct {
+		name, pattern string
+		mode          int64
+		docs          []document
+		counts        []int64
+		matches       []int
+	}{
+		{"natural", "apple banana", int64(tree.FULLTEXT_NL), docsNatural, []int64{2, 3}, []int{0, 1, 11, 12}},
+		{"anyTerm", "apple banana", int64(tree.FULLTEXT_BOOLEAN), docsNatural, []int64{2, 3}, []int{0, 1, 11, 12}},
+		{"excludeOrange", "+apple -orange", int64(tree.FULLTEXT_BOOLEAN), docsNatural, []int64{2, 3}, []int{1}},
+		{"PlusOr", "+apple banana", int64(tree.FULLTEXT_BOOLEAN), docsNatural, []int64{2, 3}, []int{0, 1}},
+		{"Minus", "+apple -banana", int64(tree.FULLTEXT_BOOLEAN), docsNatural, []int64{2, 3}, []int{1}},
+		{"penalty", "+apple ~banana", int64(tree.FULLTEXT_BOOLEAN), docsNatural, []int64{2, 3}, []int{0, 1}},
+		{"disjunction", "we aRe so Happy", int64(tree.FULLTEXT_BOOLEAN), docsDisjunction, []int64{2, 3, 4, 4}, []int{0, 1, 10, 11, 12, 20, 21, 22, 23, 30, 31, 32, 33}},
+		// Required terms are joined in SQL. Slot zero counts hits of that join.
+		{"required", "+we +aRe +so +Happy", int64(tree.FULLTEXT_BOOLEAN), docsRequired, []int64{2, 3, 3, 3}, []int{0, 1}},
+		{"excluded", "+we -aRe -so -Happy", int64(tree.FULLTEXT_BOOLEAN), docsExcluded, []int64{2, 3, 4, 4}, []int{1}},
+		{"missingRequired", "we aRe so +Happy", int64(tree.FULLTEXT_BOOLEAN), docsMissingRequired, []int64{0, 2, 2, 0}, []int{}},
+		{"Group", "+we +(<are >so)", int64(tree.FULLTEXT_BOOLEAN), docsGroup, []int64{2, 3, 6, 0}, []int{0, 1}},
+		{"requiredGroup", "+we +also ~(<are >so)", int64(tree.FULLTEXT_BOOLEAN), docsRequiredGroup, []int64{2, 3, 6}, []int{0, 1}},
+		{"weightedGroup", "+we ~(<are >so)", int64(tree.FULLTEXT_BOOLEAN), docsRequiredGroup, []int64{2, 3, 6}, []int{0, 1}},
+		{"Star", "apple*", int64(tree.FULLTEXT_BOOLEAN), docsStar, []int64{2, 0, 0, 0}, []int{0, 1}},
+		{"Phrase", "\"we aRe so Happy\"", int64(tree.FULLTEXT_BOOLEAN), docsPhrase, []int64{2, 5, 5, 5}, []int{0}},
+	} {
+		for _, algo := range []struct {
+			name  string
+			value FullTextScoreAlgo
+		}{{"tfidf", ALGO_TFIDF}, {"bm25", ALGO_BM25}} {
+			t.Run(algo.name+"/"+tc.name, func(t *testing.T) {
+				s, err := NewSearchAccum("src", "index", tc.pattern, tc.mode, "", algo.value)
+				require.NoError(t, err)
+				sql, err := PatternToSql(s.Pattern, tc.mode, "idxtbl", "", algo.value)
+				require.NoError(t, err)
+				require.NotEmpty(t, sql)
+				s.Nrow = 100
+				s.AvgDocLen = 20
+				var matched []int
+				for _, doc := range tc.docs {
+					score, err := s.Eval(doc.terms, 15, tc.counts)
+					require.NoError(t, err)
+					if len(score) == 0 {
+						continue
+					}
+					require.Len(t, score, 1)
+					require.False(t, math.IsNaN(float64(score[0])) || math.IsInf(float64(score[0]), 0), "document %d: %v", doc.id, score)
+					matched = append(matched, doc.id)
+				}
+				require.ElementsMatch(t, tc.matches, matched)
+			})
 		}
-
-		if len(result) > 0 {
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[11]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[12]
-	assert.Equal(t, ok, true)
-
-}
-
-func TestFullTextPlusPlus(t *testing.T) {
-
-	pattern := "+apple -orange"
-	//pattern := "+apple +banana -orange"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	//fmt.Printf("PATTERN %v\n", s.Pattern)
-	// [(join 0 (+ (text 0 apple)) (+ (text 0 banana))) (- (text orange))]
-	agghtab[0] = []uint8{uint8(2), uint8(2)}  // join
-	agghtab[1] = []uint8{uint8(3), uint8(0)}  // join
-	agghtab[11] = []uint8{uint8(0), uint8(3)} // orange
-	agghtab[12] = []uint8{uint8(0), uint8(4)} // ornage
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 4)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, false)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[11]
-	assert.Equal(t, ok, false)
-	_, ok = test_result[12]
-	assert.Equal(t, ok, false)
-}
-
-func TestFullTextPlusOr(t *testing.T) {
-
-	pattern := "+apple banana"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	agghtab[0] = []uint8{uint8(2), uint8(2)}  // apple, banna
-	agghtab[1] = []uint8{uint8(3), uint8(0)}  // apple
-	agghtab[11] = []uint8{uint8(0), uint8(3)} // banna
-	agghtab[12] = []uint8{uint8(0), uint8(4)} // banna
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 4)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[11]
-	assert.Equal(t, ok, false)
-	_, ok = test_result[12]
-	assert.Equal(t, ok, false)
-}
-
-func TestFullTextMinus(t *testing.T) {
-
-	pattern := "+apple -banana"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	agghtab[0] = []uint8{uint8(2), uint8(2)}  // apple, banna
-	agghtab[1] = []uint8{uint8(3), uint8(0)}  // apple
-	agghtab[11] = []uint8{uint8(0), uint8(3)} // banna
-	agghtab[12] = []uint8{uint8(0), uint8(4)} // banna
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 4)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, false)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[11]
-	assert.Equal(t, ok, false)
-	_, ok = test_result[12]
-	assert.Equal(t, ok, false)
-
-}
-
-func TestFullTextTilda(t *testing.T) {
-
-	pattern := "+apple ~banana"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	agghtab[0] = []uint8{uint8(2), uint8(2)}  // apple, banna
-	agghtab[1] = []uint8{uint8(3), uint8(0)}  // apple
-	agghtab[11] = []uint8{uint8(0), uint8(3)} // banna
-	agghtab[12] = []uint8{uint8(0), uint8(4)} // banna
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 4)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[11]
-	assert.Equal(t, ok, false)
-	_, ok = test_result[12]
-	assert.Equal(t, ok, false)
-}
-
-func TestFullText1(t *testing.T) {
-
-	pattern := "we aRe so Happy"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {we, are, so, happy}
-	// we
-	agghtab[0] = []uint8{uint8(2), uint8(0), uint8(0), uint8(0)} // we
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(0), uint8(0)} // we
-
-	// are
-	agghtab[10] = []uint8{uint8(0), uint8(2), uint8(0), uint8(0)} // are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0), uint8(0)} // are
-
-	// so
-	agghtab[20] = []uint8{uint8(0), uint8(0), uint8(5), uint8(0)}
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6), uint8(0)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7), uint8(0)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8), uint8(0)}
-
-	// so
-	agghtab[30] = []uint8{uint8(0), uint8(0), uint8(0), uint8(1)}
-	agghtab[31] = []uint8{uint8(0), uint8(0), uint8(0), uint8(2)}
-	agghtab[32] = []uint8{uint8(0), uint8(0), uint8(0), uint8(3)}
-	agghtab[33] = []uint8{uint8(0), uint8(0), uint8(0), uint8(4)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-	aggcnt[2] = 4
-	aggcnt[3] = 4
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	ids := []int{0, 1, 10, 11, 12, 20, 21, 22, 23, 30, 31, 32, 33}
-
-	for _, id := range ids {
-		_, ok = test_result[id]
-		assert.Equal(t, ok, true)
 	}
 }
 
-func TestFullText2(t *testing.T) {
-
-	pattern := "+we +aRe +so +Happy"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {we, are, so, happy}
-	// we
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(2), uint8(2)} // we, are
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(0), uint8(0)} // we
-
-	// are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0), uint8(0)} // are
-
-	// so
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6), uint8(0)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7), uint8(0)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8), uint8(0)}
-
-	// so
-	agghtab[31] = []uint8{uint8(0), uint8(0), uint8(0), uint8(2)}
-	agghtab[32] = []uint8{uint8(0), uint8(0), uint8(0), uint8(3)}
-	agghtab[33] = []uint8{uint8(0), uint8(0), uint8(0), uint8(4)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-	aggcnt[2] = 3
-	aggcnt[3] = 3
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
+func TestRankingWithDocumentLength(t *testing.T) {
+	// N/df = 10, so the squared inverse document frequency is one.
+	for _, tc := range []struct {
+		name   string
+		algo   FullTextScoreAlgo
+		avg    float64
+		length int64
+		want   float64
+	}{
+		{"tfidf", ALGO_TFIDF, 20, 10, 2},
+		{"short", ALGO_BM25, 20, 10, 5.0 / 2.9375},
+		{"average", ALGO_BM25, 20, 20, 5.0 / 3.5},
+		{"long", ALGO_BM25, 20, 40, 5.0 / 4.625},
+		{"missing average", ALGO_BM25, 0, 10, 2},
+		{"missing lengths", ALGO_BM25, 0, 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewSearchAccum("src", "index", "apple", int64(tree.FULLTEXT_BOOLEAN), "", tc.algo)
+			require.NoError(t, err)
+			s.Nrow = 100
+			s.AvgDocLen = tc.avg
+			result, err := s.Eval([]uint8{2}, tc.length, []int64{10})
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.InDelta(t, tc.want, result[0], 1e-6)
+		})
 	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-
-}
-
-func TestFullText3(t *testing.T) {
-
-	pattern := "+we -aRe -so -Happy"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {we, are, so, happy}
-	// we
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(0), uint8(0)} // we, are
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(0), uint8(0)} // we
-
-	// are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0), uint8(0)} // are
-
-	// so
-	agghtab[20] = []uint8{uint8(0), uint8(0), uint8(5), uint8(0)}
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6), uint8(0)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7), uint8(0)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8), uint8(0)}
-
-	// happy
-	agghtab[30] = []uint8{uint8(0), uint8(0), uint8(0), uint8(1)}
-	agghtab[31] = []uint8{uint8(0), uint8(0), uint8(0), uint8(2)}
-	agghtab[32] = []uint8{uint8(0), uint8(0), uint8(0), uint8(3)}
-	agghtab[33] = []uint8{uint8(0), uint8(0), uint8(0), uint8(4)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-	aggcnt[2] = 4
-	aggcnt[3] = 4
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-}
-
-func TestFullText5(t *testing.T) {
-
-	pattern := "we aRe so +Happy"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// [(+ (text 0 happy)) (text 1 we) (text 2 are) (text 3 so)]
-	// {we, are, so, happy}
-	// we
-	agghtab[0] = []uint8{uint8(0), uint8(2), uint8(0), uint8(0)} // we
-	agghtab[1] = []uint8{uint8(0), uint8(3), uint8(0), uint8(0)} // we
-
-	// are
-	agghtab[11] = []uint8{uint8(0), uint8(0), uint8(3), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(0), uint8(4), uint8(0)} // are
-
-	aggcnt[1] = 2
-	aggcnt[2] = 2
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	assert.Equal(t, len(test_result), 0)
-
-}
-
-func TestFullTextGroup(t *testing.T) {
-
-	pattern := "+we +(<are >so)"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {we, are, so, happy}
-	// we
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(0), uint8(0)} // we, are
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(5), uint8(0)} // we, so
-
-	// are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0), uint8(0)} // are
-
-	// so
-	agghtab[20] = []uint8{uint8(0), uint8(0), uint8(5), uint8(0)}
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6), uint8(0)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7), uint8(0)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8), uint8(0)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-	aggcnt[2] = 6
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-}
-
-func TestFullTextJoinGroupTilda(t *testing.T) {
-
-	pattern := "+we +also ~(<are >so)"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {(we, also), are, so}
-	// (we, also)
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(0)} // (we, also), are
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(5)} // (we, also), so
-
-	// are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0)} // are
-
-	// so
-	agghtab[20] = []uint8{uint8(0), uint8(0), uint8(5)}
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-	aggcnt[2] = 6
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	assert.Equal(t, 2, len(test_result))
-}
-
-func TestFullTextGroupTilda(t *testing.T) {
-
-	pattern := "+we ~(<are >so)"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {we, are, so}
-	// we
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(0)} // we, are
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(5)} // we, so
-
-	// are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0)} // are
-
-	// so
-	agghtab[20] = []uint8{uint8(0), uint8(0), uint8(5)}
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 3
-	aggcnt[2] = 6
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-	assert.Equal(t, 2, len(test_result))
-}
-
-func TestFullTextStar(t *testing.T) {
-
-	pattern := "apple*"
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	//fmt.Println(PatternListToString(s.Pattern))
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {apple*}
-	// apple*
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(0), uint8(0)} // we, are
-	agghtab[1] = []uint8{uint8(3), uint8(0), uint8(5), uint8(0)} // we, so
-
-	aggcnt[0] = 2
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
-	_, ok = test_result[1]
-	assert.Equal(t, ok, true)
-
-}
-
-func TestFullTextPhrase(t *testing.T) {
-
-	pattern := "\"we aRe so Happy\""
-	s, err := NewSearchAccum("src", "index", pattern, int64(tree.FULLTEXT_BOOLEAN), "", ALGO_TFIDF)
-	require.Nil(t, err)
-
-	sql, err := PatternToSql(s.Pattern, int64(tree.FULLTEXT_BOOLEAN), "idxtbl", "", ALGO_TFIDF)
-	require.Nil(t, err)
-	fmt.Println(sql)
-
-	agghtab := make(map[any][]uint8)
-	aggcnt := make([]int64, 64)
-
-	// {we, are, so, happy}
-	// we
-	agghtab[0] = []uint8{uint8(2), uint8(2), uint8(2), uint8(2)} // we
-	agghtab[1] = []uint8{uint8(3), uint8(2), uint8(0), uint8(0)} // we
-
-	// are
-	agghtab[10] = []uint8{uint8(0), uint8(2), uint8(0), uint8(0)} // are
-	agghtab[11] = []uint8{uint8(0), uint8(3), uint8(0), uint8(0)} // are
-	agghtab[12] = []uint8{uint8(0), uint8(4), uint8(0), uint8(0)} // are
-
-	// so
-	agghtab[20] = []uint8{uint8(0), uint8(0), uint8(5), uint8(0)}
-	agghtab[21] = []uint8{uint8(0), uint8(0), uint8(6), uint8(0)}
-	agghtab[22] = []uint8{uint8(0), uint8(0), uint8(7), uint8(0)}
-	agghtab[23] = []uint8{uint8(0), uint8(0), uint8(8), uint8(0)}
-
-	// so
-	agghtab[30] = []uint8{uint8(0), uint8(0), uint8(0), uint8(1)}
-	agghtab[31] = []uint8{uint8(0), uint8(0), uint8(0), uint8(2)}
-	agghtab[32] = []uint8{uint8(0), uint8(0), uint8(0), uint8(3)}
-	agghtab[33] = []uint8{uint8(0), uint8(0), uint8(0), uint8(4)}
-
-	aggcnt[0] = 2
-	aggcnt[1] = 5
-	aggcnt[2] = 5
-	aggcnt[3] = 5
-
-	s.Nrow = 100
-
-	test_result := make(map[any]float32, 13)
-	// eval
-	i := 0
-	for key := range agghtab {
-		var result []float32
-		docvec := agghtab[key]
-		//fmt.Printf("docvec %v %v\n", key, docvec)
-		for _, p := range s.Pattern {
-			result, err = p.Eval(s, docvec, 0, aggcnt, float32(1.0), result)
-			require.Nil(t, err)
-			//fmt.Printf("result %v\n", result)
-		}
-
-		if len(result) > 0 {
-			//fmt.Printf("result %v %f\n", key, result[0])
-			test_result[key] = result[0]
-		}
-		i++
-	}
-
-	var ok bool
-	_, ok = test_result[0]
-	assert.Equal(t, ok, true)
 }
 
 func TestFullTextCombine(t *testing.T) {
