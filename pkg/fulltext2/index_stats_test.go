@@ -169,6 +169,7 @@ func TestMoIndexStatsFulltext2GenerationCaptureRetry(t *testing.T) {
 	sp, mp := mockSqlProc(t)
 	op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
 	op.EXPECT().Txn().Return(txn.TxnMeta{SnapshotTS: timestamp.Timestamp{PhysicalTime: 100}}).AnyTimes()
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 100}).AnyTimes()
 	sp.Proc.Base.TxnOperator = op
 	reads := 0
 	swapRunSql(t, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
