@@ -24,6 +24,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newEnumComparisonMock(t *testing.T) *MockOptimizer {
+	t.Helper()
+	mock := newMySQLSpecialOrderMock()
+	cleanupMockProcess(t, mock.ctxt.GetProcess())
+	return mock
+}
+
 func TestEnumLikeRespectsBinaryOperands(t *testing.T) {
 	for _, tc := range []struct {
 		query string
@@ -35,7 +42,7 @@ func TestEnumLikeRespectsBinaryOperands(t *testing.T) {
 		{"select e like 'l#_%' escape binary '#' from enum_order_t", uint32(types.CharsetBinary)},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			mock := newMySQLSpecialOrderMock()
+			mock := newEnumComparisonMock(t)
 			mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = types.EnumCollationGeneralCI
 			p, err := runOneStmt(mock, t, tc.query)
 			require.NoError(t, err)
@@ -64,21 +71,23 @@ func TestEnumLiteralListUsesStoredOrdinals(t *testing.T) {
 		{"select e in ('high', 'low ') from enum_order_t", "in", types.EnumCollationUTF8Bin, []types.Enum{1, 3}},
 		{"select e not in ('LOW', 'mid', 'low') from enum_order_t", "not_in", types.EnumCollationGeneralCI, []types.Enum{1, 2}},
 	} {
-		mock := newMySQLSpecialOrderMock()
-		mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = tc.collation
-		p, err := runOneStmt(mock, t, tc.sql)
-		require.NoError(t, err)
-		found := groupedNumericFunctions(p, tc.op)
-		require.Len(t, found, 1)
-		args := found[0].GetF().Args
-		require.NotNil(t, args[0].GetCol())
-		require.Equal(t, int32(types.T_enum), args[0].Typ.Id)
-		list, err := ConstantFold(nil, args[1], mock.ctxt.GetProcess(), false, true)
-		require.NoError(t, err)
-		require.NotNil(t, list.GetVec())
-		keys := vector.NewVec(types.T_any.ToType())
-		require.NoError(t, keys.UnmarshalBinary(list.GetVec().Data))
-		require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](keys))
+		t.Run(tc.op, func(t *testing.T) {
+			mock := newEnumComparisonMock(t)
+			mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = tc.collation
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			found := groupedNumericFunctions(p, tc.op)
+			require.Len(t, found, 1)
+			args := found[0].GetF().Args
+			require.NotNil(t, args[0].GetCol())
+			require.Equal(t, int32(types.T_enum), args[0].Typ.Id)
+			list, err := ConstantFold(nil, args[1], mock.ctxt.GetProcess(), false, true)
+			require.NoError(t, err)
+			require.NotNil(t, list.GetVec())
+			keys := vector.NewVec(types.T_any.ToType())
+			require.NoError(t, keys.UnmarshalBinary(list.GetVec().Data))
+			require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](keys))
+		})
 	}
 }
 
@@ -89,7 +98,7 @@ func TestEnumInUsesBinaryCollationForTheWholeList(t *testing.T) {
 		"select e in (binary 'none', 'LOW', 1) from enum_order_t",
 	} {
 		t.Run(query, func(t *testing.T) {
-			mock := newMySQLSpecialOrderMock()
+			mock := newEnumComparisonMock(t)
 			mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = types.EnumCollationGeneralCI
 			p, err := runOneStmt(mock, t, query)
 			require.NoError(t, err)
@@ -107,7 +116,7 @@ func TestEnumLiteralSubqueryComparisonUsesStoredOrdinal(t *testing.T) {
 		"select 'missing' in (select distinct e from enum_order_t)",
 	} {
 		t.Run(query, func(t *testing.T) {
-			mock := newMySQLSpecialOrderMock()
+			mock := newEnumComparisonMock(t)
 			mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = types.EnumCollationGeneralCI
 			p, err := runOneStmt(mock, t, query)
 			require.NoError(t, err)
@@ -116,7 +125,7 @@ func TestEnumLiteralSubqueryComparisonUsesStoredOrdinal(t *testing.T) {
 	}
 
 	// Empty display values can denote both ordinal zero and an empty member.
-	mock := newMySQLSpecialOrderMock()
+	mock := newEnumComparisonMock(t)
 	typ := &mock.ctxt.tables["enum_order_t"].Cols[1].Typ
 	var err error
 	typ.Enumvalues, typ.EnumEncoding, err = types.EncodeEnumMembers([]string{"", "low"})
@@ -162,7 +171,7 @@ func TestExplicitCollationConflicts(t *testing.T) {
 		"select regexp_replace('a' collate utf8mb4_general_ci, 'A' collate utf8mb4_bin, 'X', 1, 0, 'u')",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
+			_, err := runOneStmt(newEnumComparisonMock(t), t, sql)
 			require.ErrorContains(t, err, "Illegal mix of collations")
 			var mix *moerr.Error
 			require.ErrorAs(t, err, &mix)
@@ -175,12 +184,12 @@ func TestCollatedRangeEvaluatesSubjectOnce(t *testing.T) {
 	for _, op := range []string{"between", "not between"} {
 		for _, bound := range []string{"'0' collate utf8mb4_unicode_ci", "lower('0' collate utf8mb4_unicode_ci)"} {
 			sql := "select cast(rand() as char) " + op + " " + bound + " and v from enum_order_t"
-			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
+			p, err := runOneStmt(newEnumComparisonMock(t), t, sql)
 			require.NoError(t, err, sql)
 			require.Len(t, groupedNumericFunctions(p, "rand"), 1, sql)
 		}
 		for _, subject := range []string{"cast(rand() as char)", "cast(rand() as binary)"} {
-			mock := newMySQLSpecialOrderMock()
+			mock := newEnumComparisonMock(t)
 			mock.ctxt.tables["enum_order_t"].Cols[3].Typ.EnumEncoding = types.EnumCollationGeneralCI
 			sql := "select " + subject + " " + op + " v and binary v from enum_order_t"
 			p, err := runOneStmt(mock, t, sql)
