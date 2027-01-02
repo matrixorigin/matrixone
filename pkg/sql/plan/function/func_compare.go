@@ -16,7 +16,9 @@ package function
 
 import (
 	"bytes"
+	"cmp"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -25,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
+	"golang.org/x/sys/cpu"
 )
 
 func otherCompareOperatorSupports(typ1, typ2 types.Type) bool {
@@ -70,35 +73,7 @@ func jsonOrderingWithStringNotSupported(inputs []types.Type) bool {
 }
 
 func equalAndNotEqualOperatorSupports(typ1, typ2 types.Type) bool {
-	if isDatetimeTimestampComparison(typ1, typ2) {
-		return true
-	}
-	if typ1.Oid != typ2.Oid {
-		return false
-	}
-	switch typ1.Oid {
-	case types.T_bool:
-	case types.T_bit:
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-	case types.T_float32, types.T_float64:
-	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
-	case types.T_char, types.T_varchar:
-	case types.T_date, types.T_datetime:
-	case types.T_timestamp, types.T_time:
-	case types.T_blob, types.T_text, types.T_datalink:
-	case types.T_binary, types.T_varbinary:
-	case types.T_json:
-	case types.T_uuid:
-	case types.T_Rowid:
-	case types.T_array_float32, types.T_array_float64:
-	case types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8:
-	case types.T_enum:
-	case types.T_year:
-	default:
-		return false
-	}
-	return true
+	return otherCompareOperatorSupports(typ1, typ2) || (typ1.Oid == types.T_enum && typ2.Oid == types.T_enum)
 }
 
 func compareDatetimeAndTimestamp(
@@ -265,320 +240,487 @@ func fullPrecisionTemporalNullSafeEqual(parameters []*vector.Vector, result vect
 	}, selectList)
 }
 
-func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
+type comparisonOp uint8
 
-	switch paramType.Oid {
-	case types.T_bool:
-		return opBinaryFixedFixedToFixedNullSafe[bool](parameters, rs, proc, length, func(a, b bool) bool {
-			return a == b
-		}, selectList)
-	case types.T_bit:
-		return opBinaryFixedFixedToFixedNullSafe[uint64](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a == b
-		}, selectList)
-	case types.T_int8:
-		return opBinaryFixedFixedToFixedNullSafe[int8](parameters, rs, proc, length, func(a, b int8) bool {
-			return a == b
-		}, selectList)
-	case types.T_int16:
-		return opBinaryFixedFixedToFixedNullSafe[int16](parameters, rs, proc, length, func(a, b int16) bool {
-			return a == b
-		}, selectList)
-	case types.T_int32:
-		return opBinaryFixedFixedToFixedNullSafe[int32](parameters, rs, proc, length, func(a, b int32) bool {
-			return a == b
-		}, selectList)
-	case types.T_int64:
-		return opBinaryFixedFixedToFixedNullSafe[int64](parameters, rs, proc, length, func(a, b int64) bool {
-			return a == b
-		}, selectList)
-	case types.T_uint8:
-		return opBinaryFixedFixedToFixedNullSafe[uint8](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a == b
-		}, selectList)
-	case types.T_uint16:
-		return opBinaryFixedFixedToFixedNullSafe[uint16](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a == b
-		}, selectList)
-	case types.T_uint32:
-		return opBinaryFixedFixedToFixedNullSafe[uint32](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a == b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixedNullSafe[uint64](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a == b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixedNullSafe[types.Uuid](parameters, rs, proc, length, func(a, b types.Uuid) bool {
-			return a == b
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixedNullSafe[float32](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a == b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixedNullSafe[float32](parameters, rs, proc, length, func(a, b float32) bool {
-			return a == b
-		}, selectList)
-	case types.T_float64:
-		return opBinaryFixedFixedToFixedNullSafe[float64](parameters, rs, proc, length, func(a, b float64) bool {
-			return a == b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, equalJSONBytes, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary,
-		types.T_datalink, types.T_geometry, types.T_geometry32:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, bytes.Equal, selectList)
-	case types.T_array_float32:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-			return types.ArrayCompare[float32](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_float64:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-			return types.ArrayCompare[float64](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.BF16](v1)
-			_v2 := types.BytesToArray[types.BF16](v2)
-			return types.ArrayElementCompare[types.BF16](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.Float16](v1)
-			_v2 := types.BytesToArray[types.Float16](v2)
-			return types.ArrayElementCompare[types.Float16](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[int8](v1)
-			_v2 := types.BytesToArray[int8](v2)
-			return types.ArrayElementCompare[int8](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[uint8](v1)
-			_v2 := types.BytesToArray[uint8](v2)
-			return types.ArrayElementCompare[uint8](_v1, _v2) == 0
-		}, selectList)
-	case types.T_date:
-		return opBinaryFixedFixedToFixedNullSafe[types.Date](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a == b
-		}, selectList)
-	case types.T_datetime:
-		return opBinaryFixedFixedToFixedNullSafe[types.Datetime](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a == b
-		}, selectList)
-	case types.T_time:
-		return opBinaryFixedFixedToFixedNullSafe[types.Time](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a == b
-		}, selectList)
-	case types.T_timestamp:
-		return opBinaryFixedFixedToFixedNullSafe[types.Timestamp](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a == b
-		}, selectList)
-	case types.T_decimal64:
-		return opBinaryFixedFixedToFixedNullSafe[types.Decimal64](parameters, rs, proc, length, func(a, b types.Decimal64) bool {
-			return a == b
-		}, selectList)
-	case types.T_decimal128:
-		return opBinaryFixedFixedToFixedNullSafe[types.Decimal128](parameters, rs, proc, length, func(a, b types.Decimal128) bool {
-			return a == b
-		}, selectList)
-	case types.T_decimal256:
-		return opBinaryFixedFixedToFixedNullSafe[types.Decimal256](parameters, rs, proc, length, func(a, b types.Decimal256) bool {
-			return a == b
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixedNullSafe[types.Rowid](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return a.EQ(&b)
-		}, selectList)
-	case types.T_enum:
-		return opBinaryFixedFixedToFixedNullSafe[types.Enum](parameters, rs, proc, length, func(a, b types.Enum) bool {
-			return a == b
-		}, selectList)
-	case types.T_year:
-		return opBinaryFixedFixedToFixedNullSafe[types.MoYear](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a == b
-		}, selectList)
-	}
-	panic("unreached code")
+const (
+	cmpEQ comparisonOp = iota
+	cmpNE
+	cmpLT
+	cmpLE
+	cmpGT
+	cmpGE
+	cmpNullSafeEQ
+)
+
+func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpEQ.eval(parameters, result, proc, length, selectList)
 }
 
-// should convert to c.Numeric next.
-func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
-		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
-			return left == right
-		}, selectList)
-	}
+func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpNE.eval(parameters, result, proc, length, selectList)
+}
 
-	switch paramType.Oid {
+func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpLT.eval(parameters, result, proc, length, selectList)
+}
+
+func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpLE.eval(parameters, result, proc, length, selectList)
+}
+
+func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpGT.eval(parameters, result, proc, length, selectList)
+}
+
+func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpGE.eval(parameters, result, proc, length, selectList)
+}
+
+func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return cmpNullSafeEQ.eval(parameters, result, proc, length, selectList)
+}
+
+func denseComparison(p []*vector.Vector, sel *FunctionSelectList) bool {
+	return sel == nil && p[0].GetType().Oid == p[1].GetType().Oid &&
+		!p[0].IsConst() && !p[1].IsConst() && !p[0].HasNull() && !p[1].HasNull()
+}
+
+// Use the native operators for ordered scalars. In particular an unordered
+// float must not compare equal merely because neither operand is less.
+func compareOrderedVectors[T constraints.Ordered](op comparisonOp, p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList) error {
+	// For dense columns the operation is invariant across the whole batch.
+	if denseComparison(p, sel) {
+		a := vector.MustFixedColWithTypeCheck[T](p[0])[:n]
+		b := vector.MustFixedColWithTypeCheck[T](p[1])[:n]
+		out := vector.MustFixedColNoTypeCheck[bool](r.GetResultVector())[:n]
+		switch op {
+		case cmpEQ, cmpNullSafeEQ:
+			for i := range out {
+				out[i] = a[i] == b[i]
+			}
+		case cmpNE:
+			for i := range out {
+				out[i] = a[i] != b[i]
+			}
+		case cmpLT:
+			for i := range out {
+				out[i] = a[i] < b[i]
+			}
+		case cmpLE:
+			for i := range out {
+				out[i] = a[i] <= b[i]
+			}
+		case cmpGT:
+			for i := range out {
+				out[i] = a[i] > b[i]
+			}
+		case cmpGE:
+			for i := range out {
+				out[i] = a[i] >= b[i]
+			}
+		}
+		return nil
+	}
+	var fn func(T, T) bool
+	switch op {
+	case cmpEQ, cmpNullSafeEQ:
+		fn = func(a, b T) bool { return a == b }
+	case cmpNE:
+		fn = func(a, b T) bool { return a != b }
+	case cmpLT:
+		fn = func(a, b T) bool { return a < b }
+	case cmpLE:
+		fn = func(a, b T) bool { return a <= b }
+	case cmpGT:
+		fn = func(a, b T) bool { return a > b }
+	case cmpGE:
+		fn = func(a, b T) bool { return a >= b }
+	default:
+		panic("unreachable comparison")
+	}
+	return compareFixed(op, p, r, proc, n, sel, fn)
+}
+
+func (op comparisonOp) compareBool(p []*vector.Vector, r *vector.FunctionResult[bool], proc *process.Process, n int, sel *FunctionSelectList) error {
+	if denseComparison(p, sel) {
+		left := vector.MustFixedColWithTypeCheck[bool](p[0])[:n]
+		right := vector.MustFixedColWithTypeCheck[bool](p[1])[:n]
+		out := vector.MustFixedColNoTypeCheck[bool](r.GetResultVector())[:n]
+		switch op {
+		case cmpEQ, cmpNullSafeEQ:
+			for i := range out {
+				out[i] = left[i] == right[i]
+			}
+		case cmpNE:
+			for i := range out {
+				out[i] = left[i] != right[i]
+			}
+		case cmpGT:
+			for i := range out {
+				out[i] = left[i] && !right[i]
+			}
+		case cmpGE:
+			for i := range out {
+				out[i] = left[i] || !right[i]
+			}
+		case cmpLT:
+			for i := range out {
+				out[i] = !left[i] && right[i]
+			}
+		case cmpLE:
+			for i := range out {
+				out[i] = !left[i] || right[i]
+			}
+		}
+		return nil
+	}
+	var fn func(bool, bool) bool
+	switch op {
+	case cmpEQ, cmpNullSafeEQ:
+		fn = func(a, b bool) bool { return a == b }
+	case cmpNE:
+		fn = func(a, b bool) bool { return a != b }
+	case cmpLT:
+		fn = func(a, b bool) bool { return !a && b }
+	case cmpLE:
+		fn = func(a, b bool) bool { return !a || b }
+	case cmpGT:
+		fn = func(a, b bool) bool { return a && !b }
+	case cmpGE:
+		fn = func(a, b bool) bool { return a || !b }
+	}
+	return compareFixed(op, p, r, proc, n, sel, fn)
+}
+
+func (op comparisonOp) matches(c int) bool {
+	switch op {
+	case cmpEQ, cmpNullSafeEQ:
+		return c == 0
+	case cmpNE:
+		return c != 0
+	case cmpLT:
+		return c < 0
+	case cmpLE:
+		return c <= 0
+	case cmpGT:
+		return c > 0
+	case cmpGE:
+		return c >= 0
+	}
+	panic("unreachable comparison")
+}
+
+func compareFixed[T types.FixedSizeTExceptStrType](op comparisonOp, p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList, fn func(T, T) bool) error {
+	if op == cmpNullSafeEQ {
+		return opBinaryFixedFixedToFixedNullSafe(p, r, proc, n, fn, sel)
+	}
+	return opBinaryFixedFixedToFixed(p, r, proc, n, fn, sel)
+}
+
+func (op comparisonOp) compareBytes(p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList, fn func([]byte, []byte) bool) error {
+	if op == cmpNullSafeEQ {
+		return opBinaryBytesBytesToFixedNullSafe(p, r, proc, n, fn, sel)
+	}
+	return opBinaryBytesBytesToFixed(p, r, proc, n, fn, sel)
+}
+
+// Inline Varlena starts with one length byte. The sign bits of a little-endian
+// float payload therefore land in bytes 8 and 16 for float64, and also
+// 4, 12 and 20 for float32. After folding the three words, only those bits
+// can differ for two encodings of the same finite vector.
+func equalInlineFloats(p []*vector.Vector, r *vector.FunctionResult[bool], n int) {
+	if n == 0 || p[0].IsConstNull() || p[1].IsConstNull() {
+		r.SetNullResult(uint64(n))
+		return
+	}
+	signs := int64(1 << 7)
+	if p[0].GetType().Oid == types.T_array_float32 {
+		signs |= 1 << 39
+	}
+	if p[0].IsConst() && p[1].IsConst() {
+		diff := inlineFloatDiff(&vector.MustVarlenaToInt64Slice(p[0])[0], &vector.MustVarlenaToInt64Slice(p[1])[0])
+		eq := diff == 0 || (diff&^signs == 0 && equalFloatValues(p[0], p[1], 0, 0))
+		for range n {
+			r.AppendMustValue(eq)
+		}
+		return
+	}
+	x, y := p[0], p[1]
+	if x.IsConst() {
+		x, y = y, x
+	}
+	left := vector.MustVarlenaToInt64Slice(x)[:n]
+	right := vector.MustVarlenaToInt64Slice(y)
+	out := vector.MustFixedColNoTypeCheck[bool](r.GetResultVector())[:n]
+	resultNulls := r.GetResultVector().GetNulls()
+	if y.IsConst() {
+		nulls.Or(x.GetNulls(), resultNulls, resultNulls)
+		b := right[0]
+		for i := range out {
+			diff := inlineFloatDiff(&left[i], &b)
+			out[i] = diff == 0
+			if diff != 0 && diff&^signs == 0 && !resultNulls.Contains(uint64(i)) {
+				out[i] = equalFloatValues(x, y, i, 0)
+			}
+		}
+		return
+	}
+	nulls.Or(x.GetNulls(), y.GetNulls(), resultNulls)
+	right = right[:n]
+	for i := range out {
+		// A difference in the first word outside the sign bits is decisive.
+		first := left[i][0] ^ right[i][0]
+		if first&^signs != 0 {
+			out[i] = false
+			continue
+		}
+		diff := first | (left[i][1] ^ right[i][1]) | (left[i][2] ^ right[i][2])
+		out[i] = diff == 0
+		if diff != 0 && diff&^signs == 0 && !resultNulls.Contains(uint64(i)) {
+			out[i] = equalFloatValues(x, y, i, i)
+		}
+	}
+}
+
+func inlineFloatDiff(a, b *[3]int64) int64 {
+	return (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])
+}
+
+// A changed sign can also mean x versus -x. Check the actual values before
+// accepting the row.
+func equalFloatValues(x, y *vector.Vector, i, j int) bool {
+	if x.GetType().Oid == types.T_array_float32 {
+		return slices.Equal(vector.GetArrayAt[float32](x, i), vector.GetArrayAt[float32](y, j))
+	}
+	return slices.Equal(vector.GetArrayAt[float64](x, i), vector.GetArrayAt[float64](y, j))
+}
+
+func compareFloatArray[T float32 | float64](op comparisonOp, p []*vector.Vector, r *vector.FunctionResult[bool], proc *process.Process, n int, sel *FunctionSelectList) error {
+	if op == cmpEQ && sel == nil && !cpu.IsBigEndian &&
+		p[0].GetArea() == nil && p[1].GetArea() == nil {
+		equalInlineFloats(p, r, n)
+		return nil
+	}
+	if op == cmpEQ || op == cmpNullSafeEQ {
+		return op.compareBytes(p, r, proc, n, sel, func(a, b []byte) bool {
+			return types.ArrayCompare(types.BytesToArray[T](a), types.BytesToArray[T](b)) == 0
+		})
+	}
+	return op.compareBytes(p, r, proc, n, sel, func(a, b []byte) bool {
+		return op.matches(types.ArrayCompare(types.BytesToArray[T](a), types.BytesToArray[T](b)))
+	})
+}
+
+func compareArray[T types.ArrayElement](op comparisonOp, p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList) error {
+	return op.compareBytes(p, r, proc, n, sel, func(a, b []byte) bool {
+		return op.matches(types.ArrayElementCompare(types.BytesToArray[T](a), types.BytesToArray[T](b)))
+	})
+}
+
+func compareStringOrder(op comparisonOp, p []*vector.Vector, r vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList) error {
+	var fn func(a, b []byte) bool
+	switch op {
+	case cmpLT:
+		fn = func(a, b []byte) bool { return bytes.Compare(a, b) < 0 }
+	case cmpLE:
+		fn = func(a, b []byte) bool { return bytes.Compare(a, b) <= 0 }
+	case cmpGT:
+		fn = func(a, b []byte) bool { return bytes.Compare(a, b) > 0 }
+	case cmpGE:
+		fn = func(a, b []byte) bool { return bytes.Compare(a, b) >= 0 }
+	}
+	return opBinaryBytesBytesToFixed(p, r, proc, n, fn, sel)
+}
+
+func (op comparisonOp) eval(p []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList) error {
+	left, right := p[0].GetType(), p[1].GetType()
+	r := vector.MustFunctionResult[bool](result)
+	if op != cmpNullSafeEQ && isDatetimeTimestampComparison(*left, *right) {
+		return compareDatetimeAndTimestamp(p, r, proc, n, func(a, b types.Timestamp) bool { return op.matches(cmp.Compare(a, b)) }, sel)
+	}
+	switch left.Oid {
 	case types.T_bool:
-		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(a, b bool) bool {
-			return a == b
-		}, selectList)
-	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a == b
-		}, selectList)
+		return op.compareBool(p, r, proc, n, sel)
+	case types.T_bit, types.T_uint64:
+		return compareOrderedVectors[uint64](op, p, r, proc, n, sel)
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[int8](op, p, r, proc, n, sel)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[int16](op, p, r, proc, n, sel)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[int32](op, p, r, proc, n, sel)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[int64](op, p, r, proc, n, sel)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[uint8](op, p, r, proc, n, sel)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[uint16](op, p, r, proc, n, sel)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a == b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a == b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(a, b types.Uuid) bool {
-			return a == b
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a == b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[uint32](op, p, r, proc, n, sel)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a == b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, equalJSONBytes, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-		if parameters[0].GetArea() == nil && parameters[1].GetArea() == nil && (selectList == nil) {
-			return compareVarlenaEqual(parameters, rs, proc, length, selectList)
-		}
-		return opBinaryStrStrToFixed[bool](parameters, rs, proc, length, func(v1, v2 string) bool {
-			return v1 == v2
-		}, selectList)
-	case types.T_array_float32:
-		if parameters[0].GetArea() == nil && parameters[1].GetArea() == nil && (selectList == nil) {
-			return compareVarlenaEqual(parameters, rs, proc, length, selectList)
-		}
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-
-			return types.ArrayCompare[float32](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_float64:
-		if parameters[0].GetArea() == nil && parameters[1].GetArea() == nil && (selectList == nil) {
-			return compareVarlenaEqual(parameters, rs, proc, length, selectList)
-		}
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-
-			return types.ArrayCompare[float64](_v1, _v2) == 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			return types.ArrayElementCompare[types.BF16](types.BytesToArray[types.BF16](v1), types.BytesToArray[types.BF16](v2)) == 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			return types.ArrayElementCompare[types.Float16](types.BytesToArray[types.Float16](v1), types.BytesToArray[types.Float16](v2)) == 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			return types.ArrayElementCompare[int8](types.BytesToArray[int8](v1), types.BytesToArray[int8](v2)) == 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			return types.ArrayElementCompare[uint8](types.BytesToArray[uint8](v1), types.BytesToArray[uint8](v2)) == 0
-		}, selectList)
+		return compareOrderedVectors[float64](op, p, r, proc, n, sel)
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[types.Date](op, p, r, proc, n, sel)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[types.Datetime](op, p, r, proc, n, sel)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[types.Time](op, p, r, proc, n, sel)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a == b
-		}, selectList)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a == b
-		}, selectList)
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a == b
-		}, selectList)
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a == b
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return a.EQ(&b)
-		}, selectList)
+		return compareOrderedVectors[types.Timestamp](op, p, r, proc, n, sel)
 	case types.T_enum:
-		return opBinaryFixedFixedToFixed[types.Enum, types.Enum, bool](parameters, rs, proc, length, func(a, b types.Enum) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[types.Enum](op, p, r, proc, n, sel)
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a == b
-		}, selectList)
+		return compareOrderedVectors[types.MoYear](op, p, r, proc, n, sel)
+	case types.T_float32:
+		leftNorm, rightNorm, normalize := float32ComparisonNormalizers(left.Scale, right.Scale)
+		if !normalize {
+			return compareOrderedVectors[float32](op, p, r, proc, n, sel)
+		}
+		var fn func(a, b float32) bool
+		switch op {
+		case cmpEQ, cmpNullSafeEQ:
+			fn = func(a, b float32) bool { return leftNorm.Normalize(a) == rightNorm.Normalize(b) }
+		case cmpNE:
+			fn = func(a, b float32) bool { return leftNorm.Normalize(a) != rightNorm.Normalize(b) }
+		case cmpLT:
+			fn = func(a, b float32) bool { return leftNorm.Normalize(a) < rightNorm.Normalize(b) }
+		case cmpLE:
+			fn = func(a, b float32) bool { return leftNorm.Normalize(a) <= rightNorm.Normalize(b) }
+		case cmpGT:
+			fn = func(a, b float32) bool { return leftNorm.Normalize(a) > rightNorm.Normalize(b) }
+		case cmpGE:
+			fn = func(a, b float32) bool { return leftNorm.Normalize(a) >= rightNorm.Normalize(b) }
+		}
+		return compareFixed(op, p, r, proc, n, sel, fn)
+	case types.T_uuid:
+		return compareFixed(op, p, r, proc, n, sel, func(a, b types.Uuid) bool {
+			return op.matches(types.CompareUuid(a, b))
+		})
+	case types.T_Rowid:
+		return compareFixed(op, p, r, proc, n, sel, func(a, b types.Rowid) bool {
+			return op.matches(a.Compare(&b))
+		})
+	case types.T_json:
+		switch op {
+		case cmpEQ, cmpNullSafeEQ:
+			return op.compareBytes(p, r, proc, n, sel, equalJSONBytes)
+		case cmpNE:
+			return op.compareBytes(p, r, proc, n, sel, func(a, b []byte) bool { return !equalJSONBytes(a, b) })
+		default:
+			return op.compareBytes(p, r, proc, n, sel, func(a, b []byte) bool { return op.matches(compareJsonBytes(a, b)) })
+		}
+	case types.T_geometry, types.T_geometry32:
+		if op == cmpNullSafeEQ {
+			return opBinaryBytesBytesToFixedNullSafe(p, r, proc, n, bytes.Equal, sel)
+		}
+	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink, types.T_binary, types.T_varbinary:
+		switch op {
+		case cmpNullSafeEQ:
+			return opBinaryBytesBytesToFixedNullSafe(p, r, proc, n, bytes.Equal, sel)
+		case cmpEQ:
+			if n > 0 && p[0].GetArea() == nil && p[1].GetArea() == nil && sel == nil {
+				return compareVarlenaEqual(p, r, proc, n, sel)
+			}
+			return opBinaryStrStrToFixed(p, r, proc, n, func(a, b string) bool { return a == b }, sel)
+		case cmpNE:
+			return opBinaryStrStrToFixed(p, r, proc, n, func(a, b string) bool { return a != b }, sel)
+		default:
+			return compareStringOrder(op, p, r, proc, n, sel)
+		}
+	case types.T_array_float32:
+		return compareFloatArray[float32](op, p, r, proc, n, sel)
+	case types.T_array_float64:
+		return compareFloatArray[float64](op, p, r, proc, n, sel)
+	case types.T_array_bf16:
+		return compareArray[types.BF16](op, p, r, proc, n, sel)
+	case types.T_array_float16:
+		return compareArray[types.Float16](op, p, r, proc, n, sel)
+	case types.T_array_int8:
+		return compareArray[int8](op, p, r, proc, n, sel)
+	case types.T_array_uint8:
+		return compareArray[uint8](op, p, r, proc, n, sel)
+	case types.T_decimal64:
+		if op == cmpEQ && left.Scale == right.Scale && denseComparison(p, sel) {
+			return equalDecimalColumns[types.Decimal64](p, r, n)
+		}
+		if op == cmpNullSafeEQ {
+			return opBinaryFixedFixedToFixedNullSafe(p, r, proc, n, func(a, b types.Decimal64) bool { return a == b }, sel)
+		}
+		var fn func(a, b types.Decimal64) bool
+		switch op {
+		case cmpEQ:
+			fn = func(a, b types.Decimal64) bool { return a == b }
+		case cmpNE:
+			fn = func(a, b types.Decimal64) bool { return a != b }
+		case cmpLT:
+			fn = func(a, b types.Decimal64) bool { return a.Less(b) }
+		case cmpLE:
+			fn = func(a, b types.Decimal64) bool { return !b.Less(a) }
+		case cmpGT:
+			fn = func(a, b types.Decimal64) bool { return b.Less(a) }
+		case cmpGE:
+			fn = func(a, b types.Decimal64) bool { return !a.Less(b) }
+		}
+		return valueDec64Compare(p, r, uint64(n), fn, sel)
+	case types.T_decimal128:
+		if op == cmpEQ && left.Scale == right.Scale && denseComparison(p, sel) {
+			return equalDecimalColumns[types.Decimal128](p, r, n)
+		}
+		if op == cmpNullSafeEQ {
+			return opBinaryFixedFixedToFixedNullSafe(p, r, proc, n, func(a, b types.Decimal128) bool { return a == b }, sel)
+		}
+		var fn func(a, b types.Decimal128) bool
+		switch op {
+		case cmpEQ:
+			fn = func(a, b types.Decimal128) bool { return a == b }
+		case cmpNE:
+			fn = func(a, b types.Decimal128) bool { return a != b }
+		case cmpLT:
+			fn = func(a, b types.Decimal128) bool { return a.Less(b) }
+		case cmpLE:
+			fn = func(a, b types.Decimal128) bool { return !b.Less(a) }
+		case cmpGT:
+			fn = func(a, b types.Decimal128) bool { return b.Less(a) }
+		case cmpGE:
+			fn = func(a, b types.Decimal128) bool { return !a.Less(b) }
+		}
+		return valueDec128Compare(p, r, uint64(n), fn, sel)
+	case types.T_decimal256:
+		if op == cmpEQ && left.Scale == right.Scale && denseComparison(p, sel) {
+			return equalDecimalColumns[types.Decimal256](p, r, n)
+		}
+		if op == cmpNullSafeEQ {
+			return opBinaryFixedFixedToFixedNullSafe(p, r, proc, n, func(a, b types.Decimal256) bool { return a == b }, sel)
+		}
+		var fn func(a, b types.Decimal256) bool
+		switch op {
+		case cmpEQ:
+			fn = func(a, b types.Decimal256) bool { return a == b }
+		case cmpNE:
+			fn = func(a, b types.Decimal256) bool { return a != b }
+		case cmpLT:
+			fn = func(a, b types.Decimal256) bool { return a.Less(b) }
+		case cmpLE:
+			fn = func(a, b types.Decimal256) bool { return !b.Less(a) }
+		case cmpGT:
+			fn = func(a, b types.Decimal256) bool { return b.Less(a) }
+		case cmpGE:
+			fn = func(a, b types.Decimal256) bool { return !a.Less(b) }
+		}
+		return valueDec256Compare(p, r, uint64(n), fn, sel)
 	}
-	panic("unreached code")
+	panic("unreachable comparison type")
+}
+
+// With matching physical types and scales, equality needs only the coefficients.
+func equalDecimalColumns[T valueDecimalCompareType](p []*vector.Vector, r *vector.FunctionResult[bool], n int) error {
+	a := vector.MustFixedColWithTypeCheck[T](p[0])[:n]
+	b := vector.MustFixedColWithTypeCheck[T](p[1])[:n]
+	out := vector.MustFixedColNoTypeCheck[bool](r.GetResultVector())[:n]
+	for i := range out {
+		out[i] = a[i] == b[i]
+	}
+	return nil
 }
 
 type valueDecimalCompareType interface {
@@ -838,820 +980,6 @@ func valueDec256Compare(
 	}
 	return valueDecimalCompare(parameters, result, length, cmpFn, scale,
 		types.Decimal256.Sign, types.Decimal256{}, types.Decimal256{B0_63: 1}, delta, selectList)
-}
-
-func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
-		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
-			return left > right
-		}, selectList)
-	}
-	switch paramType.Oid {
-	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a > b
-		}, selectList)
-	case types.T_bool:
-		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(x, y bool) bool {
-			return x && !y
-		}, selectList)
-	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a > b
-		}, selectList)
-	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a > b
-		}, selectList)
-	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a > b
-		}, selectList)
-	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a > b
-		}, selectList)
-	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a > b
-		}, selectList)
-	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a > b
-		}, selectList)
-	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a > b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a > b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
-			return types.CompareUuid(v1, v2) > 0
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a > b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a > b
-		}, selectList)
-	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a > b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) > 0
-		}, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) > 0
-		}, selectList)
-	case types.T_binary, types.T_varbinary:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) > 0
-		}, selectList)
-	case types.T_array_float32:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-
-			return types.ArrayCompare[float32](_v1, _v2) > 0
-		}, selectList)
-	case types.T_array_float64:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-
-			return types.ArrayCompare[float64](_v1, _v2) > 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.BF16](v1)
-			_v2 := types.BytesToArray[types.BF16](v2)
-			return types.ArrayElementCompare[types.BF16](_v1, _v2) > 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.Float16](v1)
-			_v2 := types.BytesToArray[types.Float16](v2)
-			return types.ArrayElementCompare[types.Float16](_v1, _v2) > 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[int8](v1)
-			_v2 := types.BytesToArray[int8](v2)
-			return types.ArrayElementCompare[int8](_v1, _v2) > 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[uint8](v1)
-			_v2 := types.BytesToArray[uint8](v2)
-			return types.ArrayElementCompare[uint8](_v1, _v2) > 0
-		}, selectList)
-	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a > b
-		}, selectList)
-	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a > b
-		}, selectList)
-	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a > b
-		}, selectList)
-	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a > b
-		}, selectList)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) > 0
-		}, selectList)
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) > 0
-		}, selectList)
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) > 0
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return a.GT(&b)
-		}, selectList)
-	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a > b
-		}, selectList)
-	}
-	panic("unreached code")
-}
-
-func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
-		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
-			return left >= right
-		}, selectList)
-	}
-	switch paramType.Oid {
-	case types.T_bool:
-		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(x, y bool) bool {
-			return x || !y
-		}, selectList)
-	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a >= b
-		}, selectList)
-	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a >= b
-		}, selectList)
-	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a >= b
-		}, selectList)
-	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a >= b
-		}, selectList)
-	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a >= b
-		}, selectList)
-	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a >= b
-		}, selectList)
-	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a >= b
-		}, selectList)
-	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a >= b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a >= b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
-			return types.CompareUuid(v1, v2) >= 0
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a >= b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a >= b
-		}, selectList)
-	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a >= b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) >= 0
-		}, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) >= 0
-		}, selectList)
-	case types.T_binary, types.T_varbinary:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) >= 0
-		}, selectList)
-	case types.T_array_float32:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-
-			return types.ArrayCompare[float32](_v1, _v2) >= 0
-		}, selectList)
-	case types.T_array_float64:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-
-			return types.ArrayCompare[float64](_v1, _v2) >= 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.BF16](v1)
-			_v2 := types.BytesToArray[types.BF16](v2)
-			return types.ArrayElementCompare[types.BF16](_v1, _v2) >= 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.Float16](v1)
-			_v2 := types.BytesToArray[types.Float16](v2)
-			return types.ArrayElementCompare[types.Float16](_v1, _v2) >= 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[int8](v1)
-			_v2 := types.BytesToArray[int8](v2)
-			return types.ArrayElementCompare[int8](_v1, _v2) >= 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[uint8](v1)
-			_v2 := types.BytesToArray[uint8](v2)
-			return types.ArrayElementCompare[uint8](_v1, _v2) >= 0
-		}, selectList)
-	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a >= b
-		}, selectList)
-	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a >= b
-		}, selectList)
-	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a >= b
-		}, selectList)
-	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a >= b
-		}, selectList)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) >= 0
-		}, selectList)
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) >= 0
-		}, selectList)
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) >= 0
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return a.GE(&b)
-		}, selectList)
-	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a >= b
-		}, selectList)
-	}
-	panic("unreached code")
-}
-
-func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
-		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
-			return left != right
-		}, selectList)
-	}
-	switch paramType.Oid {
-	case types.T_bool:
-		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(a, b bool) bool {
-			return a != b
-		}, selectList)
-	case types.T_bit:
-		return opBinaryStrStrToFixed[bool](parameters, rs, proc, length, func(a, b string) bool {
-			return a != b
-		}, selectList)
-	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a != b
-		}, selectList)
-	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a != b
-		}, selectList)
-	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a != b
-		}, selectList)
-	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a != b
-		}, selectList)
-	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a != b
-		}, selectList)
-	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a != b
-		}, selectList)
-	case types.T_enum:
-		return opBinaryFixedFixedToFixed[types.Enum, types.Enum, bool](parameters, rs, proc, length, func(a, b types.Enum) bool {
-			return a != b
-		}, selectList)
-	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a != b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a != b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(a, b types.Uuid) bool {
-			return a != b
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a != b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a != b
-		}, selectList)
-	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a != b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return !equalJSONBytes(a, b)
-		}, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return opBinaryStrStrToFixed[bool](parameters, rs, proc, length, func(a, b string) bool {
-			return a != b
-		}, selectList)
-	case types.T_binary, types.T_varbinary:
-		return opBinaryStrStrToFixed[bool](parameters, rs, proc, length, func(a, b string) bool {
-			return a != b
-		}, selectList)
-	case types.T_array_float32:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-
-			return types.ArrayCompare[float32](_v1, _v2) != 0
-		}, selectList)
-	case types.T_array_float64:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-
-			return types.ArrayCompare[float64](_v1, _v2) != 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.BF16](v1)
-			_v2 := types.BytesToArray[types.BF16](v2)
-			return types.ArrayElementCompare[types.BF16](_v1, _v2) != 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.Float16](v1)
-			_v2 := types.BytesToArray[types.Float16](v2)
-			return types.ArrayElementCompare[types.Float16](_v1, _v2) != 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[int8](v1)
-			_v2 := types.BytesToArray[int8](v2)
-			return types.ArrayElementCompare[int8](_v1, _v2) != 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[uint8](v1)
-			_v2 := types.BytesToArray[uint8](v2)
-			return types.ArrayElementCompare[uint8](_v1, _v2) != 0
-		}, selectList)
-	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a != b
-		}, selectList)
-	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a != b
-		}, selectList)
-	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a != b
-		}, selectList)
-	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a != b
-		}, selectList)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a != b
-		}, selectList)
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a != b
-		}, selectList)
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a != b
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return !a.EQ(&b)
-		}, selectList)
-	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a != b
-		}, selectList)
-	}
-	panic("unreached code")
-}
-
-func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
-		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
-			return left < right
-		}, selectList)
-	}
-	switch paramType.Oid {
-	case types.T_bool:
-		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(x, y bool) bool {
-			return !x && y
-		}, selectList)
-	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a < b
-		}, selectList)
-	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a < b
-		}, selectList)
-	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a < b
-		}, selectList)
-	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a < b
-		}, selectList)
-	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a < b
-		}, selectList)
-	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a < b
-		}, selectList)
-	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a < b
-		}, selectList)
-	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a < b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a < b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
-			return types.CompareUuid(v1, v2) < 0
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a < b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a < b
-		}, selectList)
-	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a < b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) < 0
-		}, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) < 0
-		}, selectList)
-	case types.T_binary, types.T_varbinary:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) < 0
-		}, selectList)
-	case types.T_array_float32:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-
-			return types.ArrayCompare[float32](_v1, _v2) < 0
-		}, selectList)
-	case types.T_array_float64:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-
-			return types.ArrayCompare[float64](_v1, _v2) < 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.BF16](v1)
-			_v2 := types.BytesToArray[types.BF16](v2)
-			return types.ArrayElementCompare[types.BF16](_v1, _v2) < 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.Float16](v1)
-			_v2 := types.BytesToArray[types.Float16](v2)
-			return types.ArrayElementCompare[types.Float16](_v1, _v2) < 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[int8](v1)
-			_v2 := types.BytesToArray[int8](v2)
-			return types.ArrayElementCompare[int8](_v1, _v2) < 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[uint8](v1)
-			_v2 := types.BytesToArray[uint8](v2)
-			return types.ArrayElementCompare[uint8](_v1, _v2) < 0
-		}, selectList)
-	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a < b
-		}, selectList)
-	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a < b
-		}, selectList)
-	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a < b
-		}, selectList)
-	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a < b
-		}, selectList)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) < 0
-		}, selectList)
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) < 0
-		}, selectList)
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) < 0
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return a.LT(&b)
-		}, selectList)
-	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a < b
-		}, selectList)
-	}
-	panic("unreached code")
-}
-
-func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	paramType := parameters[0].GetType()
-	rs := vector.MustFunctionResult[bool](result)
-	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
-		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
-			return left <= right
-		}, selectList)
-	}
-	switch paramType.Oid {
-	case types.T_bool:
-		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(x, y bool) bool {
-			return !x || y
-		}, selectList)
-	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a <= b
-		}, selectList)
-	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a <= b
-		}, selectList)
-	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a <= b
-		}, selectList)
-	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a <= b
-		}, selectList)
-	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a <= b
-		}, selectList)
-	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a <= b
-		}, selectList)
-	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a <= b
-		}, selectList)
-	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a <= b
-		}, selectList)
-	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a <= b
-		}, selectList)
-	case types.T_uuid:
-		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
-			return types.CompareUuid(v1, v2) <= 0
-		}, selectList)
-	case types.T_float32:
-		leftNormalizer, rightNormalizer, normalize := float32ComparisonNormalizers(
-			paramType.Scale,
-			parameters[1].GetType().Scale,
-		)
-		if normalize {
-			return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-				a = leftNormalizer.Normalize(a)
-				b = rightNormalizer.Normalize(b)
-				return a <= b
-			}, selectList)
-		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a <= b
-		}, selectList)
-	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a <= b
-		}, selectList)
-	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) <= 0
-		}, selectList)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) <= 0
-		}, selectList)
-	case types.T_binary, types.T_varbinary:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return bytes.Compare(a, b) <= 0
-		}, selectList)
-	case types.T_array_float32:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float32](v1)
-			_v2 := types.BytesToArray[float32](v2)
-
-			return types.ArrayCompare[float32](_v1, _v2) <= 0
-		}, selectList)
-	case types.T_array_float64:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[float64](v1)
-			_v2 := types.BytesToArray[float64](v2)
-
-			return types.ArrayCompare[float64](_v1, _v2) <= 0
-		}, selectList)
-	case types.T_array_bf16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.BF16](v1)
-			_v2 := types.BytesToArray[types.BF16](v2)
-			return types.ArrayElementCompare[types.BF16](_v1, _v2) <= 0
-		}, selectList)
-	case types.T_array_float16:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[types.Float16](v1)
-			_v2 := types.BytesToArray[types.Float16](v2)
-			return types.ArrayElementCompare[types.Float16](_v1, _v2) <= 0
-		}, selectList)
-	case types.T_array_int8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[int8](v1)
-			_v2 := types.BytesToArray[int8](v2)
-			return types.ArrayElementCompare[int8](_v1, _v2) <= 0
-		}, selectList)
-	case types.T_array_uint8:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(v1, v2 []byte) bool {
-			_v1 := types.BytesToArray[uint8](v1)
-			_v2 := types.BytesToArray[uint8](v2)
-			return types.ArrayElementCompare[uint8](_v1, _v2) <= 0
-		}, selectList)
-	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a <= b
-		}, selectList)
-	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a <= b
-		}, selectList)
-	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a <= b
-		}, selectList)
-	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a <= b
-		}, selectList)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) <= 0
-		}, selectList)
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) <= 0
-		}, selectList)
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) <= 0
-		}, selectList)
-	case types.T_Rowid:
-		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
-			return a.LE(&b)
-		}, selectList)
-	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a <= b
-		}, selectList)
-	}
-	panic("unreached code")
 }
 
 func operatorOpBitUint64[T1, T2 constraints.Integer](
