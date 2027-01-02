@@ -5081,7 +5081,7 @@ type kase struct {
 
 func makeKases(t *testing.T) []kase {
 	t.Helper()
-	kases1 := []kase{
+	kases := []kase{
 		{
 			sql: "select bool",
 			mrs: makeMysqlBoolResultSet(),
@@ -5187,8 +5187,6 @@ func makeKases(t *testing.T) []kase {
 			sql: "select 16mbrow",
 			mrs: make16MBRowResultSet(),
 		},
-	}
-	kases2 := []kase{
 		{
 			sql: "select year",
 			mrs: makeMysqlYearResultSet(false),
@@ -5215,9 +5213,6 @@ func makeKases(t *testing.T) []kase {
 		},
 	}
 
-	kases := make([]kase, 0, len(kases1)+len(kases2))
-	kases = append(kases, kases1...)
-	kases = append(kases, kases2...)
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() {
 		defer mpool.DeleteMPool(mp)
@@ -5229,7 +5224,7 @@ func makeKases(t *testing.T) []kase {
 		t.Cleanup(func() { bat.Clean(mp) })
 		for colIdx := uint64(0); colIdx < mrs.GetColumnCount(); colIdx++ {
 			col, err := mrs.GetColumn(context.TODO(), colIdx)
-			convey.So(err, convey.ShouldBeNil)
+			require.NoError(t, err)
 			switch col.ColumnType() {
 			case defines.MYSQL_TYPE_BOOL:
 				vecData := make([]bool, 0)
@@ -5420,249 +5415,120 @@ func makeKases(t *testing.T) []kase {
 	return kases
 }
 
-func Test_appendResultSet2(t *testing.T) {
-	ctx := context.TODO()
-	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		require.NoError(t, err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+func newRowEncoder(t *testing.T) *MysqlProtocolImpl {
+	t.Helper()
+	sv, err := getSystemVariables("test/system_vars_config.toml")
+	require.NoError(t, err)
+	pu := config.NewParameterUnit(sv, nil, nil, nil)
+	pu.SV.SkipCheckUser = true
+	pu.SV.KillRountinesInterval = 0
+	setSessionAlloc("", NewLeakCheckAllocator())
+	setPu("", pu)
+	ioses, err := NewIOSession(&testConn{}, pu, "")
+	require.NoError(t, err)
+	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
 
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-		defer func() {
-			ses.Close()
-			proto.Close()
-			require.NoError(t, ioses.Close())
-		}()
-
-		kases := makeKases(t)
-		for _, kse := range kases {
-			mrs := kse.mrs
-			bat := kse.bat
-
-			fun := func() {
-				colSlices := &ColumnSlices{
-					ctx:             context.TODO(),
-					colIdx2SliceIdx: make([]int, len(bat.Vecs)),
-					dataSet:         bat,
-				}
-				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
-				convey.So(err, convey.ShouldBeNil)
-
-				err = proto.appendResultSetBinaryRow2(mrs, colSlices, 0)
-				convey.So(err, convey.ShouldBeNil)
-			}
-			fun()
-		}
+	ses := NewSession(t.Context(), "", proto, nil)
+	proto.ses = ses
+	t.Cleanup(func() {
+		ses.Close()
+		proto.Close()
+		require.NoError(t, ioses.Close())
 	})
+
+	return proto
 }
 
-func Test_appendResultSet3(t *testing.T) {
-	ctx := context.TODO()
-	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		require.NoError(t, err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-		defer func() {
-			ses.Close()
-			proto.Close()
-			require.NoError(t, ioses.Close())
-		}()
-
-		kases := makeKases(t)
-		for _, kse := range kases {
-			mrs := kse.mrs
-			bat := kse.bat
-
-			fun := func() {
-				colSlices := &ColumnSlices{
-					ctx:             context.TODO(),
-					colIdx2SliceIdx: make([]int, len(bat.Vecs)),
-					dataSet:         bat,
-				}
-				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
-				convey.So(err, convey.ShouldBeNil)
-
-				err = proto.appendResultSetTextRow2(mrs, colSlices, 0)
-				convey.So(err, convey.ShouldBeNil)
-			}
-			fun()
-		}
-	})
+func failResultGetter[T any](t *testing.T, getter *func(*ColumnSlices, uint64, uint64) (T, error), fault error) {
+	t.Helper()
+	var zero T
+	t.Cleanup(gostub.StubFunc(getter, zero, fault).Reset)
 }
 
-func Test_appendResultSet4(t *testing.T) {
-	ctx := context.TODO()
-	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		require.NoError(t, err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+func failResultColumn(t *testing.T, col Column, fault error) {
+	t.Helper()
+	switch col.ColumnType() {
+	case defines.MYSQL_TYPE_BOOL:
+		failResultGetter(t, &GetBool, fault)
+	case defines.MYSQL_TYPE_BIT:
+		failResultGetter(t, &GetUint64, fault)
+	case defines.MYSQL_TYPE_VARCHAR,
+		defines.MYSQL_TYPE_JSON:
+		failResultGetter(t, &GetBytesBased, fault)
+		failResultGetter(t, &GetStringBased, fault)
+	case defines.MYSQL_TYPE_DECIMAL:
+		t.Cleanup(gostub.Stub(&AppendDecimal, func(dst []byte, _ *ColumnSlices, _, _ uint64) ([]byte, error) { return dst, fault }).Reset)
+	case defines.MYSQL_TYPE_UUID:
+		failResultGetter(t, &GetUUID, fault)
+	case defines.MYSQL_TYPE_TINY,
+		defines.MYSQL_TYPE_SHORT,
+		defines.MYSQL_TYPE_INT24,
+		defines.MYSQL_TYPE_LONG,
+		defines.MYSQL_TYPE_YEAR,
+		defines.MYSQL_TYPE_LONGLONG:
+		failResultGetter(t, &GetInt64, fault)
+		failResultGetter(t, &GetUint64, fault)
+	case defines.MYSQL_TYPE_VAR_STRING:
+		failResultGetter(t, &GetBytesBased, fault)
+		failResultGetter(t, &GetDatetime, fault)
+	case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY:
+		failResultGetter(t, &GetBytesBased, fault)
+	case defines.MYSQL_TYPE_DATE:
+		failResultGetter(t, &GetDate, fault)
+	case defines.MYSQL_TYPE_TIME:
+		failResultGetter(t, &GetTime, fault)
+	case defines.MYSQL_TYPE_DATETIME:
+		failResultGetter(t, &GetDatetime, fault)
 
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-		defer func() {
-			ses.Close()
-			proto.Close()
-			require.NoError(t, ioses.Close())
-		}()
+	case defines.MYSQL_TYPE_TIMESTAMP:
+		t.Cleanup(gostub.StubFunc(&GetTimestamp, "", fault).Reset)
+		failResultGetter(t, &GetDatetime, fault)
+	case defines.MYSQL_TYPE_FLOAT:
+		failResultGetter(t, &GetFloat32, fault)
+	case defines.MYSQL_TYPE_DOUBLE:
+		failResultGetter(t, &GetFloat64, fault)
+	default:
+		panic(fmt.Sprintf("usp %v %v", col.Name(), col.ColumnType()))
+	}
 
-		kases := makeKases(t)
-		for _, kse := range kases {
-			mrs := kse.mrs
-			bat := kse.bat
+}
 
-			if mrs.GetColumnCount() > 1 {
-				continue
-			}
-
-			fun := func() {
-				colSlices := &ColumnSlices{
-					ctx:             context.TODO(),
-					colIdx2SliceIdx: make([]int, len(bat.Vecs)),
-					dataSet:         bat,
+// Each protocol and failure mode owns its own session and packet buffer.
+// The input vectors are read-only, including the large packet fixtures.
+func TestAppendResultSetRows(t *testing.T) {
+	cases := makeKases(t)
+	for _, tc := range []struct {
+		name   string
+		encode func(*MysqlProtocolImpl, *MysqlResultSet, *ColumnSlices, uint64) error
+		fail   bool
+	}{
+		{"binary", (*MysqlProtocolImpl).appendResultSetBinaryRow2, false},
+		{"text", (*MysqlProtocolImpl).appendResultSetTextRow2, false},
+		{"text_error", (*MysqlProtocolImpl).appendResultSetTextRow2, true},
+		{"binary_error", (*MysqlProtocolImpl).appendResultSetBinaryRow2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proto := newRowEncoder(t)
+			for _, input := range cases {
+				if tc.fail && input.mrs.GetColumnCount() > 1 {
+					continue
 				}
-				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
-				convey.So(err, convey.ShouldBeNil)
-
-				col, _ := mrs.GetColumn(context.TODO(), 0)
-
-				switch col.ColumnType() {
-				case defines.MYSQL_TYPE_BOOL:
-					bhStub := gostub.Stub(&GetBool, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (bool, error) {
-						return false, moerr.NewInternalError(context.TODO(), "invalid bool slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_BIT:
-					bhStub := gostub.Stub(&GetUint64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (uint64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid uint64 slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_VARCHAR,
-					defines.MYSQL_TYPE_JSON:
-					bhStub := gostub.Stub(&GetBytesBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return nil, moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub.Reset()
-					bhStub2 := gostub.Stub(&GetStringBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_DECIMAL:
-					bhStub := gostub.Stub(&AppendDecimal, func(dst []byte, slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return dst, moerr.NewInternalError(context.TODO(), "invalid decimal slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_UUID:
-					bhStub := gostub.Stub(&GetUUID, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid uuid slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_TINY,
-					defines.MYSQL_TYPE_SHORT,
-					defines.MYSQL_TYPE_INT24,
-					defines.MYSQL_TYPE_LONG,
-					defines.MYSQL_TYPE_YEAR,
-					defines.MYSQL_TYPE_LONGLONG:
-					bhStub := gostub.Stub(&GetInt64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (int64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid int64 slice")
-					})
-					defer bhStub.Reset()
-					bhStub2 := gostub.Stub(&GetUint64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (uint64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid uint64 slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_VAR_STRING:
-					bhStub := gostub.Stub(&GetBytesBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return nil, moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub.Reset()
-					bhStub2 := gostub.Stub(&GetDatetime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY:
-					bhStub := gostub.Stub(&GetBytesBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return nil, moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_DATE:
-					bhStub := gostub.Stub(&GetDate, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (types.Date, error) {
-						return types.Date(0), moerr.NewInternalError(context.TODO(), "invalid date slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_TIME:
-					bhStub2 := gostub.Stub(&GetTime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_DATETIME:
-					bhStub2 := gostub.Stub(&GetDatetime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-
-				case defines.MYSQL_TYPE_TIMESTAMP:
-					bhStub2 := gostub.Stub(&GetTimestamp, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64, timeZone *time.Location) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-					bhStub3 := gostub.Stub(&GetDatetime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub3.Reset()
-				case defines.MYSQL_TYPE_FLOAT:
-					bhStub := gostub.Stub(&GetFloat32, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (float32, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid float32 slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_DOUBLE:
-					bhStub := gostub.Stub(&GetFloat64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (float64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid float64 slice")
-					})
-					defer bhStub.Reset()
-				default:
-					panic(fmt.Sprintf("usp %v %v", col.Name(), col.ColumnType()))
-				}
-
-				err = proto.appendResultSetTextRow2(mrs, colSlices, 0)
-				convey.So(err, convey.ShouldNotBeNil)
+				t.Run(input.sql, func(t *testing.T) {
+					slices := &ColumnSlices{ctx: t.Context(), colIdx2SliceIdx: make([]int, len(input.bat.Vecs)), dataSet: input.bat}
+					defer slices.Close()
+					require.NoError(t, convertBatchToSlices(t.Context(), proto.ses, input.bat, slices))
+					var fault error
+					if tc.fail {
+						col, err := input.mrs.GetColumn(t.Context(), 0)
+						require.NoError(t, err)
+						fault = moerr.NewInternalError(t.Context(), "injected column read failure")
+						failResultColumn(t, col, fault)
+					}
+					require.ErrorIs(t, tc.encode(proto, input.mrs, slices, 0), fault)
+				})
 			}
-			fun()
-		}
-	})
+		})
+	}
 }
 
 func Test_appendResultSetUUIDVarString(t *testing.T) {
@@ -5718,159 +5584,6 @@ func Test_appendResultSetUUIDVarString(t *testing.T) {
 	})
 }
 
-func Test_appendResultSet5(t *testing.T) {
-	ctx := context.TODO()
-	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		require.NoError(t, err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-		defer func() {
-			ses.Close()
-			proto.Close()
-			require.NoError(t, ioses.Close())
-		}()
-
-		kases := makeKases(t)
-		for _, kse := range kases {
-			mrs := kse.mrs
-			bat := kse.bat
-
-			if mrs.GetColumnCount() > 1 {
-				continue
-			}
-
-			fun := func() {
-				colSlices := &ColumnSlices{
-					ctx:             context.TODO(),
-					colIdx2SliceIdx: make([]int, len(bat.Vecs)),
-					dataSet:         bat,
-				}
-				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
-				convey.So(err, convey.ShouldBeNil)
-
-				col, _ := mrs.GetColumn(context.TODO(), 0)
-
-				switch col.ColumnType() {
-				case defines.MYSQL_TYPE_BOOL:
-					bhStub := gostub.Stub(&GetBool, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (bool, error) {
-						return false, moerr.NewInternalError(context.TODO(), "invalid bool slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_BIT:
-					bhStub := gostub.Stub(&GetUint64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (uint64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid uint64 slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_VARCHAR,
-					defines.MYSQL_TYPE_JSON:
-					bhStub := gostub.Stub(&GetBytesBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return nil, moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub.Reset()
-					bhStub2 := gostub.Stub(&GetStringBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_DECIMAL:
-					bhStub := gostub.Stub(&AppendDecimal, func(dst []byte, slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return dst, moerr.NewInternalError(context.TODO(), "invalid decimal slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_UUID:
-					bhStub := gostub.Stub(&GetUUID, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid uuid slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_TINY,
-					defines.MYSQL_TYPE_SHORT,
-					defines.MYSQL_TYPE_INT24,
-					defines.MYSQL_TYPE_LONG,
-					defines.MYSQL_TYPE_YEAR,
-					defines.MYSQL_TYPE_LONGLONG:
-					bhStub := gostub.Stub(&GetInt64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (int64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid int64 slice")
-					})
-					defer bhStub.Reset()
-					bhStub2 := gostub.Stub(&GetUint64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (uint64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid uint64 slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_VAR_STRING:
-					bhStub := gostub.Stub(&GetBytesBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return nil, moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub.Reset()
-					bhStub2 := gostub.Stub(&GetDatetime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY:
-					bhStub := gostub.Stub(&GetBytesBased, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
-						return nil, moerr.NewInternalError(context.TODO(), "invalid []byte slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_DATE:
-					bhStub := gostub.Stub(&GetDate, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (types.Date, error) {
-						return types.Date(0), moerr.NewInternalError(context.TODO(), "invalid date slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_TIME:
-					bhStub2 := gostub.Stub(&GetTime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-				case defines.MYSQL_TYPE_DATETIME:
-					bhStub2 := gostub.Stub(&GetDatetime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-
-				case defines.MYSQL_TYPE_TIMESTAMP:
-					bhStub2 := gostub.Stub(&GetTimestamp, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64, timeZone *time.Location) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub2.Reset()
-					bhStub3 := gostub.Stub(&GetDatetime, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid string slice")
-					})
-					defer bhStub3.Reset()
-				case defines.MYSQL_TYPE_FLOAT:
-					bhStub := gostub.Stub(&GetFloat32, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (float32, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid float32 slice")
-					})
-					defer bhStub.Reset()
-				case defines.MYSQL_TYPE_DOUBLE:
-					bhStub := gostub.Stub(&GetFloat64, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (float64, error) {
-						return 0, moerr.NewInternalError(context.TODO(), "invalid float64 slice")
-					})
-					defer bhStub.Reset()
-				default:
-					panic(fmt.Sprintf("usp %v %v", col.Name(), col.ColumnType()))
-				}
-
-				err = proto.appendResultSetBinaryRow2(mrs, colSlices, 0)
-				convey.So(err, convey.ShouldNotBeNil)
-			}
-			fun()
-		}
-	})
-}
-
-// Test_appendResultSetTextRow_ScaleHandling tests that appendResultSetTextRow correctly handles scale
-// for DATETIME, TIME, and TIMESTAMP types. This ensures the fix for scale handling in MySQL protocol.
 func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("appendResultSetTextRow scale handling", t, func() {
