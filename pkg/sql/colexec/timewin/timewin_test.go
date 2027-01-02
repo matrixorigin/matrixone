@@ -16,9 +16,11 @@ package timewin
 
 import (
 	"bytes"
+	"math"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -27,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
+	planner "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -1092,6 +1095,58 @@ func TestTimestampIntervalBoundaryVectorRejectsOutOfDomainBoundaries(t *testing.
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
 
+func TestTimestampWindowEndUsesTargetOffset(t *testing.T) {
+	// Both zones start at UTC-4. Only Santiago switches to UTC-3 before
+	// the end, putting the resolved instant one hour inside year 9999.
+	const width = 3979 * types.SecsPerHour * types.MicroSecsPerSec
+	start := types.FromClockUTC(9999, 7, 19, 5, 0, 0, 0)
+	want := types.FromClockUTC(9999, 12, 31, 23, 0, 0, 0)
+	proc := testutil.NewProcess(t)
+	ctr := container{tsOid: types.T_timestamp}
+	typ := plan.Type{Id: int32(types.T_timestamp), Scale: 6}
+	starts := vector.NewVec(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+	defer starts.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(starts, start, false, proc.Mp()))
+
+	for _, tc := range []struct {
+		zone string
+		null bool
+	}{
+		{"America/Santiago", false},
+		{"America/Puerto_Rico", true},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			require.NoError(t, err)
+			proc.GetSessionInfo().TimeZone = loc
+			sliding := ctr.advanceWindowBoundary(types.Datetime(start), width, proc)
+			ends, err := appendTimestampIntervalBoundaryVector(starts, width, true, typ, proc)
+			require.NoError(t, err)
+			defer ends.Free(proc.Mp())
+			require.Equal(t, tc.null, ends.IsNull(0))
+			if tc.null {
+				require.Greater(t, sliding, types.Datetime(types.TimestampMaxValue))
+				return
+			}
+			require.Equal(t, want, types.Timestamp(sliding))
+			require.Equal(t, want, vector.GetFixedAtNoTypeCheck[types.Timestamp](ends, 0))
+		})
+	}
+}
+
+func TestSlidingWindowEndStaysAboveInput(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	const day = types.Datetime(types.SecsPerDay * types.MicroSecsPerSec)
+	const width = (math.MaxInt64 / day) * day
+	maxBoundary := types.Datetime(types.TimestampMaxValue)
+	for _, oid := range []types.T{types.T_datetime, types.T_timestamp} {
+		ctr := container{tsOid: oid}
+		require.Equal(t, maxBoundary, ctr.advanceWindowBoundary(maxBoundary-day, day, proc))
+		require.Greater(t, ctr.advanceWindowBoundary(day, width, proc), maxBoundary)
+	}
+}
+
 func TestTimestampBoundaryVectorRejectsOutOfDomainBoundaries(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	typ := plan.Type{Id: int32(types.T_timestamp), Scale: 6}
@@ -1513,4 +1568,24 @@ func TestTimeWindowBoundsBudgetFailureAndReuse(t *testing.T) {
 			require.Equal(t, uint64(32), budget.Used())
 		}()
 	}
+}
+
+func TestMakeIntervalAndSlidingConversion(t *testing.T) {
+	const day = types.SecsPerDay * types.MicroSecsPerSec
+	const maxDays = math.MaxInt64 / day
+	valid := planner.MakeIntervalExpr(maxDays, "day")
+	overflow := planner.MakeIntervalExpr(maxDays+1, "day")
+	arg := NewArgument()
+	defer arg.Release()
+
+	err := arg.MakeIntervalAndSliding(overflow, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), "%v", err)
+	require.Zero(t, arg.Interval)
+	err = arg.MakeIntervalAndSliding(valid, overflow)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), "%v", err)
+	require.Zero(t, arg.Sliding)
+
+	require.NoError(t, arg.MakeIntervalAndSliding(valid, planner.MakeIntervalExpr(1, "day")))
+	require.Equal(t, types.Datetime(maxDays*day), arg.Interval)
+	require.Equal(t, types.Datetime(day), arg.Sliding)
 }

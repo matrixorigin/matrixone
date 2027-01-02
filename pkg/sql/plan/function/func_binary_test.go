@@ -219,6 +219,28 @@ func TestTimestampWindowBoundarySequenceSteps(t *testing.T) {
 	})
 }
 
+func TestTimestampWindowBoundaryRange(t *testing.T) {
+	const hour = types.SecsPerHour * types.MicroSecsPerSec
+	// The local label is in year 10000, but the instant is still valid.
+	east := time.FixedZone("east", 12*types.SecsPerHour)
+	start := types.TimestampMaxValue - 13*hour
+	require.Equal(t, types.TimestampMaxValue, AdvanceTimestampWindowBoundary(start, 13*hour, east))
+
+	// The converse is also possible. Distinct local hours past the UTC
+	// limit must remain ordered even when both project to SQL NULL.
+	west := time.FixedZone("west", -4*types.SecsPerHour)
+	after := types.TimestampMaxValue + hour
+	require.Equal(t, after+hour, AdvanceTimestampWindowBoundary(after, hour, west))
+
+	// The civil sum fits exactly. Converting it back to UTC must not wrap.
+	width := math.MaxInt64 - int64(start.ToDatetime(west))
+	for _, delta := range []int64{width, width + 1} {
+		end := AdvanceTimestampWindowBoundary(start, delta, west)
+		require.Equal(t, types.Timestamp(math.MaxInt64), end)
+		require.Equal(t, end, AdvanceTimestampWindowBoundary(end, hour, east))
+	}
+}
+
 func TestTimestampWindowBoundaryGuardsAndArithmetic(t *testing.T) {
 	zone, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
@@ -13623,6 +13645,42 @@ func TestMoWinTruncateTimestampPropagatesNull(t *testing.T) {
 		0,
 		types.Timestamp(types.MicroSecsPerSec),
 	}, vector.MustFixedColNoTypeCheck[types.Timestamp](got))
+}
+
+func TestMoWinTruncateScaledIntervalBounds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	values, err := vector.NewConstFixed(types.T_datetime.ToType(), types.DatetimeEpoch, 1, proc.Mp())
+	require.NoError(t, err)
+	defer values.Free(proc.Mp())
+
+	for _, tc := range []struct {
+		unit   types.IntervalType
+		factor int64
+	}{
+		{types.Minute, types.SecsPerMinute * types.MicroSecsPerSec},
+		{types.Hour, types.SecsPerHour * types.MicroSecsPerSec},
+		{types.Day, types.SecsPerDay * types.MicroSecsPerSec},
+	} {
+		t.Run(tc.unit.String(), func(t *testing.T) {
+			limit := math.MaxInt64 / tc.factor
+			got, err := TimeWindowIntervalMicros(limit, tc.unit)
+			require.NoError(t, err)
+			require.Equal(t, limit*tc.factor, got)
+
+			require.NoError(t, types.JudgeIntervalNumOverflow(limit+1, tc.unit))
+			diff, err := vector.NewConstFixed(types.T_int64.ToType(), limit+1, 1, proc.Mp())
+			require.NoError(t, err)
+			defer diff.Free(proc.Mp())
+			unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(tc.unit), 1, proc.Mp())
+			require.NoError(t, err)
+			defer unit.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_datetime.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			err = Truncate([]*vector.Vector{values, diff, unit}, result, proc, 1)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), "%v", err)
+		})
+	}
 }
 
 func TestMoWinTruncateRejectsNonPositiveInterval(t *testing.T) {

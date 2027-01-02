@@ -1,0 +1,23 @@
+# service node type, [DN|CN|LOG]
+service-type = "LOG"
+data-dir = "./mo-data"
+
+[log]
+level = "info"
+
+[malloc]
+check-fraction = 65536
+enable-metrics = true
+
+[observability]
+disableMetric = false
+enable-metric-to-prom = true
+status-port = 7001
+
+# Connections between the nodes use mutual TLS. Without trusted-networks, no address
+# may connect without TLS, not even loopback. gen-certs.sh creates the files.
+# See docs/design/tn_connection_security.md.
+[logservice.security]
+ca-file = "./etc/launch-tls/certs/ca.crt"
+cert-file = "./etc/launch-tls/certs/log.crt"
+key-file = "./etc/launch-tls/certs/log.key"
