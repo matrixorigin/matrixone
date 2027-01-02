@@ -21,30 +21,10 @@ import (
 )
 
 func init() {
-
-	reuse.CreatePool[CreateStage](
-		func() *CreateStage { return &CreateStage{} },
-		func(c *CreateStage) { c.reset() },
-		reuse.DefaultOptions[CreateStage](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropStage](
-		func() *DropStage { return &DropStage{} },
-		func(d *DropStage) { d.reset() },
-		reuse.DefaultOptions[DropStage](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AlterStage](
-		func() *AlterStage { return &AlterStage{} },
-		func(a *AlterStage) { a.reset() },
-		reuse.DefaultOptions[AlterStage](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[RemoveStageFiles](
-		func() *RemoveStageFiles { return &RemoveStageFiles{} },
-		func(r *RemoveStageFiles) { r.reset() },
-		reuse.DefaultOptions[RemoveStageFiles](), //.
-	) //WithEnableChecker()
+	registerLeaf[CreateStage]()
+	registerLeaf[DropStage]()
+	registerLeaf[AlterStage]()
+	registerLeaf[RemoveStageFiles]()
 
 }
 
@@ -88,10 +68,6 @@ func (node *CreateStage) Free() {
 	reuse.Free[CreateStage](node, nil)
 }
 
-func (node *CreateStage) reset() {
-	*node = CreateStage{}
-}
-
 func (node CreateStage) TypeName() string { return "tree.CreateStage" }
 
 func (node *CreateStage) GetStatementType() string { return "Create Stage" }
@@ -113,10 +89,6 @@ func (node *DropStage) Format(ctx *FmtCtx) {
 		ctx.WriteString("if not exists ")
 	}
 	node.Name.Format(ctx)
-}
-
-func (node *DropStage) reset() {
-	*node = DropStage{}
 }
 
 func (node *DropStage) GetStatementType() string { return "Drop Stage" }
@@ -156,10 +128,6 @@ func (node *RemoveStageFiles) Free() {
 	reuse.Free[RemoveStageFiles](node, nil)
 }
 
-func (node *RemoveStageFiles) reset() {
-	*node = RemoveStageFiles{}
-}
-
 func (node *RemoveStageFiles) GetStatementType() string { return "Remove Stage Files" }
 func (node *RemoveStageFiles) GetQueryType() string     { return QueryTypeOth }
 
@@ -190,10 +158,6 @@ func (node *AlterStage) Format(ctx *FmtCtx) {
 	node.CredentialsOption.Format(ctx)
 	node.StatusOption.Format(ctx)
 	node.Comment.Format(ctx)
-}
-
-func (node *AlterStage) reset() {
-	*node = AlterStage{}
 }
 
 func (node *AlterStage) GetStatementType() string { return "Alter Stage" }

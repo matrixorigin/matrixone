@@ -30307,12 +30307,11 @@ yydefault:
 		yyVAL.union = yyLOCAL
 	case 1842:
 		yyDollar = yyS[yypt-2 : yypt+1]
-		var yyLOCAL tree.ColumnAttribute
 //line mysql_sql.y:12163
 		{
-			yyLOCAL = tree.NewAttributeAutoRandom(int(yyDollar[2].int64ValUnion()))
+			yylex.Error("AUTO_RANDOM is not supported")
+			return 1
 		}
-		yyVAL.union = yyLOCAL
 	case 1843:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.ColumnAttribute

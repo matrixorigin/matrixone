@@ -21,11 +21,7 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[Use](
-		func() *Use { return &Use{} },
-		func(u *Use) { u.reset() },
-		reuse.DefaultOptions[Use](), //.
-	) //WithEnableChecker()
+	registerNode((*Use).reset)
 }
 
 type SecondaryRoleType int
@@ -97,9 +93,6 @@ func (node *Use) Free() {
 }
 
 func (node *Use) reset() {
-	// if node.Name != nil {
-	// node.Free()
-	// }
 	if node.Role != nil {
 		node.Role.Free()
 	}

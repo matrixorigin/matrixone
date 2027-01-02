@@ -26,29 +26,10 @@ import (
 )
 
 func init() {
-	reuse.CreatePool(
-		func() *ExplainStmt { return &ExplainStmt{} },
-		func(e *ExplainStmt) { e.reset() },
-		reuse.DefaultOptions[ExplainStmt](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *ExplainAnalyze { return &ExplainAnalyze{} },
-		func(e *ExplainAnalyze) { e.reset() },
-		reuse.DefaultOptions[ExplainAnalyze](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *ExplainFor { return &ExplainFor{} },
-		func(e *ExplainFor) { e.reset() },
-		reuse.DefaultOptions[ExplainFor](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *ExplainPhyPlan { return &ExplainPhyPlan{} },
-		func(e *ExplainPhyPlan) { e.reset() },
-		reuse.DefaultOptions[ExplainPhyPlan](), //.
-	) //WithEnableChecker()
+	registerLeaf[ExplainStmt]()
+	registerLeaf[ExplainAnalyze]()
+	registerLeaf[ExplainFor]()
+	registerLeaf[ExplainPhyPlan]()
 }
 
 type Explain interface {
@@ -102,10 +83,6 @@ func (node *ExplainStmt) Free() {
 	reuse.Free(node, nil)
 }
 
-func (node *ExplainStmt) reset() {
-	*node = ExplainStmt{}
-}
-
 func (node ExplainStmt) TypeName() string { return "tree.ExplainStmt" }
 
 func NewExplainStmt(stmt Statement, f string) *ExplainStmt {
@@ -150,10 +127,6 @@ func (node *ExplainAnalyze) Free() {
 	reuse.Free(node, nil)
 }
 
-func (node *ExplainAnalyze) reset() {
-	*node = ExplainAnalyze{}
-}
-
 func (node ExplainAnalyze) TypeName() string { return "tree.ExplainAnalyze" }
 
 func NewExplainAnalyze(stmt Statement, f string) *ExplainAnalyze {
@@ -181,10 +154,6 @@ func (node *ExplainFor) GetQueryType() string     { return QueryTypeOth }
 
 func (node *ExplainFor) Free() {
 	reuse.Free(node, nil)
-}
-
-func (node *ExplainFor) reset() {
-	*node = ExplainFor{}
 }
 
 func (node ExplainFor) TypeName() string { return "tree.ExplainFor" }
@@ -505,10 +474,6 @@ func (node *ExplainPhyPlan) GetQueryType() string     { return QueryTypeOth }
 
 func (node *ExplainPhyPlan) Free() {
 	reuse.Free(node, nil)
-}
-
-func (node *ExplainPhyPlan) reset() {
-	*node = ExplainPhyPlan{}
 }
 
 func (node ExplainPhyPlan) TypeName() string { return "tree.ExplainPhyPlan" }

@@ -21,99 +21,16 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[DataBranchCreateTable](
-		func() *DataBranchCreateTable {
-			return &DataBranchCreateTable{
-				CreateTable: CreateTable{},
-			}
-		},
-		func(c *DataBranchCreateTable) { c.reset() },
-		reuse.DefaultOptions[DataBranchCreateTable](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DataBranchCreateDatabase](
-		func() *DataBranchCreateDatabase {
-			return &DataBranchCreateDatabase{}
-		},
-		func(c *DataBranchCreateDatabase) { c.reset() },
-		reuse.DefaultOptions[DataBranchCreateDatabase](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DataBranchDeleteTable](
-		func() *DataBranchDeleteTable {
-			return &DataBranchDeleteTable{}
-		},
-		func(c *DataBranchDeleteTable) { c.reset() },
-		reuse.DefaultOptions[DataBranchDeleteTable](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DataBranchDeleteDatabase](
-		func() *DataBranchDeleteDatabase {
-			return &DataBranchDeleteDatabase{}
-		},
-		func(c *DataBranchDeleteDatabase) { c.reset() },
-		reuse.DefaultOptions[DataBranchDeleteDatabase](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DataBranchDiff](
-		func() *DataBranchDiff {
-			return &DataBranchDiff{}
-		},
-		func(c *DataBranchDiff) {
-			c.reset()
-		},
-		reuse.DefaultOptions[DataBranchDiff](),
-	)
-
-	reuse.CreatePool[DataBranchMerge](
-		func() *DataBranchMerge {
-			return &DataBranchMerge{}
-		},
-		func(c *DataBranchMerge) {
-			c.reset()
-		},
-		reuse.DefaultOptions[DataBranchMerge](),
-	)
-
-	reuse.CreatePool[ObjectList](
-		func() *ObjectList {
-			return &ObjectList{}
-		},
-		func(c *ObjectList) {
-			c.reset()
-		},
-		reuse.DefaultOptions[ObjectList](),
-	)
-
-	reuse.CreatePool[GetObject](
-		func() *GetObject {
-			return &GetObject{}
-		},
-		func(c *GetObject) {
-			c.reset()
-		},
-		reuse.DefaultOptions[GetObject](),
-	)
-
-	reuse.CreatePool[GetDdl](
-		func() *GetDdl {
-			return &GetDdl{}
-		},
-		func(c *GetDdl) {
-			c.reset()
-		},
-		reuse.DefaultOptions[GetDdl](),
-	)
-
-	reuse.CreatePool[DataBranchPick](
-		func() *DataBranchPick {
-			return &DataBranchPick{}
-		},
-		func(c *DataBranchPick) {
-			c.reset()
-		},
-		reuse.DefaultOptions[DataBranchPick](),
-	)
+	registerNode((*DataBranchCreateTable).reset)
+	registerNode((*DataBranchCreateDatabase).reset)
+	registerNode((*DataBranchDeleteTable).reset)
+	registerNode((*DataBranchDeleteDatabase).reset)
+	registerNode((*DataBranchDiff).reset)
+	registerNode((*DataBranchMerge).reset)
+	registerNode((*ObjectList).reset)
+	registerNode((*GetObject).reset)
+	registerNode((*GetDdl).reset)
+	registerNode((*DataBranchPick).reset)
 
 }
 

@@ -23,215 +23,41 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[AlterUser](
-		func() *AlterUser { return &AlterUser{} },
-		func(a *AlterUser) { a.reset() },
-		reuse.DefaultOptions[AlterUser](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterRole](
-		func() *AlterRole { return &AlterRole{} },
-		func(a *AlterRole) { a.reset() },
-		reuse.DefaultOptions[AlterRole](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterRoleAddRule](
-		func() *AlterRoleAddRule { return &AlterRoleAddRule{} },
-		func(a *AlterRoleAddRule) { a.reset() },
-		reuse.DefaultOptions[AlterRoleAddRule](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterRoleDropRule](
-		func() *AlterRoleDropRule { return &AlterRoleDropRule{} },
-		func(a *AlterRoleDropRule) { a.reset() },
-		reuse.DefaultOptions[AlterRoleDropRule](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterAccount](
-		func() *AlterAccount { return &AlterAccount{} },
-		func(a *AlterAccount) { a.reset() },
-		reuse.DefaultOptions[AlterAccount](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterView](
-		func() *AlterView { return &AlterView{} },
-		func(a *AlterView) { a.reset() },
-		reuse.DefaultOptions[AlterView](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterDataBaseConfig](
-		func() *AlterDataBaseConfig { return &AlterDataBaseConfig{} },
-		func(a *AlterDataBaseConfig) { a.reset() },
-		reuse.DefaultOptions[AlterDataBaseConfig](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTable](
-		func() *AlterTable { return &AlterTable{} },
-		func(a *AlterTable) { a.reset() },
-		reuse.DefaultOptions[AlterTable](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionAlterIndex](
-		func() *AlterOptionAlterIndex { return &AlterOptionAlterIndex{} },
-		func(a *AlterOptionAlterIndex) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterIndex](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionAlterReIndex](
-		func() *AlterOptionAlterReIndex { return &AlterOptionAlterReIndex{} },
-		func(a *AlterOptionAlterReIndex) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterReIndex](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionAlterCheck](
-		func() *AlterOptionAlterCheck { return &AlterOptionAlterCheck{} },
-		func(a *AlterOptionAlterCheck) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterCheck](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionAlterAutoUpdate](
-		func() *AlterOptionAlterAutoUpdate { return &AlterOptionAlterAutoUpdate{} },
-		func(a *AlterOptionAlterAutoUpdate) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlterAutoUpdate](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionAlgorithm](
-		func() *AlterOptionAlgorithm { return &AlterOptionAlgorithm{} },
-		func(a *AlterOptionAlgorithm) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAlgorithm](),
-	)
-
-	reuse.CreatePool[AlterOptionLock](
-		func() *AlterOptionLock { return &AlterOptionLock{} },
-		func(a *AlterOptionLock) { a.reset() },
-		reuse.DefaultOptions[AlterOptionLock](),
-	)
-
-	reuse.CreatePool[AlterOptionAdd](
-		func() *AlterOptionAdd { return &AlterOptionAdd{} },
-		func(a *AlterOptionAdd) { a.reset() },
-		reuse.DefaultOptions[AlterOptionAdd](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionDrop](
-		func() *AlterOptionDrop { return &AlterOptionDrop{} },
-		func(a *AlterOptionDrop) { a.reset() },
-		reuse.DefaultOptions[AlterOptionDrop](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterOptionTableName](
-		func() *AlterOptionTableName { return &AlterOptionTableName{} },
-		func(a *AlterOptionTableName) { a.reset() },
-		reuse.DefaultOptions[AlterOptionTableName](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterAddCol](
-		func() *AlterAddCol { return &AlterAddCol{} },
-		func(a *AlterAddCol) { a.reset() },
-		reuse.DefaultOptions[AlterAddCol](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterPublication](
-		func() *AlterPublication { return &AlterPublication{} },
-		func(a *AlterPublication) { a.reset() },
-		reuse.DefaultOptions[AlterPublication](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTableModifyColumnClause](
-		func() *AlterTableModifyColumnClause { return &AlterTableModifyColumnClause{} },
-		func(a *AlterTableModifyColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableModifyColumnClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTableChangeColumnClause](
-		func() *AlterTableChangeColumnClause { return &AlterTableChangeColumnClause{} },
-		func(a *AlterTableChangeColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableChangeColumnClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTableAddColumnClause](
-		func() *AlterTableAddColumnClause { return &AlterTableAddColumnClause{} },
-		func(a *AlterTableAddColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableAddColumnClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTableRenameColumnClause](
-		func() *AlterTableRenameColumnClause { return &AlterTableRenameColumnClause{} },
-		func(a *AlterTableRenameColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableRenameColumnClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTableAlterColumnClause](
-		func() *AlterTableAlterColumnClause { return &AlterTableAlterColumnClause{} },
-		func(a *AlterTableAlterColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableAlterColumnClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterTableOrderByColumnClause](
-		func() *AlterTableOrderByColumnClause { return &AlterTableOrderByColumnClause{} },
-		func(a *AlterTableOrderByColumnClause) { a.reset() },
-		reuse.DefaultOptions[AlterTableOrderByColumnClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterAccountAuthOption](
-		func() *AlterAccountAuthOption { return &AlterAccountAuthOption{} },
-		func(a *AlterAccountAuthOption) { a.reset() },
-		reuse.DefaultOptions[AlterAccountAuthOption](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterColumnOrder](
-		func() *AlterColumnOrder { return &AlterColumnOrder{} },
-		func(a *AlterColumnOrder) { a.reset() },
-		reuse.DefaultOptions[AlterColumnOrder](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[ColumnPosition](
-		func() *ColumnPosition { return &ColumnPosition{} },
-		func(c *ColumnPosition) { c.reset() },
-		reuse.DefaultOptions[ColumnPosition](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterPartitionRedefinePartitionClause](
-		func() *AlterPartitionRedefinePartitionClause { return &AlterPartitionRedefinePartitionClause{} },
-		func(a *AlterPartitionRedefinePartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionRedefinePartitionClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterPartitionCountClause](
-		func() *AlterPartitionCountClause { return &AlterPartitionCountClause{} },
-		func(a *AlterPartitionCountClause) { *a = AlterPartitionCountClause{} },
-		reuse.DefaultOptions[AlterPartitionCountClause](),
-	)
-
-	reuse.CreatePool[AlterPartitionAddPartitionClause](
-		func() *AlterPartitionAddPartitionClause { return &AlterPartitionAddPartitionClause{} },
-		func(a *AlterPartitionAddPartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionAddPartitionClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterPartitionDropPartitionClause](
-		func() *AlterPartitionDropPartitionClause { return &AlterPartitionDropPartitionClause{} },
-		func(a *AlterPartitionDropPartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionDropPartitionClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AlterPartitionTruncatePartitionClause](
-		func() *AlterPartitionTruncatePartitionClause { return &AlterPartitionTruncatePartitionClause{} },
-		func(a *AlterPartitionTruncatePartitionClause) { a.reset() },
-		reuse.DefaultOptions[AlterPartitionTruncatePartitionClause](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[AccountsSetOption](
-		func() *AccountsSetOption { return &AccountsSetOption{} },
-		func(a *AccountsSetOption) { a.reset() },
-		reuse.DefaultOptions[AccountsSetOption](), //.
-	) // WithEnableChecker()
-
-	reuse.CreatePool[RenameTable](
-		func() *RenameTable { return &RenameTable{} },
-		func(r *RenameTable) { r.reset() },
-		reuse.DefaultOptions[RenameTable](), //.
-	) // WithEnableChecker()
+	registerNode((*AlterUser).reset)
+	registerLeaf[AlterRole]()
+	registerLeaf[AlterRoleAddRule]()
+	registerLeaf[AlterRoleDropRule]()
+	registerLeaf[AlterAccount]()
+	registerLeaf[AlterView]()
+	registerLeaf[AlterDataBaseConfig]()
+	registerNode((*AlterTable).reset)
+	registerLeaf[AlterOptionAlterIndex]()
+	registerLeaf[AlterOptionAlterReIndex]()
+	registerLeaf[AlterOptionAlterCheck]()
+	registerLeaf[AlterOptionAlterAutoUpdate]()
+	registerLeaf[AlterOptionAlgorithm]()
+	registerLeaf[AlterOptionLock]()
+	registerNode((*AlterOptionAdd).reset)
+	registerLeaf[AlterOptionDrop]()
+	registerLeaf[AlterOptionTableName]()
+	registerNode((*AlterAddCol).reset)
+	registerLeaf[AlterPublication]()
+	registerNode((*AlterTableModifyColumnClause).reset)
+	registerNode((*AlterTableChangeColumnClause).reset)
+	registerNode((*AlterTableAddColumnClause).reset)
+	registerLeaf[AlterTableRenameColumnClause]()
+	registerLeaf[AlterTableAlterColumnClause]()
+	registerNode((*AlterTableOrderByColumnClause).reset)
+	registerLeaf[AlterAccountAuthOption]()
+	registerLeaf[AlterColumnOrder]()
+	registerLeaf[ColumnPosition]()
+	registerNode((*AlterPartitionRedefinePartitionClause).reset)
+	registerLeaf[AlterPartitionCountClause]()
+	registerNode((*AlterPartitionAddPartitionClause).reset)
+	registerLeaf[AlterPartitionDropPartitionClause]()
+	registerLeaf[AlterPartitionTruncatePartitionClause]()
+	registerLeaf[AccountsSetOption]()
+	registerNode((*RenameTable).reset)
 }
 
 type AlterUser struct {
@@ -292,46 +118,7 @@ func (node *AlterUser) reset() {
 	if node.Role != nil {
 		node.Role.Free()
 	}
-	if node.MiscOpt != nil {
-		switch mt := node.MiscOpt.(type) {
-		case *UserMiscOptionPasswordExpireNone:
-			mt.Free()
-		case *UserMiscOptionPasswordExpireDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordExpireNever:
-			mt.Free()
-		case *UserMiscOptionPasswordExpireInterval:
-			mt.Free()
-		case *UserMiscOptionPasswordHistoryDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordHistoryCount:
-			mt.Free()
-		case *UserMiscOptionPasswordReuseIntervalDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordReuseIntervalCount:
-			mt.Free()
-		case *UserMiscOptionPasswordRequireCurrentNone:
-			mt.Free()
-		case *UserMiscOptionPasswordRequireCurrentDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordRequireCurrentOptional:
-			mt.Free()
-		case *UserMiscOptionFailedLoginAttempts:
-			mt.Free()
-		case *UserMiscOptionPasswordLockTimeCount:
-			mt.Free()
-		case *UserMiscOptionPasswordLockTimeUnbounded:
-			mt.Free()
-		case *UserMiscOptionAccountLock:
-			mt.Free()
-		case *UserMiscOptionAccountUnlock:
-			mt.Free()
-		default:
-			if mt != nil {
-				panic(fmt.Sprintf("miss Free for %v", node.MiscOpt))
-			}
-		}
-	}
+	freeUserMiscOption(node.MiscOpt)
 	*node = AlterUser{}
 }
 
@@ -367,10 +154,6 @@ func (node *AlterRole) Format(ctx *FmtCtx) {
 }
 
 func (node AlterRole) TypeName() string { return "tree.AlterRole" }
-
-func (node *AlterRole) reset() {
-	*node = AlterRole{}
-}
 
 func (node *AlterRole) GetStatementType() string { return "Alter Role" }
 func (node *AlterRole) GetQueryType() string     { return QueryTypeDCL }
@@ -410,10 +193,6 @@ func (node *AlterRoleAddRule) Format(ctx *FmtCtx) {
 
 func (node AlterRoleAddRule) TypeName() string { return "tree.AlterRoleAddRule" }
 
-func (node *AlterRoleAddRule) reset() {
-	*node = AlterRoleAddRule{}
-}
-
 func (node *AlterRoleAddRule) GetStatementType() string { return "Alter Role Add Rule" }
 func (node *AlterRoleAddRule) GetQueryType() string     { return QueryTypeDCL }
 
@@ -446,10 +225,6 @@ func (node *AlterRoleDropRule) Format(ctx *FmtCtx) {
 
 func (node AlterRoleDropRule) TypeName() string { return "tree.AlterRoleDropRule" }
 
-func (node *AlterRoleDropRule) reset() {
-	*node = AlterRoleDropRule{}
-}
-
 func (node *AlterRoleDropRule) GetStatementType() string { return "Alter Role Drop Rule" }
 func (node *AlterRoleDropRule) GetQueryType() string     { return QueryTypeDCL }
 
@@ -477,10 +252,6 @@ func (node *AlterAccountAuthOption) Format(ctx *FmtCtx) {
 }
 
 func (node AlterAccountAuthOption) TypeName() string { return "tree.AlterAccountAuthOption" }
-
-func (node *AlterAccountAuthOption) reset() {
-	*node = AlterAccountAuthOption{}
-}
 
 func (node *AlterAccountAuthOption) Free() { reuse.Free[AlterAccountAuthOption](node, nil) }
 
@@ -525,10 +296,6 @@ func (node *AlterAccount) GetQueryType() string     { return QueryTypeDCL }
 
 func (node AlterAccount) TypeName() string { return "tree.AlterAccount" }
 
-func (node *AlterAccount) reset() {
-	*node = AlterAccount{}
-}
-
 type AlterView struct {
 	statementImpl
 	IfExists bool
@@ -571,16 +338,6 @@ func (node *AlterView) GetStatementType() string { return "Alter View" }
 func (node *AlterView) GetQueryType() string     { return QueryTypeDDL }
 
 func (node AlterView) TypeName() string { return "tree.AlterView" }
-
-func (node *AlterView) reset() {
-	// if node.Name != nil {
-	//   node.Name()
-	// }
-	// if node.AsSource != nil {
-	// node.AsSource.Free()
-	// }
-	*node = AlterView{}
-}
 
 type DatabaseConfig int
 
@@ -634,10 +391,6 @@ func (node *AlterDataBaseConfig) GetQueryType() string     { return QueryTypeDDL
 
 func (node AlterDataBaseConfig) TypeName() string { return "tree.AlterDataBaseConfig" }
 
-func (node *AlterDataBaseConfig) reset() {
-	*node = AlterDataBaseConfig{}
-}
-
 // AlterTable
 // see https://dev.mysql.com/doc/refman/8.0/en/alter-table.html
 type AlterTable struct {
@@ -679,10 +432,6 @@ func (node *AlterTable) GetQueryType() string     { return QueryTypeDDL }
 func (node AlterTable) TypeName() string { return "tree.AlterTable" }
 
 func (node *AlterTable) reset() {
-	// if node.Table != nil {
-	// node.Table.Free()
-	// }
-
 	if node.Options != nil {
 		for _, option := range node.Options {
 			switch opt := option.(type) {
@@ -716,80 +465,12 @@ func (node *AlterTable) reset() {
 				opt.Free()
 			case *AlterAddCol:
 				opt.Free()
-			case *TableOptionProperties:
-				opt.Free()
-			case *TableOptionEngine:
-				opt.Free()
-			case *TableOptionEngineAttr:
-				opt.Free()
-			case *TableOptionInsertMethod:
-				opt.Free()
-			case *TableOptionSecondaryEngine:
-				opt.Free()
-			case *TableOptionSecondaryEngineNull:
-				panic("currently not used")
-			case *TableOptionCharset:
-				opt.Free()
-			case *TableOptionCollate:
-				opt.Free()
-			case *TableOptionAUTOEXTEND_SIZE:
-				opt.Free()
-			case *TableOptionAutoIncrement:
-				opt.Free()
-			case *TableOptionComment:
-				opt.Free()
-			case *TableOptionAvgRowLength:
-				opt.Free()
-			case *TableOptionChecksum:
-				opt.Free()
-			case *TableOptionCompression:
-				opt.Free()
-			case *TableOptionConnection:
-				opt.Free()
-			case *TableOptionPassword:
-				opt.Free()
-			case *TableOptionKeyBlockSize:
-				opt.Free()
-			case *TableOptionMaxRows:
-				opt.Free()
-			case *TableOptionMinRows:
-				opt.Free()
-			case *TableOptionDelayKeyWrite:
-				opt.Free()
-			case *TableOptionRowFormat:
-				opt.Free()
-			case *TableOptionStartTrans:
-				opt.Free()
-			case *TableOptionSecondaryEngineAttr:
-				opt.Free()
-			case *TableOptionStatsPersistent:
-				opt.Free()
-			case *TableOptionStatsAutoRecalc:
-				opt.Free()
-			case *TableOptionPackKeys:
-				opt.Free()
-			case *TableOptionTablespace:
-				opt.Free()
-			case *TableOptionDataDirectory:
-				opt.Free()
-			case *TableOptionIndexDirectory:
-				opt.Free()
-			case *TableOptionStorageMedia:
-				opt.Free()
-			case *TableOptionStatsSamplePages:
-				opt.Free()
-			case *TableOptionUnion:
-				opt.Free()
-			case *TableOptionEncryption:
-				opt.Free()
 			case *AlterOptionAlgorithm:
 				opt.Free()
 			case *AlterOptionLock:
 				opt.Free()
 			default:
-				if opt != nil {
-					panic(fmt.Sprintf("miss Free for %v", option))
-				}
+				freeTableOption(option)
 			}
 		}
 	}
@@ -909,10 +590,6 @@ func (node *AlterOptionAlterIndex) Format(ctx *FmtCtx) {
 }
 
 func (node AlterOptionAlterIndex) TypeName() string { return "tree.AlterOptionAlterIndex" }
-
-func (node *AlterOptionAlterIndex) reset() {
-	*node = AlterOptionAlterIndex{}
-}
 
 type AlterOptionAlterReIndex struct {
 	alterOptionImpl
@@ -1060,10 +737,6 @@ func (node *AlterOptionAlterReIndex) Format(ctx *FmtCtx) {
 
 func (node AlterOptionAlterReIndex) TypeName() string { return "tree.AlterOptionAlterReIndex" }
 
-func (node *AlterOptionAlterReIndex) reset() {
-	*node = AlterOptionAlterReIndex{}
-}
-
 type AlterOptionAlterAutoUpdate struct {
 	alterOptionImpl
 	Name       Identifier
@@ -1106,10 +779,6 @@ func (node *AlterOptionAlterAutoUpdate) Format(ctx *FmtCtx) {
 
 func (node AlterOptionAlterAutoUpdate) TypeName() string { return "tree.AlterOptionAlterAutoUpdate" }
 
-func (node *AlterOptionAlterAutoUpdate) reset() {
-	*node = AlterOptionAlterAutoUpdate{}
-}
-
 type AlterOptionAlterCheck struct {
 	alterOptionImpl
 	Name    Identifier
@@ -1138,10 +807,6 @@ func (node *AlterOptionAlterCheck) Format(ctx *FmtCtx) {
 
 func (node AlterOptionAlterCheck) TypeName() string { return "tree.AlterOptionAlterCheck" }
 
-func (node *AlterOptionAlterCheck) reset() {
-	*node = AlterOptionAlterCheck{}
-}
-
 type AlterOptionAlgorithm struct {
 	alterOptionImpl
 	Type string // DEFAULT, INSTANT, INPLACE, COPY
@@ -1162,10 +827,6 @@ func (node *AlterOptionAlgorithm) Format(ctx *FmtCtx) {
 
 func (node AlterOptionAlgorithm) TypeName() string { return "tree.AlterOptionAlgorithm" }
 
-func (node *AlterOptionAlgorithm) reset() {
-	*node = AlterOptionAlgorithm{}
-}
-
 type AlterOptionLock struct {
 	alterOptionImpl
 	Type string // DEFAULT, NONE, SHARED, EXCLUSIVE
@@ -1185,10 +846,6 @@ func (node *AlterOptionLock) Format(ctx *FmtCtx) {
 }
 
 func (node AlterOptionLock) TypeName() string { return "tree.AlterOptionLock" }
-
-func (node *AlterOptionLock) reset() {
-	*node = AlterOptionLock{}
-}
 
 type AlterOptionAdd struct {
 	alterOptionImpl
@@ -1211,26 +868,7 @@ func (node *AlterOptionAdd) Format(ctx *FmtCtx) {
 func (node AlterOptionAdd) TypeName() string { return "tree.AlterOptionAdd" }
 
 func (node *AlterOptionAdd) reset() {
-	switch d := node.Def.(type) {
-	case *ColumnTableDef:
-		d.Free()
-	case *PrimaryKeyIndex:
-		d.Free()
-	case *Index:
-		d.Free()
-	case *UniqueIndex:
-		d.Free()
-	case *ForeignKey:
-		d.Free()
-	case *FullTextIndex:
-		d.Free()
-	case *CheckIndex:
-		d.Free()
-	default:
-		if d != nil {
-			panic(fmt.Sprintf("miss Free for %v", node.Def))
-		}
-	}
+	freeTableDef(node.Def)
 	*node = AlterOptionAdd{}
 }
 
@@ -1281,10 +919,6 @@ func (node *AlterOptionDrop) Format(ctx *FmtCtx) {
 
 func (node AlterOptionDrop) TypeName() string { return "tree.AlterOptionDrop" }
 
-func (node *AlterOptionDrop) reset() {
-	*node = AlterOptionDrop{}
-}
-
 type AlterOptionTableName struct {
 	alterOptionImpl
 	Name *UnresolvedObjectName
@@ -1307,13 +941,6 @@ func (node *AlterOptionTableName) Format(ctx *FmtCtx) {
 }
 
 func (node AlterOptionTableName) TypeName() string { return "tree.AlterTableName" }
-
-func (node *AlterOptionTableName) reset() {
-	// if node.Name != nil {
-	// node.Name.Free()
-	// }
-	*node = AlterOptionTableName{}
-}
 
 type AlterColPos struct {
 	PreColName *UnresolvedName
@@ -1371,10 +998,6 @@ func NewAccountsSetOption(al bool, se, ad, dr IdentifierList) *AccountsSetOption
 }
 
 func (node AccountsSetOption) TypeName() string { return "tree.AccountsSetOption" }
-
-func (node *AccountsSetOption) reset() {
-	*node = AccountsSetOption{}
-}
 
 func (node *AccountsSetOption) Free() { reuse.Free[AccountsSetOption](node, nil) }
 
@@ -1443,13 +1066,6 @@ func (node *AlterPublication) GetStatementType() string { return "Alter Publicat
 func (node *AlterPublication) GetQueryType() string     { return QueryTypeDCL }
 
 func (node AlterPublication) TypeName() string { return "tree.AlterPublication" }
-
-func (node *AlterPublication) reset() {
-	// if node.AccountsSet != nil {
-	// node.AccountsSet.Free()
-	// }
-	*node = AlterPublication{}
-}
 
 type AlterTableModifyColumnClause struct {
 	alterOptionImpl
@@ -1523,9 +1139,6 @@ func (node AlterTableChangeColumnClause) TypeName() string {
 }
 
 func (node *AlterTableChangeColumnClause) reset() {
-	// if node.OldColumnName != nil {
-	// node.OldColumnName.Free()
-	// }
 	if node.NewColumn != nil {
 		node.NewColumn.Free()
 	}
@@ -1609,16 +1222,6 @@ func (node AlterTableRenameColumnClause) TypeName() string {
 	return "tree.AlterTableRenameColumnClause"
 }
 
-func (node *AlterTableRenameColumnClause) reset() {
-	// if node.OldColumnName != nil {
-	// node.OldColumnName.Free()
-	// }
-	// if node.NewColumnName != nil {
-	// node.NewColumnName.Free()
-	// }
-	*node = AlterTableRenameColumnClause{}
-}
-
 type AlterColumnOptionType int
 
 // AlterColumnOptionType types.
@@ -1669,16 +1272,6 @@ func (node *AlterTableAlterColumnClause) Format(ctx *FmtCtx) {
 }
 
 func (node AlterTableAlterColumnClause) TypeName() string { return "tree.AlterTableAlterColumnClause" }
-
-func (node *AlterTableAlterColumnClause) reset() {
-	// if node.ColumnName != nil {
-	// node.ColumnName.Free()
-	// }
-	// if node.DefaultExpr != nil {
-	// node.DefaultExpr.Free()
-	// }
-	*node = AlterTableAlterColumnClause{}
-}
 
 type AlterTableOrderByColumnClause struct {
 	alterOptionImpl
@@ -1743,13 +1336,6 @@ func (node *AlterColumnOrder) Format(ctx *FmtCtx) {
 
 func (node AlterColumnOrder) TypeName() string { return "tree.AlterColumnOrder" }
 
-func (node *AlterColumnOrder) reset() {
-	// if node.Column != nil {
-	// node.Column.Free()
-	// }
-	*node = AlterColumnOrder{}
-}
-
 type AlterTableOptionType int
 
 // AlterTable types.
@@ -1805,13 +1391,6 @@ func (node *ColumnPosition) Format(ctx *FmtCtx) {
 }
 
 func (node ColumnPosition) TypeName() string { return "tree.ColumnPosition" }
-
-func (node *ColumnPosition) reset() {
-	// if node.RelativeColumn != nil {
-	// node.RelatetionColumn.Free()
-	// }
-	*node = ColumnPosition{}
-}
 
 // AlterPartitionOptionType is the type for Alter Table Partition Option Type.
 type AlterPartitionOptionType int
@@ -1984,10 +1563,6 @@ func (node AlterPartitionDropPartitionClause) TypeName() string {
 	return "tree.AlterPartitionDropPartitionClause"
 }
 
-func (node *AlterPartitionDropPartitionClause) reset() {
-	*node = AlterPartitionDropPartitionClause{}
-}
-
 type AlterPartitionTruncatePartitionClause struct {
 	alterPartitionOptionImpl
 	Typ             AlterPartitionOptionType
@@ -2017,8 +1592,4 @@ func (node *AlterPartitionTruncatePartitionClause) Format(ctx *FmtCtx) {
 
 func (node AlterPartitionTruncatePartitionClause) TypeName() string {
 	return "tree.AlterPartitionTruncatePartitionClause"
-}
-
-func (node *AlterPartitionTruncatePartitionClause) reset() {
-	*node = AlterPartitionTruncatePartitionClause{}
 }

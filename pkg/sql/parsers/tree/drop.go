@@ -17,68 +17,17 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[DropDatabase](
-		func() *DropDatabase { return &DropDatabase{} },
-		func(d *DropDatabase) { d.reset() },
-		reuse.DefaultOptions[DropDatabase](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropTable](
-		func() *DropTable { return &DropTable{} },
-		func(d *DropTable) { d.reset() },
-		reuse.DefaultOptions[DropTable](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropView](
-		func() *DropView { return &DropView{} },
-		func(d *DropView) { d.reset() },
-		reuse.DefaultOptions[DropView](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropIndex](
-		func() *DropIndex { return &DropIndex{} },
-		func(d *DropIndex) { d.reset() },
-		reuse.DefaultOptions[DropIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropRole](
-		func() *DropRole { return &DropRole{} },
-		func(d *DropRole) { d.reset() },
-		reuse.DefaultOptions[DropRole](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropUser](
-		func() *DropUser { return &DropUser{} },
-		func(d *DropUser) { d.reset() },
-		reuse.DefaultOptions[DropUser](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropAccount](
-		func() *DropAccount { return &DropAccount{} },
-		func(d *DropAccount) { d.reset() },
-		reuse.DefaultOptions[DropAccount](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropPublication](
-		func() *DropPublication { return &DropPublication{} },
-		func(d *DropPublication) { d.reset() },
-		reuse.DefaultOptions[DropPublication](), //.
-	)
-	reuse.CreatePool[DropCcprSubscription](
-		func() *DropCcprSubscription { return &DropCcprSubscription{} },
-		func(d *DropCcprSubscription) { d.reset() },
-		reuse.DefaultOptions[DropCcprSubscription](), //.
-	) //WithEnableChecker()
-	reuse.CreatePool[ResumeCcprSubscription](
-		func() *ResumeCcprSubscription { return &ResumeCcprSubscription{} },
-		func(r *ResumeCcprSubscription) { r.reset() },
-		reuse.DefaultOptions[ResumeCcprSubscription](), //.
-	) //WithEnableChecker()
-	reuse.CreatePool[PauseCcprSubscription](
-		func() *PauseCcprSubscription { return &PauseCcprSubscription{} },
-		func(p *PauseCcprSubscription) { p.reset() },
-		reuse.DefaultOptions[PauseCcprSubscription](), //.
-	) //WithEnableChecker()
+	registerLeaf[DropDatabase]()
+	registerLeaf[DropTable]()
+	registerLeaf[DropView]()
+	registerLeaf[DropIndex]()
+	registerNode((*DropRole).reset)
+	registerNode((*DropUser).reset)
+	registerLeaf[DropAccount]()
+	registerLeaf[DropPublication]()
+	registerNode((*DropCcprSubscription).reset)
+	registerNode((*ResumeCcprSubscription).reset)
+	registerNode((*PauseCcprSubscription).reset)
 }
 
 // DROP Database statement
@@ -105,10 +54,6 @@ func (node *DropDatabase) GetQueryType() string     { return QueryTypeDDL }
 
 func (node *DropDatabase) Free() {
 	reuse.Free[DropDatabase](node, nil)
-}
-
-func (node *DropDatabase) reset() {
-	*node = DropDatabase{}
 }
 
 func (node DropDatabase) TypeName() string { return "tree.DropDatabase" }
@@ -148,10 +93,6 @@ func (node *DropTable) Free() {
 	reuse.Free[DropTable](node, nil)
 }
 
-func (node *DropTable) reset() {
-	*node = DropTable{}
-}
-
 func (node DropTable) TypeName() string { return "tree.DropTable" }
 
 func NewDropTable(i bool, n TableNames) *DropTable {
@@ -182,10 +123,6 @@ func (node *DropView) GetQueryType() string     { return QueryTypeDDL }
 
 func (node *DropView) Free() {
 	reuse.Free[DropView](node, nil)
-}
-
-func (node *DropView) reset() {
-	*node = DropView{}
 }
 
 func (node DropView) TypeName() string { return "tree.DropView" }
@@ -222,18 +159,6 @@ func (node *DropIndex) GetQueryType() string     { return QueryTypeDDL }
 
 func (node *DropIndex) Free() {
 	reuse.Free[DropIndex](node, nil)
-}
-
-func (node *DropIndex) reset() {
-	// if node.TableName != nil {
-	// 	reuse.Free[TableName](node.TableName, nil)
-	// }
-	// if node.MiscOption != nil {
-	// 	for _, item := range node.MiscOption {
-	// 		reuse.Free[MiscOption](item, nil)
-	// 	}
-	// }
-	*node = DropIndex{}
 }
 
 func (node DropIndex) TypeName() string { return "tree.DropIndex" }
@@ -356,10 +281,6 @@ func (node *DropAccount) Free() {
 	reuse.Free[DropAccount](node, nil)
 }
 
-func (node *DropAccount) reset() {
-	*node = DropAccount{}
-}
-
 func (node DropAccount) TypeName() string { return "tree.DropAccount" }
 
 func NewDropAccount(ife bool, n Expr) *DropAccount {
@@ -396,10 +317,6 @@ func (node *DropPublication) GetQueryType() string     { return QueryTypeDCL }
 
 func (node *DropPublication) Free() {
 	reuse.Free[DropPublication](node, nil)
-}
-
-func (node *DropPublication) reset() {
-	*node = DropPublication{}
 }
 
 func (node DropPublication) TypeName() string { return "tree.DropPublication" }

@@ -19,35 +19,11 @@ import (
 )
 
 func init() {
-	reuse.CreatePool(
-		func() *DropProcedure { return &DropProcedure{} },
-		func(d *DropProcedure) { d.reset() },
-		reuse.DefaultOptions[DropProcedure](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *ProcedureArgDecl { return &ProcedureArgDecl{} },
-		func(p *ProcedureArgDecl) { p.reset() },
-		reuse.DefaultOptions[ProcedureArgDecl](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *ProcedureName { return &ProcedureName{} },
-		func(p *ProcedureName) { p.reset() },
-		reuse.DefaultOptions[ProcedureName](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *CreateProcedure { return &CreateProcedure{} },
-		func(c *CreateProcedure) { c.reset() },
-		reuse.DefaultOptions[CreateProcedure](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool(
-		func() *CallStmt { return &CallStmt{} },
-		func(c *CallStmt) { c.reset() },
-		reuse.DefaultOptions[CallStmt](), //.
-	) //WithEnableChecker()
+	registerNode((*DropProcedure).reset)
+	registerLeaf[ProcedureArgDecl]()
+	registerLeaf[ProcedureName]()
+	registerNode((*CreateProcedure).reset)
+	registerNode((*CallStmt).reset)
 }
 
 type InOutArgType int
@@ -108,13 +84,6 @@ func (node *ProcedureArgDecl) GetType() int {
 	return int(node.InOutType)
 }
 
-func (node *ProcedureArgDecl) reset() {
-	// if node.Name != nil {
-	// node.Name.Free()
-	// }
-	*node = ProcedureArgDecl{}
-}
-
 func (node ProcedureArgDecl) TypeName() string { return "tree.ProcedureArgDecl" }
 
 func (node *ProcedureArgDecl) Free() {
@@ -146,10 +115,6 @@ func (node *ProcedureName) Format(ctx *FmtCtx) {
 
 func (node *ProcedureName) HasNoNameQualifier() bool {
 	return !node.Name.ExplicitCatalog && !node.Name.ExplicitSchema
-}
-
-func (node *ProcedureName) reset() {
-	*node = ProcedureName{}
 }
 
 func (node ProcedureName) TypeName() string { return "tree.ProcedureName" }

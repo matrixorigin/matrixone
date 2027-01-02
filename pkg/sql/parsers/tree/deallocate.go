@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[Deallocate](
-		func() *Deallocate { return &Deallocate{} },
-		func(d *Deallocate) { d.reset() },
-		reuse.DefaultOptions[Deallocate](), //.
-	) //WithEnableChecker()
+	registerLeaf[Deallocate]()
 }
 
 type Deallocate struct {
@@ -48,10 +44,6 @@ func (node *Deallocate) GetStatementType() string { return "Deallocate" }
 func (node *Deallocate) GetQueryType() string     { return QueryTypeOth }
 
 func (node Deallocate) TypeName() string { return "tree.Deallocate" }
-
-func (node *Deallocate) reset() {
-	*node = Deallocate{}
-}
 
 func NewDeallocate(name Identifier, isDrop bool) *Deallocate {
 	deallocate := reuse.Alloc[Deallocate](nil)

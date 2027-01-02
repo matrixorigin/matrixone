@@ -21,17 +21,8 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[DropPitr](
-		func() *DropPitr { return &DropPitr{} },
-		func(d *DropPitr) { d.reset() },
-		reuse.DefaultOptions[DropPitr](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AlterPitr](
-		func() *AlterPitr { return &AlterPitr{} },
-		func(d *AlterPitr) { d.reset() },
-		reuse.DefaultOptions[AlterPitr](), //.
-	) //WithEnableChecker()
+	registerLeaf[DropPitr]()
+	registerLeaf[AlterPitr]()
 }
 
 type PitrLevel int
@@ -92,8 +83,6 @@ func (node *DropPitr) Format(ctx *FmtCtx) {
 		ctx.WriteString(" internal")
 	}
 }
-
-func (node *DropPitr) reset() { *node = DropPitr{} }
 
 func (node DropPitr) TypeName() string { return "tree.DropPitr" }
 
@@ -186,8 +175,6 @@ func (node *AlterPitr) Format(ctx *FmtCtx) {
 }
 
 func (node *AlterPitr) Free() { reuse.Free[AlterPitr](node, nil) }
-
-func (node *AlterPitr) reset() { *node = AlterPitr{} }
 
 func (node AlterPitr) TypeName() string { return "tree.AlterPitr" }
 

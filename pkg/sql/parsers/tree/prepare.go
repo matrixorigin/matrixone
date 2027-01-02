@@ -17,23 +17,9 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[PrepareStmt](
-		func() *PrepareStmt { return &PrepareStmt{} },
-		func(p *PrepareStmt) { p.reset() },
-		reuse.DefaultOptions[PrepareStmt](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PrepareString](
-		func() *PrepareString { return &PrepareString{} },
-		func(p *PrepareString) { p.reset() },
-		reuse.DefaultOptions[PrepareString](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PrepareVar](
-		func() *PrepareVar { return &PrepareVar{} },
-		func(p *PrepareVar) { p.reset() },
-		reuse.DefaultOptions[PrepareVar](), //.
-	) //WithEnableChecker()
+	registerLeaf[PrepareStmt]()
+	registerLeaf[PrepareString]()
+	registerLeaf[PrepareVar]()
 }
 
 type Prepare interface {
@@ -78,10 +64,6 @@ func (node *PrepareStmt) Free() {
 	reuse.Free[PrepareStmt](node, nil)
 }
 
-func (node *PrepareStmt) reset() {
-	*node = PrepareStmt{}
-}
-
 func (node PrepareStmt) TypeName() string { return "tree.PrepareStmt" }
 
 type PrepareString struct {
@@ -104,10 +86,6 @@ func (node *PrepareString) Free() {
 	reuse.Free[PrepareString](node, nil)
 }
 
-func (node *PrepareString) reset() {
-	*node = PrepareString{}
-}
-
 func (node PrepareString) TypeName() string { return "tree.PrepareString" }
 
 type PrepareVar struct {
@@ -125,10 +103,6 @@ func (node *PrepareVar) Format(ctx *FmtCtx) {
 
 func (node *PrepareVar) GetStatementType() string { return "Prepare" }
 func (node *PrepareVar) GetQueryType() string     { return QueryTypeOth }
-
-func (node *PrepareVar) reset() {
-	*node = PrepareVar{}
-}
 
 func (node *PrepareVar) Free() {
 	reuse.Free[PrepareVar](node, nil)

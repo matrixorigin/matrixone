@@ -22,35 +22,11 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[DropFunction](
-		func() *DropFunction { return &DropFunction{} },
-		func(d *DropFunction) { d.reset() },
-		reuse.DefaultOptions[DropFunction](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[FunctionArgDecl](
-		func() *FunctionArgDecl { return &FunctionArgDecl{} },
-		func(f *FunctionArgDecl) { f.reset() },
-		reuse.DefaultOptions[FunctionArgDecl](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ReturnType](
-		func() *ReturnType { return &ReturnType{} },
-		func(r *ReturnType) { r.reset() },
-		reuse.DefaultOptions[ReturnType](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[FunctionName](
-		func() *FunctionName { return &FunctionName{} },
-		func(f *FunctionName) { f.reset() },
-		reuse.DefaultOptions[FunctionName](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateFunction](
-		func() *CreateFunction { return &CreateFunction{} },
-		func(c *CreateFunction) { c.reset() },
-		reuse.DefaultOptions[CreateFunction](), //.
-	) //WithEnableChecker()
+	registerNode((*DropFunction).reset)
+	registerLeaf[FunctionArgDecl]()
+	registerLeaf[ReturnType]()
+	registerLeaf[FunctionName]()
+	registerNode((*CreateFunction).reset)
 
 }
 
@@ -103,13 +79,6 @@ func (node *FunctionArgDecl) GetType(ctx *FmtCtx) string {
 
 func (node FunctionArgDecl) TypeName() string { return "tree.FunctionArgDecl" }
 
-func (node *FunctionArgDecl) reset() {
-	// if node.Name != nil {
-	// node.Name.Free()
-	// }
-	*node = FunctionArgDecl{}
-}
-
 func (node *FunctionArgDecl) Free() {
 	reuse.Free[FunctionArgDecl](node, nil)
 }
@@ -123,10 +92,6 @@ func (node *ReturnType) Format(ctx *FmtCtx) {
 }
 
 func (node ReturnType) TypeName() string { return "tree.ReturnType" }
-
-func (node *ReturnType) reset() {
-	*node = ReturnType{}
-}
 
 func (node *ReturnType) Free() {
 	reuse.Free[ReturnType](node, nil)
@@ -153,10 +118,6 @@ func (node *FunctionName) HasNoNameQualifier() bool {
 }
 
 func (node FunctionName) TypeName() string { return "tree.FunctionName" }
-
-func (node *FunctionName) reset() {
-	*node = FunctionName{}
-}
 
 func (node *FunctionName) Free() {
 	reuse.Free[FunctionName](node, nil)

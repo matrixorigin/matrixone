@@ -21,23 +21,9 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[AlterSequence](
-		func() *AlterSequence { return &AlterSequence{} },
-		func(a *AlterSequence) { a.reset() },
-		reuse.DefaultOptions[AlterSequence](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateSequence](
-		func() *CreateSequence { return &CreateSequence{} },
-		func(c *CreateSequence) { c.reset() },
-		reuse.DefaultOptions[CreateSequence](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[DropSequence](
-		func() *DropSequence { return &DropSequence{} },
-		func(a *DropSequence) { a.reset() },
-		reuse.DefaultOptions[DropSequence](), //.
-	) //WithEnableChecker()
+	registerLeaf[AlterSequence]()
+	registerLeaf[CreateSequence]()
+	registerLeaf[DropSequence]()
 }
 
 type CreateSequence struct {
@@ -99,25 +85,6 @@ func (node *CreateSequence) Format(ctx *FmtCtx) {
 	} else {
 		ctx.WriteString("no cycle")
 	}
-}
-
-func (node *CreateSequence) reset() {
-	// if node.Name != nil {
-	// node.Name.Free()
-	// }
-	// if node.IncrementBy != nil {
-	// node.IncrementBy.Free()
-	// }
-	// if node.MinValue != nil {
-	// node.MinValue.Free()
-	// }
-	// if node.MaxValue != nil {
-	// node.MaxValue.Free()
-	// }
-	// if node.StartWith != nil {
-	// node.StartWith.Free()
-	// }
-	*node = CreateSequence{}
 }
 
 func (node CreateSequence) TypeName() string { return "tree.CreateSequence" }
@@ -211,10 +178,6 @@ func (node *DropSequence) Free() { reuse.Free[DropSequence](node, nil) }
 
 func (node DropSequence) TypeName() string { return "tree.DropSequence" }
 
-func (node *DropSequence) reset() {
-	*node = DropSequence{}
-}
-
 func NewDropSequence(ifexists bool, names TableNames) *DropSequence {
 	drop := reuse.Alloc[DropSequence](nil)
 	drop.IfExists = ifexists
@@ -295,6 +258,3 @@ func (node *AlterSequence) Format(ctx *FmtCtx) {
 func (node AlterSequence) TypeName() string          { return "tree.AlterSequence" }
 func (node *AlterSequence) GetStatementType() string { return "Alter Sequence" }
 func (node *AlterSequence) GetQueryType() string     { return QueryTypeDDL }
-func (node *AlterSequence) reset() {
-	*node = AlterSequence{}
-}

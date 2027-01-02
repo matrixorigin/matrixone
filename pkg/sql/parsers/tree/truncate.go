@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[TruncateTable](
-		func() *TruncateTable { return &TruncateTable{} },
-		func(t *TruncateTable) { t.reset() },
-		reuse.DefaultOptions[TruncateTable](), //.
-	) //WithEnableChecker()
+	registerLeaf[TruncateTable]()
 
 }
 
@@ -48,13 +44,6 @@ func (node *TruncateTable) GetQueryType() string     { return QueryTypeDDL }
 
 func (node *TruncateTable) Free() {
 	reuse.Free[TruncateTable](node, nil)
-}
-
-func (node *TruncateTable) reset() {
-	// if node.Name != nil {
-	// node.Name.Free()
-	// }
-	*node = TruncateTable{}
 }
 
 func (node TruncateTable) TypeName() string { return "tree.TruncateTable" }
