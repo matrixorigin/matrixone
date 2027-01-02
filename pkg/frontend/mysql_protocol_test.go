@@ -5422,19 +5422,21 @@ func newRowEncoder(t *testing.T) *MysqlProtocolImpl {
 	pu := config.NewParameterUnit(sv, nil, nil, nil)
 	pu.SV.SkipCheckUser = true
 	pu.SV.KillRountinesInterval = 0
-	setSessionAlloc("", NewLeakCheckAllocator())
-	setPu("", pu)
-	ioses, err := NewIOSession(&testConn{}, pu, "")
-	require.NoError(t, err)
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
 
-	ses := NewSession(t.Context(), "", proto, nil)
+	service := t.Name()
+	InitServerLevelVars(service)
+	t.Cleanup(func() { ReleaseServerLevelVars(service) })
+	setSessionAlloc(service, NewLeakCheckAllocator())
+	setPu(service, pu)
+
+	ioses, err := NewIOSession(&testConn{}, pu, service)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ioses.Close()) })
+	proto := NewMysqlClientProtocol(service, 0, ioses, 1024, sv)
+	t.Cleanup(proto.Close)
+	ses := NewSession(t.Context(), service, proto, nil)
+	t.Cleanup(ses.Close)
 	proto.ses = ses
-	t.Cleanup(func() {
-		ses.Close()
-		proto.Close()
-		require.NoError(t, ioses.Close())
-	})
 
 	return proto
 }
