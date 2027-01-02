@@ -24,11 +24,9 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -37,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -45,10 +44,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// adjustSysTablesCreatedTime gives the tables that hold the catalog, which are
-// built in, the creation time of the first table created with them.
-func (e *Engine) adjustSysTablesCreatedTime(ctx context.Context, ts timestamp.Timestamp) (err error) {
-	if e.timeFixed {
+// checkCatalogBootstrap preserves the initial catalog read before replay
+// confirmation. A read error aborts replay; an empty catalog is checked again
+// on reconnect. The replay rows already own their encoded data at this point.
+func (e *Engine) checkCatalogBootstrap(ctx context.Context, ts timestamp.Timestamp) (err error) {
+	if e.catalogBootstrapChecked {
 		return nil
 	}
 	op, err := e.newCatalogReadTxn(ctx, ts, client.WithSkipPushClientReady())
@@ -63,294 +63,89 @@ func (e *Engine) adjustSysTablesCreatedTime(ctx context.Context, ts timestamp.Ti
 	defer result.Close()
 	for _, bat := range result.Batches {
 		if bat.RowCount() > 0 {
-			created := vector.GetFixedAtWithTypeCheck[types.Timestamp](bat.Vecs[0], 0)
-			for _, vec := range e.sysTablesCreatedTime {
-				vector.SetFixedAtWithTypeCheck(vec, 0, created)
-			}
-			e.timeFixed = true
+			e.catalogBootstrapChecked = true
+			break
 		}
 	}
 	return nil
 }
 
-// sysTableCreatedTimeIdx defines the index mapping for sysTablesCreatedTime slice
-const (
-	sysTableCreatedTimeIdxCatalog  = 0 // mo_catalog (database)
-	sysTableCreatedTimeIdxDatabase = 1 // mo_database (table in mo_tables)
-	sysTableCreatedTimeIdxTables   = 2 // mo_tables (table in mo_tables)
-	sysTableCreatedTimeIdxColumns  = 3 // mo_columns (table in mo_tables)
-	sysTableCreatedTimeIdxIndexTbl = 4 // __mo_index_unique_mo_tables_logical_id (index table)
-	sysTableCreatedTimeSliceLen    = 5
-)
-
-func initSysTable(
-	ctx context.Context,
-	service string,
-	mp *mpool.MPool,
-	packerPool *fileservice.Pool[*types.Packer],
-	sysTablesCreatedTime []*vector.Vector, // slice to store created_time vectors
-	part *logtailreplay.Partition,
-	cc *cache.CatalogCache,
-	tid uint64,
-	initCatalog bool) error {
-
-	m := mp
-
+// initSysTable seeds one partition. Snapshot partitions have no catalog cache.
+func (e *Engine) initSysTable(ctx context.Context, tid uint64, part *logtailreplay.Partition, cc *cache.CatalogCache) error {
 	var packer *types.Packer
-	put := packerPool.Get(&packer)
+	put := e.packerPool.Get(&packer)
 	defer put.Put()
-
-	switch tid {
-	case catalog.MO_DATABASE_ID:
-		bat, err := catalog.GenCreateDatabaseTuple(
-			"",
-			0,
-			0,
-			0,
-			catalog.MO_CATALOG,
-			catalog.MO_CATALOG_ID,
-			"",
-			m,
-			packer)
+	state, publish := part.MutateState()
+	// Replay owns the encoded rows and the cache copies its fields. Release
+	// each source batch, including its row ID and timestamp, after both reads.
+	insert := func(bat *batch.Batch, attrs []string, primary int) error {
+		defer bat.Clean(e.mp)
+		data, names, err := fillRandomRowidAndZeroTs(bat, attrs, e.mp)
 		if err != nil {
 			return err
 		}
-		if sysTablesCreatedTime != nil {
-			sysTablesCreatedTime[sysTableCreatedTimeIdxCatalog] = bat.Vecs[catalog.MO_DATABASE_CREATED_TIME_IDX]
+		state.HandleRowsInsert(ctx, data, names, primary, packer, e.mp)
+		if cc != nil {
+			switch tid {
+			case catalog.MO_DATABASE_ID:
+				cc.InsertDatabase(bat)
+			case catalog.MO_TABLES_ID:
+				cc.InsertTable(bat)
+			case catalog.MO_COLUMNS_ID:
+				cc.InsertColumns(bat)
+			}
 		}
-		ibat, ibatAttrs, err := fillRandomRowidAndZeroTs(bat, catalog.MoDatabaseSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state, done := part.MutateState()
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_DATABASE_CPKEY_IDX, packer, mp)
-		done()
-		if initCatalog {
-			cc.InsertDatabase(bat)
-		}
-	case catalog.MO_TABLES_ID:
-		//put mo_database into mo_tables
-		tbl := catalog.Table{
-			AccountId:    0,
-			UserId:       0,
-			RoleId:       0,
-			DatabaseId:   catalog.MO_CATALOG_ID,
-			DatabaseName: catalog.MO_CATALOG,
-			TableId:      catalog.MO_DATABASE_ID,
-			TableName:    catalog.MO_DATABASE,
-			Constraint:   catalog.GetDefines(service).MoDatabaseConstraint,
-			Kind:         catalog.SystemOrdinaryRel,
-		}
-		bat, err := catalog.GenCreateTableTuple(tbl, m, packer)
-		if err != nil {
-			return err
-		}
-		if sysTablesCreatedTime != nil {
-			sysTablesCreatedTime[sysTableCreatedTimeIdxDatabase] = bat.Vecs[catalog.MO_TABLES_CREATED_TIME_IDX]
-		}
-		ibat, ibatAttrs, err := fillRandomRowidAndZeroTs(bat, catalog.MoTablesSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-
-		state, done := part.MutateState()
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_TABLES_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertTable(bat) // cache
-		}
-		//put mo_tables into mo_tables.
-		tbl = catalog.Table{
-			AccountId:    0,
-			UserId:       0,
-			RoleId:       0,
-			DatabaseId:   catalog.MO_CATALOG_ID,
-			DatabaseName: catalog.MO_CATALOG,
-			TableId:      catalog.MO_TABLES_ID,
-			TableName:    catalog.MO_TABLES,
-			Constraint:   catalog.GetDefines(service).MoTableConstraint,
-			Kind:         catalog.SystemOrdinaryRel,
-		}
-		bat, err = catalog.GenCreateTableTuple(tbl, m, packer)
-		if err != nil {
-			return err
-		}
-		if sysTablesCreatedTime != nil {
-			sysTablesCreatedTime[sysTableCreatedTimeIdxTables] = bat.Vecs[catalog.MO_TABLES_CREATED_TIME_IDX]
-		}
-		ibat, ibatAttrs, err = fillRandomRowidAndZeroTs(bat, catalog.MoTablesSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_TABLES_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertTable(bat)
-		}
-
-		//put mo_columns into mo_tables.
-		tbl = catalog.Table{
-			AccountId:    0,
-			UserId:       0,
-			RoleId:       0,
-			DatabaseId:   catalog.MO_CATALOG_ID,
-			DatabaseName: catalog.MO_CATALOG,
-			TableId:      catalog.MO_COLUMNS_ID,
-			TableName:    catalog.MO_COLUMNS,
-			Constraint:   catalog.GetDefines(service).MoColumnConstraint,
-			Kind:         catalog.SystemOrdinaryRel,
-		}
-		bat, err = catalog.GenCreateTableTuple(tbl, m, packer)
-		if err != nil {
-			return err
-		}
-		if sysTablesCreatedTime != nil {
-			sysTablesCreatedTime[sysTableCreatedTimeIdxColumns] = bat.Vecs[catalog.MO_TABLES_CREATED_TIME_IDX]
-		}
-		ibat, ibatAttrs, err = fillRandomRowidAndZeroTs(bat, catalog.MoTablesSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_TABLES_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertTable(bat)
-		}
-		// Create index table metadata entry (insert into mo_tables)
-		indexTbl := catalog.Table{
-			AccountId:    0,
-			UserId:       0,
-			RoleId:       0,
-			DatabaseId:   catalog.MO_CATALOG_ID,
-			DatabaseName: catalog.MO_CATALOG,
-			TableId:      catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-			TableName:    catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
-			Constraint:   catalog.GetDefines(service).MoTablesLogicalIdIndexConstraint,
-			Kind:         catalog.SystemOrdinaryRel,
-		}
-		indexBat, err := catalog.GenCreateTableTuple(indexTbl, m, packer)
-		if err != nil {
-			return err
-		}
-		if sysTablesCreatedTime != nil {
-			sysTablesCreatedTime[sysTableCreatedTimeIdxIndexTbl] = indexBat.Vecs[catalog.MO_TABLES_CREATED_TIME_IDX]
-		}
-		indexIbat, indexIbatAttrs, err := fillRandomRowidAndZeroTs(indexBat, catalog.MoTablesSchema, m)
-		if err != nil {
-			indexBat.Clean(m)
-			return err
-		}
-		state.HandleRowsInsert(ctx, indexIbat, indexIbatAttrs, catalog.MO_TABLES_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertTable(indexBat)
-		}
-		done()
-	case catalog.MO_COLUMNS_ID:
-		//put mo_database into mo_columns
-		cols, err := catalog.GenColumnsFromDefs(
-			0,
-			catalog.MO_DATABASE,
-			catalog.MO_CATALOG,
-			catalog.MO_DATABASE_ID,
-			catalog.MO_CATALOG_ID,
-			catalog.GetDefines(service).MoDatabaseTableDefs)
-		if err != nil {
-			return err
-		}
-
-		bat, err := catalog.GenCreateColumnTuples(cols, m, packer)
-		if err != nil {
-			return err
-		}
-		ibat, ibatAttrs, err := fillRandomRowidAndZeroTs(bat, catalog.MoColumnsSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state, done := part.MutateState()
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_COLUMNS_ATT_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertColumns(bat)
-		}
-
-		//put mo_tables into mo_columns
-		cols, err = catalog.GenColumnsFromDefs(
-			0,
-			catalog.MO_TABLES,
-			catalog.MO_CATALOG,
-			catalog.MO_TABLES_ID,
-			catalog.MO_CATALOG_ID,
-			catalog.GetDefines(service).MoTablesTableDefs)
-		if err != nil {
-			return err
-		}
-		bat, err = catalog.GenCreateColumnTuples(cols, m, packer)
-		if err != nil {
-			return err
-		}
-		ibat, ibatAttrs, err = fillRandomRowidAndZeroTs(bat, catalog.MoColumnsSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_COLUMNS_ATT_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertColumns(bat)
-		}
-		// put mo_columns into mo_columns
-		cols, err = catalog.GenColumnsFromDefs(
-			0,
-			catalog.MO_COLUMNS,
-			catalog.MO_CATALOG,
-			catalog.MO_COLUMNS_ID,
-			catalog.MO_CATALOG_ID,
-			catalog.GetDefines(service).MoColumnsTableDefs)
-		if err != nil {
-			return err
-		}
-
-		bat, err = catalog.GenCreateColumnTuples(cols, m, packer)
-		if err != nil {
-			return err
-		}
-		ibat, ibatAttrs, err = fillRandomRowidAndZeroTs(bat, catalog.MoColumnsSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_COLUMNS_ATT_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertColumns(bat)
-		}
-
-		// put mo_tables_logical_id_index into mo_columns
-		cols, err = catalog.GenColumnsFromDefs(
-			0,
-			catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
-			catalog.MO_CATALOG,
-			catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-			catalog.MO_CATALOG_ID,
-			catalog.GetDefines(service).MoTablesLogicalIdIndexTableDefs)
-		if err != nil {
-			return err
-		}
-
-		bat, err = catalog.GenCreateColumnTuples(cols, m, packer)
-		if err != nil {
-			return err
-		}
-		ibat, ibatAttrs, err = fillRandomRowidAndZeroTs(bat, catalog.MoColumnsSchema, m)
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
-		state.HandleRowsInsert(ctx, ibat, ibatAttrs, catalog.MO_COLUMNS_ATT_CPKEY_IDX, packer, mp)
-		if initCatalog {
-			cc.InsertColumns(bat)
-		}
-		done()
+		return nil
 	}
+	if tid == catalog.MO_DATABASE_ID {
+		bat, err := catalog.GenCreateDatabaseTuple("", 0, 0, 0, catalog.MO_CATALOG, catalog.MO_CATALOG_ID, "", e.mp, packer)
+		if err != nil {
+			return err
+		}
+		if err = insert(bat, catalog.MoDatabaseSchema, catalog.MO_DATABASE_CPKEY_IDX); err != nil {
+			return err
+		}
+	} else {
+		defs := catalog.GetDefines(e.service)
+		for _, table := range []struct {
+			id         uint64
+			name       string
+			constraint []byte
+			columns    []engine.TableDef
+		}{
+			{catalog.MO_DATABASE_ID, catalog.MO_DATABASE, defs.MoDatabaseConstraint, defs.MoDatabaseTableDefs},
+			{catalog.MO_TABLES_ID, catalog.MO_TABLES, defs.MoTableConstraint, defs.MoTablesTableDefs},
+			{catalog.MO_COLUMNS_ID, catalog.MO_COLUMNS, defs.MoColumnConstraint, defs.MoColumnsTableDefs},
+			{catalog.MO_TABLES_LOGICAL_ID_INDEX_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, defs.MoTablesLogicalIdIndexConstraint, defs.MoTablesLogicalIdIndexTableDefs},
+		} {
+			switch tid {
+			case catalog.MO_TABLES_ID:
+				bat, err := catalog.GenCreateTableTuple(catalog.Table{
+					DatabaseId: catalog.MO_CATALOG_ID, DatabaseName: catalog.MO_CATALOG,
+					TableId: table.id, TableName: table.name, Constraint: table.constraint, Kind: catalog.SystemOrdinaryRel,
+				}, e.mp, packer)
+				if err != nil {
+					return err
+				}
+				if err = insert(bat, catalog.MoTablesSchema, catalog.MO_TABLES_CPKEY_IDX); err != nil {
+					return err
+				}
+			case catalog.MO_COLUMNS_ID:
+				cols, err := catalog.GenColumnsFromDefs(0, table.name, catalog.MO_CATALOG, table.id, catalog.MO_CATALOG_ID, table.columns)
+				if err != nil {
+					return err
+				}
+				bat, err := catalog.GenCreateColumnTuples(cols, e.mp, packer)
+				if err != nil {
+					return err
+				}
+				if err = insert(bat, catalog.MoColumnsSchema, catalog.MO_COLUMNS_ATT_CPKEY_IDX); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	publish()
 	return nil
 }
 
@@ -362,62 +157,16 @@ func (e *Engine) init(ctx context.Context) error {
 	newcache := cache.NewCatalogWithSchemaCache(e.config.schemaCache)
 	e.partitions = make(map[[2]uint64]*logtailreplay.Partition)
 
-	{
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_DATABASE_ID}] =
-			logtailreplay.NewPartition(e.service, nil, 0, 1, 1, nil)
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID}] =
-			logtailreplay.NewPartition(e.service, nil, 0, 1, 2, nil)
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID}] =
-			logtailreplay.NewPartition(e.service, nil, 0, 1, 3, nil)
-		// Add partition for index table
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID}] =
-			logtailreplay.NewPartition(e.service, nil, 0, 1, 4, nil)
-	}
-
-	// Initialize the sysTablesCreatedTime slice
-	e.sysTablesCreatedTime = make([]*vector.Vector, sysTableCreatedTimeSliceLen)
-
-	err := initSysTable(
-		ctx,
-		e.service,
-		e.mp,
-		e.packerPool,
-		e.sysTablesCreatedTime,
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_DATABASE_ID}],
-		newcache,
-		catalog.MO_DATABASE_ID,
-		true)
-	if err != nil {
-		return err
-	}
-
-	err = initSysTable(
-		ctx,
-		e.service,
-		e.mp,
-		e.packerPool,
-		e.sysTablesCreatedTime,
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID}],
-		newcache,
-		catalog.MO_TABLES_ID,
-		true)
-	if err != nil {
-		return err
-
-	}
-
-	err = initSysTable(
-		ctx,
-		e.service,
-		e.mp,
-		e.packerPool,
-		e.sysTablesCreatedTime,
-		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID}],
-		newcache,
-		catalog.MO_COLUMNS_ID,
-		true)
-	if err != nil {
-		return err
+	for _, tid := range []uint64{catalog.MO_DATABASE_ID, catalog.MO_TABLES_ID, catalog.MO_COLUMNS_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID} {
+		part := logtailreplay.NewPartition(e.service, nil, 0, catalog.MO_CATALOG_ID, tid, nil)
+		e.partitions[[2]uint64{catalog.MO_CATALOG_ID, tid}] = part
+		// The index is represented in mo_tables and mo_columns but has no seed rows.
+		if tid != catalog.MO_TABLES_LOGICAL_ID_INDEX_ID {
+			if err := e.initSysTable(ctx, tid, part, newcache); err != nil {
+				newcache.CloseSchemaCache()
+				return err
+			}
+		}
 	}
 
 	// Without a client nothing can be loaded, and the cache holds what it is given.
@@ -844,17 +593,7 @@ func (e *Engine) tryGetOrCreateSnapPartBy(
 	if tbl.tableId == catalog.MO_TABLES_ID ||
 		tbl.tableId == catalog.MO_DATABASE_ID ||
 		tbl.tableId == catalog.MO_COLUMNS_ID {
-		err := initSysTable(
-			ctx,
-			e.service,
-			e.mp,
-			e.packerPool,
-			nil, // sysTablesCreatedTime not needed for snapshot
-			snap,
-			nil,
-			tbl.tableId,
-			false)
-		if err != nil {
+		if err := e.initSysTable(ctx, tbl.tableId, snap, nil); err != nil {
 			return nil, err
 		}
 
