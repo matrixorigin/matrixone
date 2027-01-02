@@ -8981,26 +8981,19 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			}
 
 		case *tree.AlterOptionAlterReIndex:
-			alterTableReIndex := new(plan.AlterTableAlterReIndex)
-			constraintName := string(opt.Name)
-			// ForceSync (sync vs async rebuild) is the only build-time flag the
-			// plan node carries. The shared index_option_list grammar already
-			// restricts the algo (REINDEX rules cover only ivfflat/hnsw/ivfpq/
-			// cagra) and validates option values (> 0); the per-index option
-			// merge + reject happens at compile in Compile.ValidateReindexParams,
-			// reading the options straight off the parse tree.
-			alterTableReIndex.ForceSync = opt.ForceSync
-			alterTableReIndex.Merge = opt.Merge
-
-			resolvedName, found := resolveIndexName(currentTableDef.Indexes, constraintName)
-			if !found {
-				return nil, moerr.NewInternalErrorf(
-					ctx.GetContext(),
-					"Can't REINDEX '%s'; check that column/key exists",
-					constraintName,
-				)
+			index := resolveIndex(currentTableDef.Indexes, string(opt.Name))
+			if index == nil {
+				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "Can't REINDEX '%s'; check that column/key exists", opt.Name)
 			}
-			alterTableReIndex.IndexName = resolvedName
+			if requested := opt.KeyType.ToString(); requested != catalog.ToLower(index.IndexAlgo) {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "REINDEX '%s' specifies %s but the index uses %s", index.IndexName, requested, index.IndexAlgo)
+			}
+			// Per-algorithm options are validated at compile time.
+			alterTableReIndex := &plan.AlterTableAlterReIndex{
+				IndexName: index.IndexName,
+				ForceSync: opt.ForceSync,
+				Merge:     opt.Merge,
+			}
 			alterTable.Actions[i] = &plan.AlterTable_Action{
 				Action: &plan.AlterTable_Action_AlterReindex{
 					AlterReindex: alterTableReIndex,
