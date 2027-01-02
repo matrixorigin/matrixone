@@ -146,6 +146,7 @@ func TestNormalizeL2Array(t *testing.T) {
 
 func TestNormalizeL2Selection(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	typ := types.T_array_float32
 	input := inputColumn(typ, [][]float32{{3, 4}, {}, {0, 0}, {4, 3}})
@@ -163,6 +164,7 @@ func TestNormalizeL2Selection(t *testing.T) {
 
 func TestNormalizeL2WriteFailure(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	const rows, dim = 600, 1024
 	for _, oid := range []types.T{
