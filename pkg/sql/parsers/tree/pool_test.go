@@ -39,3 +39,40 @@ func TestPooledDDLChildren(t *testing.T) {
 		require.Zero(t, length)
 	}
 }
+
+func TestTableOptionOwnerReset(t *testing.T) {
+	// Keep the owners local so we can inspect them after reset without
+	// assuming that sync.Pool returns the object most recently freed.
+	persistent := NewTableOptionStatsPersistent()
+	persistent.Default = true
+	recalc := NewTableOptionStatsAutoRecalc()
+	recalc.Value = 1
+	pages := NewTableOptionStatsSamplePages()
+	pages.Value = 32
+	create := CreateTable{Options: []TableOption{
+		NewTableOptionEngineAttr("{}"), NewTTableOptionSecondaryEngineAttr("{}"),
+		NewTableOptionAUTOEXTEND_SIZE(64), NewTableOptionAvgRowLength(256),
+		NewTableOptionChecksum(1), NewTableOptionCompression("zlib"),
+		NewTableOptionKeyBlockSize(8), NewTableOptionDelayKeyWrite(1),
+		persistent, recalc, pages,
+	}}
+	create.reset()
+	require.Zero(t, create)
+
+	pack := NewTableOptionPackKeys()
+	pack.Default = true
+	alter := AlterTable{Options: AlterTableOptions{
+		pack, NewTableOptionInsertMethod("LAST"),
+		NewTableOptionUnion(TableNames{NewTableName("src", ObjectNamePrefix{}, nil)}),
+	}}
+	alter.reset()
+	require.Zero(t, alter)
+
+	sub := SubPartition{Name: "sp0", Options: []TableOption{
+		NewTableOptionMinRows(10), NewTableOptionMaxRows(100),
+		NewTableOptionTablespace("ts0", ""), NewTableOptionDataDirectory("data"),
+		NewTableOptionIndexDirectory("idx"),
+	}}
+	sub.reset()
+	require.Zero(t, sub)
+}
