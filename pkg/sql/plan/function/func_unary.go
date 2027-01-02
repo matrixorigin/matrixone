@@ -214,119 +214,99 @@ func AbsArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.Functio
 }
 
 var (
-	arrayF32Pool = sync.Pool{
-		New: func() interface{} {
-			s := make([]float32, 128)
-			return &s
-		},
-	}
-
-	arrayF64Pool = sync.Pool{
-		New: func() interface{} {
-			s := make([]float64, 128)
-			return &s
-		},
-	}
+	arrayF32Pool = sync.Pool{New: func() any { return new([]float32) }}
+	arrayF64Pool = sync.Pool{New: func() any { return new([]float64) }}
 )
 
-func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
+func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	input := parameters[0]
 	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	rowCount := uint64(length)
-
-	var inArrayF32 []float32
-	var outArrayF32Ptr *[]float32
-	var outArrayF32 []float32
-
-	var inArrayF64 []float64
-	var outArrayF64Ptr *[]float64
-	var outArrayF64 []float64
-
-	var data []byte
-	var null bool
-
-	for i := uint64(0); i < rowCount; i++ {
-		data, null = source.GetStrValue(i)
-		if null {
-			_ = rs.AppendMustNullForBytesResult()
-			continue
-		}
-
-		switch t := parameters[0].GetType().Oid; t {
-		case types.T_array_float32:
-			inArrayF32 = types.BytesToArray[float32](data)
-
-			outArrayF32Ptr = arrayF32Pool.Get().(*[]float32)
-			outArrayF32 = *outArrayF32Ptr
-
-			if cap(outArrayF32) < len(inArrayF32) {
-				outArrayF32 = make([]float32, len(inArrayF32))
-			} else {
-				outArrayF32 = outArrayF32[:len(inArrayF32)]
-			}
-			_ = moarray.NormalizeL2(inArrayF32, outArrayF32)
-			_ = rs.AppendBytes(types.ArrayToBytes[float32](outArrayF32), false)
-
-			*outArrayF32Ptr = outArrayF32
-			arrayF32Pool.Put(outArrayF32Ptr)
-		case types.T_array_float64:
-			inArrayF64 = types.BytesToArray[float64](data)
-
-			outArrayF64Ptr = arrayF64Pool.Get().(*[]float64)
-			outArrayF64 = *outArrayF64Ptr
-
-			if cap(outArrayF64) < len(inArrayF64) {
-				outArrayF64 = make([]float64, len(inArrayF64))
-			} else {
-				outArrayF64 = outArrayF64[:len(inArrayF64)]
-			}
-			_ = moarray.NormalizeL2(inArrayF64, outArrayF64)
-			_ = rs.AppendBytes(types.ArrayToBytes[float64](outArrayF64), false)
-
-			*outArrayF64Ptr = outArrayF64
-			arrayF64Pool.Put(outArrayF64Ptr)
-		case types.T_array_bf16:
-			_ = appendNormalizedNarrowArray[types.BF16](rs, data)
-		case types.T_array_float16:
-			_ = appendNormalizedNarrowArray[types.Float16](rs, data)
-		case types.T_array_int8:
-			// A normalized vector is a unit vector, which cannot be represented in
-			// an integer element type (components round to 0/±1 and the norm is no
-			// longer 1), so int8/uint8 normalize_l2 widens the result to vecf32.
-			// The overload's retType is T_array_float32 to match (see list_builtIn).
-			_ = appendNormalizedIntArrayAsFloat32[int8](rs, data)
-		case types.T_array_uint8:
-			_ = appendNormalizedIntArrayAsFloat32[uint8](rs, data)
-		}
-
+	if selectList.IgnoreAllRow() || input.IsConstNull() {
+		rs.SetNullResult(uint64(length))
+		return nil
 	}
 
+	// AppendBytes copies the normalized value, so one scratch buffer serves the batch.
+	var normalize func([]byte) ([]byte, error)
+	var zero T
+	switch any(zero).(type) {
+	case float64:
+		buf := arrayF64Pool.Get().(*[]float64)
+		defer arrayF64Pool.Put(buf)
+		normalize = func(data []byte) ([]byte, error) { return normalizeFloatArray(data, buf) }
+	default:
+		buf := arrayF32Pool.Get().(*[]float32)
+		defer arrayF32Pool.Put(buf)
+		if _, ok := any(zero).(float32); ok {
+			normalize = func(data []byte) ([]byte, error) { return normalizeFloatArray(data, buf) }
+		} else {
+			normalize = func(data []byte) ([]byte, error) { return normalizeNarrowArray[T](data, buf) }
+		}
+	}
+
+	source := vector.GenerateFunctionStrParameter(input)
+	var normalized []byte
+	for i := uint64(0); i < uint64(length); i++ {
+		data, null := source.GetStrValue(i)
+		null = null || selectList.Contains(i)
+		if !null && (!input.IsConst() || normalized == nil) {
+			var err error
+			normalized, err = normalize(data)
+			if err != nil {
+				return err
+			}
+		}
+		if err := rs.AppendBytes(normalized, null); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// appendNormalizedNarrowArray normalizes a bf16/f16 vector by upcasting to
-// float32, normalizing in float32, then narrowing back to T. bf16/f16 are
-// floating-point so they can hold a (near-)unit vector; int8/uint8 cannot and
-// use appendNormalizedIntArrayAsFloat32 instead.
-func appendNormalizedNarrowArray[T types.ArrayElement](rs *vector.FunctionResult[types.Varlena], data []byte) error {
-	in := types.ToFloat32Array[T](types.BytesToArray[T](data))
-	out := make([]float32, len(in))
-	_ = moarray.NormalizeL2(in, out)
-	return rs.AppendBytes(types.ArrayToBytes[T](types.FromFloat32Array[T](out)), false)
+func normalizeScratch[T constraints.Float](buf *[]T, n int) []T {
+	if cap(*buf) < n {
+		*buf = make([]T, n)
+	}
+	return (*buf)[:n]
 }
 
-// appendNormalizedIntArrayAsFloat32 normalizes an integer-typed (int8/uint8)
-// vector and writes the result as float32. A unit vector cannot be represented
-// in an integer element type — narrowing back would round components to 0/±1 so
-// the norm is no longer 1 (e.g. normalize_l2([0,1,2,3]::vecuint8) would become
-// [0,0,1,1], whose norm is √2). Widening the result to vecf32 keeps the unit-norm
-// contract; the int8/uint8 overloads declare retType T_array_float32 to match.
-func appendNormalizedIntArrayAsFloat32[T types.ArrayElement](rs *vector.FunctionResult[types.Varlena], data []byte) error {
-	in := types.ToFloat32Array[T](types.BytesToArray[T](data))
-	out := make([]float32, len(in))
-	_ = moarray.NormalizeL2(in, out)
-	return rs.AppendBytes(types.ArrayToBytes[float32](out), false)
+func normalizeFloatArray[T constraints.Float](data []byte, buf *[]T) ([]byte, error) {
+	in := types.BytesToArray[T](data)
+	out := normalizeScratch(buf, len(in))
+	if err := moarray.NormalizeL2(in, out); err != nil {
+		return nil, err
+	}
+	return types.ArrayToBytes(out), nil
+}
+
+func normalizeNarrowArray[T types.ArrayElement](data []byte, buf *[]float32) ([]byte, error) {
+	in := types.BytesToArray[T](data)
+	out := normalizeScratch(buf, len(in))
+	// Widen into scratch before normalizing in place. Never mutate the input.
+	switch src := any(in).(type) {
+	case []types.BF16:
+		for i, v := range src {
+			out[i] = v.ToFloat32()
+		}
+	case []types.Float16:
+		for i, v := range src {
+			out[i] = v.ToFloat32()
+		}
+	default:
+		for i, v := range in {
+			out[i] = float32(v)
+		}
+	}
+	if err := moarray.NormalizeL2(out, out); err != nil {
+		return nil, err
+	}
+	// Integer inputs widen to vecf32 to preserve fractional components.
+	switch any(in).(type) {
+	case []int8, []uint8:
+		return types.ArrayToBytes(out), nil
+	default:
+		return types.ArrayToBytes(types.FromFloat32Array[T](out)), nil
+	}
 }
 
 func L1NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

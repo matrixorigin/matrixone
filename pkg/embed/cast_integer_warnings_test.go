@@ -176,10 +176,12 @@ func readShowWarnings(t *testing.T, ctx context.Context, conn *sql.Conn) []castW
 	return out
 }
 
+const castWarningTimeout = 3 * time.Minute
+
 func withCastWarningConn(t *testing.T, fn func(context.Context, ServiceOperator, string, *sql.Conn, *castWarningWireConn)) {
 	t.Helper()
 	RunBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), castWarningTimeout)
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -224,7 +226,11 @@ func withCastWarningConn(t *testing.T, fn func(context.Context, ServiceOperator,
 		_, err = conn.ExecContext(ctx, "CREATE DATABASE "+dbName)
 		require.NoError(t, err)
 		defer func() {
-			_, _ = conn.ExecContext(ctx, "DROP DATABASE IF EXISTS "+dbName)
+			cleanup, stop := context.WithTimeout(t.Context(), castWarningTimeout)
+			defer stop()
+			if _, err := conn.ExecContext(cleanup, "DROP DATABASE IF EXISTS "+dbName); err != nil {
+				t.Errorf("drop cast warning database: %v", err)
+			}
 		}()
 		_, err = conn.ExecContext(ctx, "USE "+dbName)
 		require.NoError(t, err)
