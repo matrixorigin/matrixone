@@ -331,6 +331,22 @@ func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan,
 		return nil, err
 	}
 
+	var dependencies []*ObjectRef
+	var dependsOnUdf bool
+	if viewData.NeedsDateCastReplayCheck() {
+		// A prepared SHOW must also recheck the operand type if a source
+		// table changes. Keep the dependencies from this exact binding.
+		_, dependencies, dependsOnUdf, err = bindViewForMetadata(ctx, tableDef, obj,
+			uint32(obj.GetPubInfo().GetTenantId()), snapshot, true)
+		if err != nil {
+			if ctxErr := ctx.GetContext().Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			// Do not expose source catalog details if safety cannot be established.
+			return nil, moerr.NewNotSupportedf(ctx.GetContext(),
+				"cannot emit CREATE VIEW %s: standalone SQL may change legacy text-to-DATE semantics", tblName)
+		}
+	}
 	sqlStr := showCreateViewSQL(tblName, viewData.Stmt)
 
 	// logutil.Info(sqlStr)
@@ -342,7 +358,7 @@ func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan,
 	// The stored definition is materialized as a literal, so the plan itself
 	// cannot recover the view identity. Capture the resolved target for
 	// EXECUTE-time invalidation, exactly as SHOW COLUMNS does (#33353).
-	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, nil, false, snapshot)
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, dependencies, dependsOnUdf, snapshot)
 	return result, nil
 }
 

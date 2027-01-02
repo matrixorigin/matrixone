@@ -1467,6 +1467,12 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		// Actual slice positions, not legacy overloadId labels, form wire IDs.
 		for index, ov := range fn.Overloads {
 			id := EncodeOverloadID(int32(fn.functionId), int32(index))
+			if fn.functionId == CAST && index == 13 {
+				// Slot 13 is unregistered on main.
+				_, known := GetFunctionValueUnstableByID(id)
+				require.False(t, known, "reserved CAST overload %d must not dispatch", index)
+				continue
+			}
 			// Temporal bound helpers are statement-stable real-time scalars, not
 			// legacy volatile/no-fold functions. Their own scalar policy is tested
 			// independently in TestZoneMapTemporalHelperScalarPolicy.
@@ -2386,4 +2392,72 @@ func TestMixedBitSignedBetweenDomainlessBound(t *testing.T) {
 		require.Equal(t, args, mixedBitIntegerOperands(ctx, BETWEEN, args))
 	}
 	require.Equal(t, []types.Type{bit, untyped}, mixedBitIntegerOperands(ctx, EQUAL, []types.Type{bit, untyped}))
+}
+
+func TestCompactDateCastOverloadRegistration(t *testing.T) {
+	ctx := t.Context()
+	args := []types.Type{types.T_varchar.ToType(), types.T_date.ToType()}
+	ordinary := mustResolveFunction(t, ctx, "cast", args)
+	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
+	_, err := GetFunctionByNameWithOverload(ctx, "cast", args, 13)
+	require.Error(t, err)
+	_, err = GetFunctionById(ctx, EncodeOverloadID(CAST, 13))
+	require.Error(t, err)
+
+	_, err = GetFunctionByNameWithOverload(ctx, "cast", args, TextTimeCastOverload)
+	require.Error(t, err)
+	timeArgs := []types.Type{types.T_varchar.ToType(), types.T_time.ToType()}
+	timeCast, err := GetFunctionByNameWithOverload(ctx, "cast", timeArgs, TextTimeCastOverload)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 12), timeCast.GetEncodedOverloadID())
+	_, err = GetFunctionById(ctx, timeCast.GetEncodedOverloadID())
+	require.NoError(t, err)
+
+	resolved, err := GetFunctionByNameWithOverload(ctx, "cast", args, CompactDateCastOverload)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 14), resolved.GetEncodedOverloadID())
+	_, err = GetFunctionById(ctx, resolved.GetEncodedOverloadID())
+	require.NoError(t, err)
+	for _, invalid := range [][]types.Type{
+		{types.T_varchar.ToType(), types.T_datetime.ToType()},
+		{types.T_decimal64.ToType(), types.T_date.ToType()},
+	} {
+		_, err = GetFunctionByNameWithOverload(ctx, "cast", invalid, CompactDateCastOverload)
+		require.Error(t, err)
+	}
+}
+
+func TestCompactDateCastNullability(t *testing.T) {
+	id := EncodeOverloadID(CAST, CompactDateCastOverload)
+	text := plan.Type{Id: int32(types.T_varchar), NotNullable: true}
+	target := &plan.Expr{Typ: plan.Type{Id: int32(types.T_date), NotNullable: true}}
+	for _, tc := range []struct {
+		value   string
+		notNull bool
+	}{
+		{"2026-01-02", true}, // DESCRIBE must preserve an ordinary literal's NOT NULL metadata.
+		{"990101", true},
+		{"010229", false},
+		{"000000", false}, // NO_ZERO_DATE can turn a zero date into NULL.
+		{"0000-00-00", false},
+	} {
+		lit := plan.NewLiteralExpr(text, &plan.Literal{Value: &plan.Literal_Sval{Sval: tc.value}})
+		require.Equal(t, tc.notNull, DeduceNotNullable(id, []*plan.Expr{lit, target}), tc.value)
+	}
+
+	// NOT NULL text columns can contain invalid dates.
+	col := &plan.Expr{Typ: text, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	require.False(t, DeduceNotNullable(id, []*plan.Expr{col, target}))
+}
+
+func TestCompactDateCastExecution(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	src := NewFunctionTestInput(types.T_varchar.ToType(), []string{"990101", "010229", "19990101"}, nil)
+	date := types.T_date.ToType()
+	target := NewFunctionTestInput(date, []types.Date{}, nil)
+	want := types.DateFromCalendar(1999, 1, 1)
+	checkFunction(t, proc, newCompactDateCast,
+		NewFunctionTestResult(date, false, []types.Date{want, 0, want}, []bool{false, true, false}), src, target)
+	checkFunction(t, proc, NewCast,
+		NewFunctionTestResult(date, false, []types.Date{0, 0, want}, []bool{true, true, false}), src, target)
 }

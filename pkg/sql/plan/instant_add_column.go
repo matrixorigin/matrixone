@@ -338,7 +338,12 @@ func buildInstantAddColumn(
 		target.Name2ColIndex[def.Name] = int32(i)
 	}
 	target.FeatureFlag |= features.SchemaEvolved
-	createSQL, createStmt, err := ConstructCreateTableSQL(ctx, target, nil, true, nil)
+	// INSTANT retains the source's bound generated expressions. This text
+	// updates catalog metadata only and is never rebound as a public CREATE.
+	createSQL, createStmt, err := constructCreateTableSQL(
+		ctx, target, nil, true, nil, true, ctx.GetQueryingSubscription(),
+		false, *parserSQLModeFromContext(ctx), nil, nil, nil,
+	)
 	if err != nil {
 		return nil, err
 	}

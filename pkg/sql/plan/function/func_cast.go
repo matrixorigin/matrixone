@@ -986,6 +986,22 @@ const ExactDecimalCastOverload int32 = 11
 // TextTimeCastOverload keeps saved CAST(0) bindings on duration semantics.
 const TextTimeCastOverload int32 = 12
 
+// TextTimeCastSource reports whether the binder uses the text-to-TIME overload.
+func TextTimeCastSource(source types.T) bool {
+	return isTemporalTextSource(source)
+}
+
+// CompactDateCastOverload is a new persisted identity for explicit text-to-DATE
+// casts. Keep CAST.0 unchanged for released generated columns and defaults.
+const CompactDateCastOverload int32 = 14
+
+// CompactDateCastSource checks the declared character domain, including RuneX
+// storage, without admitting the binary payloads carried in CHAR/VARCHAR.
+func CompactDateCastSource(source types.Type) bool {
+	source = source.DeclaredType()
+	return isTemporalTextSource(source.Oid) && types.StaticStringDomain(source) != types.StringDomainBinary
+}
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
@@ -995,6 +1011,7 @@ const (
 	castModeComparison
 	castModeSetOperation
 	castModeLegacyTime
+	castModeCompactDate
 )
 
 func (m castMode) strictStringWidth() bool {
@@ -1111,6 +1128,17 @@ func sqlModeIsStrict(mode string) bool {
 
 func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return newCast(parameters, result, proc, length, castModeExplicit, false)
+}
+
+func newCompactDateCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if parameters[1].GetType().Oid != types.T_date {
+		return moerr.NewInvalidInput(proc.Ctx, "compact DATE cast requires a DATE target")
+	}
+	if CompactDateCastSource(*parameters[0].GetType()) {
+		return newCast(parameters, result, proc, length, castModeCompactDate, false)
+	}
+	// A prepared marker may no longer have a text source at execution.
+	return NewCast(parameters, result, proc, length)
 }
 
 func enforceMediumIntAssignmentBounds(
@@ -9916,6 +9944,13 @@ func strToDate(proc *process.Process,
 	var l = uint64(length)
 	var dft types.Date
 	isBinary := to.ArgumentIsBin(0)
+	parseDate := types.ParseDateCast
+	if mode == castModeCompactDate {
+		if !isBinary {
+			parseDate = types.ParseExplicitDateCast
+		}
+		mode = castModeNormal
+	}
 	assignmentCast := mode.isAssignment()
 	modeChecked := false
 	nullifyZero := false
@@ -9947,7 +9982,7 @@ func strToDate(proc *process.Process,
 			if mode.isAssignment() {
 				val, discardedClock, err = types.ParseDateCastForAssignment(s)
 			} else {
-				val, err = types.ParseDateCast(s)
+				val, err = parseDate(s)
 			}
 			if err != nil {
 				if mode == castModeAssignmentIgnore && !isBinary && isTemporalLexicalConversionError(err) {

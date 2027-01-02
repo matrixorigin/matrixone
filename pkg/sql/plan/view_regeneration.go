@@ -74,6 +74,8 @@ type viewRegenerationContext struct {
 	lowerCaseTableNames             int64
 	powerNullOnNonFinite            bool
 	radixMagnitude                  bool
+	compactDateCast                 bool
+	checkDateCastReplay             bool
 	publishedViewSource             PublishedViewSource
 	publishedViewSubscription       *SubscriptionMeta
 	publishedViewInPublisherCatalog bool
@@ -172,7 +174,7 @@ func (c *viewRegenerationContext) ResolveViewDependencyAccount(
 // catalog context. It shares output inference with CREATE/ALTER VIEW, but does
 // not assemble, stabilize, or patch a replacement catalog definition.
 func DescribeViewColumns(ctx CompilerContext, persistedViewData string) ([]*planpb.ColDef, error) {
-	return describePersistedViewColumns(ctx, persistedViewData, nil, nil)
+	return describePersistedViewColumns(ctx, persistedViewData, nil, nil, false)
 }
 
 // ResolveSubscriptionViewCandidate admits a metadata row through the same
@@ -194,10 +196,12 @@ func ResolveSubscriptionViewCandidate(ctx CompilerContext, database, name string
 // DescribeResolvedViewColumns binds an admitted View using its actual catalog
 // identity. The caller owns the isolated compiler and its snapshot.
 func DescribeResolvedViewColumns(ctx CompilerContext, obj *ObjectRef, def *TableDef) ([]*ColDef, error) {
-	return describePersistedViewColumns(ctx, def.ViewSql.View, obj, def)
+	return describePersistedViewColumns(ctx, def.ViewSql.View, obj, def, false)
 }
 
-func describePersistedViewColumns(ctx CompilerContext, persistedViewData string, obj *ObjectRef, def *TableDef) ([]*planpb.ColDef, error) {
+func describePersistedViewColumns(
+	ctx CompilerContext, persistedViewData string, obj *ObjectRef, def *TableDef, checkDateCastReplay bool,
+) ([]*planpb.ColDef, error) {
 	if len(persistedViewData) > 16<<20 {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "View definition exceeds metadata binding budget")
 	}
@@ -209,6 +213,12 @@ func describePersistedViewColumns(ctx CompilerContext, persistedViewData string,
 		return nil, err
 	}
 	defer parsed.free()
+	if checkDateCastReplay {
+		// Standalone CREATE binds the complete SELECT, including a WITH
+		// outside a parenthesized source. Do not apply restore-only rewrites.
+		parsed.ctx.restoredLegacy = restoredViewDefinition{}
+		parsed.ctx.checkDateCastReplay = true
+	}
 	if obj.GetPubInfo() != nil {
 		if err := parsed.bindPublishedRoot(obj, def, ctx.GetSnapshot()); err != nil {
 			return nil, err
@@ -340,6 +350,7 @@ func parsePersistedViewDefinition(
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 		radixMagnitude:       viewData.RadixMagnitude,
+		compactDateCast:      viewData.CompactDateCast,
 		legacyCTEScope:       viewData.CTEScopeProtocol == nil,
 	}
 	regenerationCtx.restoredLegacy = restoredViewDefinition{

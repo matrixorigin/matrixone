@@ -3619,6 +3619,19 @@ func fillTableCreateSQLsForRestore(
 	sequences := make([]*tableInfo, 0)
 	restorable := make([]*tableInfo, 0, len(tableInfos))
 	for _, tblInfo := range tableInfos {
+		// Restore has the original binding metadata as well as the SQL.
+		// Public SHOW cannot carry that metadata into standalone CREATE.
+		if tblInfo.typ == view && tblInfo.viewDef != "" {
+			var data plan.ViewData
+			if err := json.Unmarshal([]byte(tblInfo.viewDef), &data); err != nil {
+				return nil, err
+			}
+			if data.NeedsDateCastReplayCheck() {
+				tblInfo.createSql = data.Stmt
+				restorable = append(restorable, tblInfo)
+				continue
+			}
+		}
 		createSQL, err := getCreateSQL(tblInfo)
 		if err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {

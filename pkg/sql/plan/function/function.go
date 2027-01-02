@@ -468,7 +468,8 @@ func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 func validFunctionOverloadID(fid, oIndex int32) bool {
 	return fid >= 0 && int(fid) < len(allSupportedFunctions) &&
 		int(fid) == allSupportedFunctions[fid].functionId &&
-		oIndex >= 0 && int(oIndex) < len(allSupportedFunctions[fid].Overloads)
+		oIndex >= 0 && int(oIndex) < len(allSupportedFunctions[fid].Overloads) &&
+		allSupportedFunctions[fid].Overloads[oIndex].retType != nil
 }
 
 // IsConstant applies the existing folding policy, including prepare-time
@@ -984,8 +985,16 @@ func GetFunctionByNameWithOverload(
 		return r, nil
 	}
 	f := allSupportedFunctions[r.fid]
-	if overloadID < 0 || int(overloadID) >= len(f.Overloads) {
+	if !validFunctionOverloadID(r.fid, overloadID) {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d not found", name, overloadID)
+	}
+	if r.fid == CAST && overloadID == TextTimeCastOverload &&
+		(len(args) != 2 || args[1].Oid != types.T_time || !TextTimeCastSource(args[0].Oid)) {
+		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "invalid text TIME cast signature %v", args)
+	}
+	if r.fid == CAST && overloadID == CompactDateCastOverload &&
+		(len(args) != 2 || args[1].Oid != types.T_date || !CompactDateCastSource(args[0])) {
+		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "invalid compact DATE cast signature %v", args)
 	}
 	if !f.bindsOverload(int(overloadID)) {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d is legacy execution only", name, overloadID)
@@ -1163,6 +1172,19 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 			return false
 		}
 	case CAST:
+		if oid == CompactDateCastOverload {
+			// Even a NOT NULL column can contain invalid dates. Only a fixed
+			// text literal can prove a valid result independent of NO_ZERO_DATE.
+			if len(args) != 2 {
+				return false
+			}
+			lit := args[0].GetLit()
+			if lit == nil || lit.Src != nil || !TextRowSource(args[0]) {
+				return false
+			}
+			date, err := types.ParseExplicitDateCast(lit.GetSval())
+			return err == nil && date != types.ZeroDate
+		}
 		// JSON null becomes SQL NULL in every temporal cast mode, even
 		// for a NOT NULL JSON column. GROUP BY must retain that NULL key.
 		if len(args) == 2 && types.T(args[0].Typ.Id) == types.T_json && isTemporalContextSource(types.T(args[1].Typ.Id)) {

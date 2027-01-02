@@ -342,6 +342,26 @@ func ParseDateCast(s string) (Date, error) {
 	return ParseDateCastWithContext(defaultParseContext, s)
 }
 
+// ParseExplicitDateCast adds the standalone YYMMDD spelling for newly bound
+// explicit text casts. Persisted overloads, assignments and other temporal
+// parsers must keep using ParseDateCast and its existing grammar.
+func ParseExplicitDateCast(s string) (Date, error) {
+	s = strings.TrimSpace(s)
+	if len(s) == 6 && isAllDigit(s) {
+		if s == "000000" {
+			return ZeroDate, nil
+		}
+		year := int32(normalizeDateCastYear(int64(s[0]-'0')*10+int64(s[1]-'0'), 2))
+		month := uint8(s[2]-'0')*10 + uint8(s[3]-'0')
+		day := uint8(s[4]-'0')*10 + uint8(s[5]-'0')
+		if ValidDate(year, month, day) {
+			return DateFromCalendar(year, month, day), nil
+		}
+		return 0, temporalInvalidArg(defaultParseContext, "parsedate", s, false)
+	}
+	return parseTrimmedDateCast(defaultParseContext, s, false, nil)
+}
+
 // ParseDateCastWithContext parses with the caller's error reporting context.
 func ParseDateCastWithContext(ctx context.Context, s string) (Date, error) {
 	return parseDateCast(ctx, s, false, nil)
@@ -356,7 +376,10 @@ func ParseDateCastForAssignment(s string) (Date, bool, error) {
 }
 
 func parseDateCast(ctx context.Context, s string, observe bool, discardedClock *bool) (Date, error) {
-	s = strings.TrimSpace(s)
+	return parseTrimmedDateCast(ctx, strings.TrimSpace(s), observe, discardedClock)
+}
+
+func parseTrimmedDateCast(ctx context.Context, s string, observe bool, discardedClock *bool) (Date, error) {
 	if len(s) > 0 && s[0] == '0' && isZeroDatetimeString(s) {
 		return ZeroDate, nil
 	}

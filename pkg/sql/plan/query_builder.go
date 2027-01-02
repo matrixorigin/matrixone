@@ -17515,6 +17515,7 @@ func (builder *QueryBuilder) bindView(
 	previousWarningContext := builder.compCtx.GetContext()
 	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
 	storedViewContext = function.WithPersistedRadixBinding(storedViewContext, !viewData.RadixMagnitude)
+	storedViewContext = context.WithValue(storedViewContext, dateCastBindingKey{}, dateCastBinding{legacy: !viewData.CompactDateCast})
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
 		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)

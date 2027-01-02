@@ -2741,3 +2741,36 @@ func TestSQLUDFGuardedMakeTimePrecision(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedSetTextTimeCastRuntimeSource(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	compiler := NewMockCompilerContext(false, proc)
+	prepared := mustPlanWithContext(t, t.Context(), compiler, "prepare p from 'set @answer = cast(? as time)'")
+	template := prepared.GetDcl().GetPrepare().GetPlan()
+	original := template.GetDcl().GetSetVariables().Items[0].Value
+	require.True(t, isCastOverload(original, function.TextTimeCastOverload))
+
+	for _, tc := range []struct {
+		name  string
+		param ParamValue
+		want  types.Time
+	}{
+		{"integer", ParamValue{Value: "101112", RuntimeType: types.T_int64.ToType(), HasRuntimeType: true, IsBinaryProtocol: true}, types.TimeFromClock(false, 10, 11, 12, 0)},
+		{"long text", ParamValue{Value: "20240229123456", IsBinaryProtocol: true}, types.TimeFromClock(false, 12, 34, 56, 0)},
+		{"integer again", ParamValue{Value: "101112", RuntimeType: types.T_int64.ToType(), HasRuntimeType: true, IsBinaryProtocol: true}, types.TimeFromClock(false, 10, 11, 12, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(t.Context(), template, []any{tc.param})
+			require.NoError(t, err)
+			expr := filled.GetDcl().GetSetVariables().Items[0].Value
+			exec := mustNewExecutor(t, proc, expr)
+			defer exec.Free()
+			result, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			got, isNull := vector.GenerateFunctionFixedTypeParameter[types.Time](result).GetValue(0)
+			require.False(t, isNull)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	require.True(t, isCastOverload(template.GetDcl().GetSetVariables().Items[0].Value, function.TextTimeCastOverload))
+}

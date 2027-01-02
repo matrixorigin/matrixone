@@ -2040,7 +2040,19 @@ func (node *VarExpr) Format(ctx *FmtCtx) {
 
 // Accept implements NodeChecker Accept interface.
 func (node *VarExpr) Accept(v Visitor) (Expr, bool) {
-	panic("unimplement VarExpr Accept")
+	next, skipChildren := v.Enter(node)
+	if skipChildren {
+		return v.Exit(next)
+	}
+	node = next.(*VarExpr)
+	if node.Expr != nil {
+		child, ok := node.Expr.Accept(v)
+		if !ok {
+			return node, false
+		}
+		node.Expr = child
+	}
+	return v.Exit(node)
 }
 
 func NewVarExpr(n string, s bool, g bool, e Expr) *VarExpr {

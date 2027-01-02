@@ -161,6 +161,7 @@ func restoredViewCreationContext(ctx CompilerContext, database, name string) (Co
 		lowerCaseTableNames:  lower,
 		powerNullOnNonFinite: data.PowerNullOnNonFinite,
 		radixMagnitude:       data.RadixMagnitude,
+		compactDateCast:      data.CompactDateCast,
 	}, nil
 }
 

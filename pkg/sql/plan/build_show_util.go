@@ -52,22 +52,7 @@ func ConstructCreateTableSQL(
 	useDbName bool,
 	cloneStmt *tree.CloneTable,
 ) (string, tree.Statement, error) {
-	// This formatter is also used by context-free consumers that do not own a
-	// source catalog snapshot (CDC, publication, and dump). Planner entry points
-	// reconcile index visibility before calling here. Subscription-aware clone
-	// planning additionally passes its scoped publisher identity explicitly.
-	var sourceSubscription *SubscriptionMeta
-	sqlMode := ""
-	if ctx != nil {
-		sqlMode = *parserSQLModeFromContext(ctx)
-		sourceSubscription = ctx.GetQueryingSubscription()
-	}
-	displaySQL, stmt, err := constructCreateTableSQL(
-		ctx, tableDef, snapshot, useDbName, cloneStmt, true,
-		sourceSubscription,
-		false, sqlMode, nil, nil, nil,
-	)
-	return displaySQL, stmt, err
+	return constructPublicCreateTableSQL(ctx, tableDef, snapshot, useDbName, cloneStmt, nil, nil)
 }
 
 // ConstructCreateTableSQLWithDependencies renders the SHOW CREATE TABLE form
@@ -85,23 +70,39 @@ func ConstructCreateTableSQLWithDependencies(
 	tableDef *plan.TableDef,
 	snapshot *Snapshot,
 ) (string, tree.Statement, []*ObjectRef, *ObjectRef, error) {
+	var fkParents []*ObjectRef
+	var dbDefaultRef *ObjectRef
+	displaySQL, stmt, err := constructPublicCreateTableSQL(ctx, tableDef, snapshot, false, nil, &fkParents, &dbDefaultRef)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	return displaySQL, stmt, fkParents, dbDefaultRef, nil
+}
+
+// Only standalone CREATE text must carry its own semantics. LIKE, CLONE,
+// ALTER COPY and physical archives retain separate bound expressions.
+func constructPublicCreateTableSQL(
+	ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot, useDbName bool, cloneStmt *tree.CloneTable,
+	fkParents *[]*ObjectRef, dbDefaultRef **ObjectRef,
+) (string, tree.Statement, error) {
+	// This formatter is also used by context-free consumers that do not own a
+	// source catalog snapshot (CDC, publication, and dump). Planner entry points
+	// reconcile index visibility before calling here. Subscription-aware clone
+	// planning additionally passes its scoped publisher identity explicitly.
 	var sourceSubscription *SubscriptionMeta
 	sqlMode := ""
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 		sourceSubscription = ctx.GetQueryingSubscription()
 	}
-	var fkParents []*ObjectRef
-	var dbDefaultRef *ObjectRef
-	displaySQL, stmt, err := constructCreateTableSQL(
-		ctx, tableDef, snapshot, false, nil, true,
-		sourceSubscription,
-		false, sqlMode, nil, &fkParents, &dbDefaultRef,
-	)
-	if err != nil {
-		return "", nil, nil, nil, err
+	if err := validatePublicDateCastReplay(ctx, tableDef, sqlMode); err != nil {
+		return "", nil, err
 	}
-	return displaySQL, stmt, fkParents, dbDefaultRef, nil
+	return constructCreateTableSQL(
+		ctx, tableDef, snapshot, useDbName, cloneStmt, true,
+		sourceSubscription,
+		false, sqlMode, nil, fkParents, dbDefaultRef,
+	)
 }
 
 func createTableIndexVisible(indexDef *plan.IndexDef) bool {

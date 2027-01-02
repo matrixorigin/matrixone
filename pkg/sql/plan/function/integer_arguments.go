@@ -201,6 +201,9 @@ func integerArgumentCastSignature(id int32, args []types.Type) bool {
 }
 
 func (fn FuncNew) bindsOverload(index int) bool {
+	if index < 0 || index >= len(fn.Overloads) || fn.Overloads[index].retType == nil {
+		return false
+	}
 	if len(fn.bindingOverloads) == 0 {
 		return true
 	}

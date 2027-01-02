@@ -1,0 +1,459 @@
+drop database if exists compact_date_cast;
+create database compact_date_cast;
+use compact_date_cast;
+set @saved_sql_mode = @@session.sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION';
+create table dates (id int primary key, v varchar(24), d date);
+insert into dates (id, v) values
+(1, '990101'), (2, '690101'), (3, '700101'), (4, '000229'),
+(5, '010229'), (6, '991301'), (7, null);
+select cast(v as date) as parsed, str_to_date(v, '%y%m%d') as reference_date
+from dates where id = 1;
+➤ parsed[91,10,0]  ¦  reference_date[91,10,0]  𝄀
+1999-01-01  ¦  1999-01-01
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+select id, cast(v as date) as parsed from dates order by id;
+➤ id[4,32,0]  ¦  parsed[91,10,0]  𝄀
+1  ¦  1999-01-01  𝄀
+2  ¦  2069-01-01  𝄀
+3  ¦  1970-01-01  𝄀
+4  ¦  2000-02-29  𝄀
+5  ¦  null  𝄀
+6  ¦  null  𝄀
+7  ¦  null
+select id from dates where cast(v as date) = cast('1999-01-01' as date) order by id;
+➤ id[4,32,0]  𝄀
+1
+select cast('990101' as date) as literal_date, cast(' 990101 ' as date) as trimmed_literal_date;
+➤ literal_date[91,10,0]  ¦  trimmed_literal_date[91,10,0]  𝄀
+1999-01-01  ¦  1999-01-01
+prepare compact_date_param from 'select cast(? as date) as param_date';
+set @compact_date_value = '990101';
+execute compact_date_param using @compact_date_value;
+➤ param_date[91,10,0]  𝄀
+1999-01-01
+deallocate prepare compact_date_param;
+create view date_view as select id, cast(v as date) as parsed from dates;
+show create view date_view;
+➤ View[12,9,0]  ¦  Create View[12,73,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+date_view  ¦  create view date_view as select id, cast(v as date) as parsed from dates;  ¦  utf8mb4  ¦  utf8mb4_general_ci
+show create table date_view;
+➤ View[12,9,0]  ¦  Create View[12,73,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+date_view  ¦  create view date_view as select id, cast(v as date) as parsed from dates;  ¦  utf8mb4  ¦  utf8mb4_general_ci
+select id, parsed from date_view order by id;
+➤ id[4,32,0]  ¦  parsed[91,10,0]  𝄀
+1  ¦  1999-01-01  𝄀
+2  ¦  2069-01-01  𝄀
+3  ¦  1970-01-01  𝄀
+4  ¦  2000-02-29  𝄀
+5  ¦  null  𝄀
+6  ¦  null  𝄀
+7  ¦  null
+drop view date_view;
+update dates set d = cast(v as date) where id = 1;
+select d from dates where id = 1;
+➤ d[91,10,0]  𝄀
+1999-01-01
+update dates set d = v where id = 2;
+invalid argument parsedate, bad value 690101
+select d from dates where id = 2;
+➤ d[91,10,0]  𝄀
+null
+select cast(cast('000000' as date) as char) as short_zero,
+cast(cast('00000000' as date) as char) as long_zero;
+➤ short_zero[12,65535,0]  ¦  long_zero[12,65535,0]  𝄀
+0000-00-00  ¦  0000-00-00
+set session sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ENGINE_SUBSTITUTION';
+select cast(cast('000000' as date) as char) as short_zero,
+cast(cast('00000000' as date) as char) as long_zero;
+➤ short_zero[12,65535,0]  ¦  long_zero[12,65535,0]  𝄀
+null  ¦  null
+select cast('990101' as datetime) as unchanged_datetime,
+cast('101112' as time) as duration,
+cast('990101 12:34:56' as datetime) as mixed_datetime,
+date_format('990001 12:34:56', '%Y-%m-%d %T') as mixed_incomplete;
+➤ unchanged_datetime[93,19,0]  ¦  duration[92,10,0]  ¦  mixed_datetime[93,19,0]  ¦  mixed_incomplete[12,19,0]  𝄀
+null  ¦  10:11:12  ¦  null  ¦  null
+select cast(concat('990101', char(9), ' 12:34:56') as datetime) as mixed_tab,
+cast(concat('990101', char(10), 'T12:34:56') as datetime) as mixed_lf,
+date_format(concat('990001', char(9), ' 12:34:56'), '%Y-%m-%d %T') as partial_tab,
+date_format(concat('990001', char(10), 'T12:34:56'), '%Y-%m-%d %T') as partial_lf,
+cast(concat(char(9), '990101', char(10)) as date) as binary_source,
+cast(concat('19990101', char(9), ' 12:34:56') as datetime) as full_date,
+cast(concat(char(9), '101112', char(10)) as time) as trimmed_time;
+➤ mixed_tab[93,19,0]  ¦  mixed_lf[93,19,0]  ¦  partial_tab[12,19,0]  ¦  partial_lf[12,19,0]  ¦  binary_source[91,10,0]  ¦  full_date[93,19,0]  ¦  trimmed_time[92,10,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  1999-01-01 12:34:56  ¦  10:11:12
+select cast(cast(990101 as decimal(6,0)) as datetime);
+invalid input: invalid datetime value 990101
+select cast(cast(990101 as decimal(6,0)) as timestamp);
+invalid argument parse timestamp, bad value 990101
+select cast(cast(990101 as decimal(6,0)) as date);
+invalid argument operator cast, bad value [DECIMAL64 DATE]
+select cast(cast(990101 as decimal(6,0)) as time);
+➤ cast(cast(990101 as decimal(6)) as time)[92,10,0]  𝄀
+99:01:01
+create table date_default_replay (id int primary key,
+d date default (cast('990101' as date)),
+plain date default (cast('1999-01-01' as date)));
+show create table date_default_replay;
+➤ Table[12,19,0]  ¦  Create Table[12,178,0]  𝄀
+date_default_replay  ¦  CREATE TABLE `date_default_replay` (
+  `id` int NOT NULL,
+  `d` date DEFAULT (cast('990101' as date)),
+  `plain` date DEFAULT (cast('1999-01-01' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into date_default_replay (id) values (1);
+insert into date_default_replay values (2, default, default);
+select * from date_default_replay order by id;
+➤ id[4,32,0]  ¦  d[91,10,0]  ¦  plain[91,10,0]  𝄀
+1  ¦  1999-01-01  ¦  1999-01-01  𝄀
+2  ¦  1999-01-01  ¦  1999-01-01
+create table date_check_replay (id int primary key, v varchar(12),
+constraint ck_date_null check (cast(v as date) is null));
+show create table date_check_replay;
+➤ Table[12,17,0]  ¦  Create Table[12,173,0]  𝄀
+date_check_replay  ¦  CREATE TABLE `date_check_replay` (
+  `id` int NOT NULL,
+  `v` varchar(12) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_date_null` CHECK (cast(`v` as date) is null)
+)
+insert into date_check_replay values (1, null), (2, '010229');
+insert into date_check_replay values (3, '990101');
+constraint violation: Check constraint 'ck_date_null' is violated
+update date_check_replay set v = '1999-01-01' where id = 1;
+constraint violation: Check constraint 'ck_date_null' is violated
+select * from date_check_replay order by id;
+➤ id[4,32,0]  ¦  v[12,12,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  010229
+create table date_default_domains (id int primary key,
+compact_value varchar(20) default (cast(990101 as date)),
+ordinary_value varchar(20) default (cast(19990101 as date)),
+temporal_value date default (cast(cast('1999-01-01 00:00:00' as datetime) as date)));
+show create table date_default_domains;
+➤ Table[12,20,0]  ¦  Create Table[12,297,0]  𝄀
+date_default_domains  ¦  CREATE TABLE `date_default_domains` (
+  `id` int NOT NULL,
+  `compact_value` varchar(20) DEFAULT (cast(990101 as date)),
+  `ordinary_value` varchar(20) DEFAULT (cast(19990101 as date)),
+  `temporal_value` date DEFAULT (cast(cast('1999-01-01 00:00:00' as datetime) as date)),
+  PRIMARY KEY (`id`)
+)
+insert into date_default_domains (id) values (1);
+insert into date_default_domains values (2, default, default, default);
+select * from date_default_domains order by id;
+➤ id[4,32,0]  ¦  compact_value[12,20,0]  ¦  ordinary_value[12,20,0]  ¦  temporal_value[91,10,0]  𝄀
+1  ¦  1999-01-01  ¦  1999-01-01  ¦  1999-01-01  𝄀
+2  ¦  1999-01-01  ¦  1999-01-01  ¦  1999-01-01
+set @saved_time_zone = @@session.time_zone;
+create table date_default_variables (id int primary key,
+v varchar(64) default @@time_zone,
+w varchar(64) default (@@time_zone),
+z varchar(64) default '@@time_zone');
+show create table date_default_variables;
+➤ Table[12,22,0]  ¦  Create Table[12,204,0]  𝄀
+date_default_variables  ¦  CREATE TABLE `date_default_variables` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT @@time_zone,
+  `w` varchar(64) DEFAULT (@@time_zone),
+  `z` varchar(64) DEFAULT '@@time_zone',
+  PRIMARY KEY (`id`)
+)
+set session time_zone = '+08:00';
+insert into date_default_variables (id) values (1);
+set session time_zone = '+03:00';
+insert into date_default_variables values (2, default, default, default);
+select * from date_default_variables order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  z[12,64,0]  𝄀
+1  ¦  +08:00  ¦  +08:00  ¦  @@time_zone  𝄀
+2  ¦  +03:00  ¦  +03:00  ¦  @@time_zone
+set session time_zone = @saved_time_zone;
+create table t_dt_out (id int primary key, d datetime default (cast('990101' as date)));
+show create table t_dt_out;
+➤ Table[12,8,0]  ¦  Create Table[12,118,0]  𝄀
+t_dt_out  ¦  CREATE TABLE `t_dt_out` (
+  `id` int NOT NULL,
+  `d` datetime DEFAULT (cast('990101' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into t_dt_out(id) values(1);
+insert into t_dt_out values(2, default);
+select id,d from t_dt_out order by id;
+➤ id[4,32,0]  ¦  d[93,19,0]  𝄀
+1  ¦  1999-01-01 00:00:00  𝄀
+2  ¦  1999-01-01 00:00:00
+create table t_int_out (id int primary key, d int default (cast('990101' as date)));
+show create table t_int_out;
+➤ Table[12,9,0]  ¦  Create Table[12,114,0]  𝄀
+t_int_out  ¦  CREATE TABLE `t_int_out` (
+  `id` int NOT NULL,
+  `d` int DEFAULT (cast('990101' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into t_int_out(id) values(1);
+insert into t_int_out values(2, default);
+select id,d from t_int_out order by id;
+➤ id[4,32,0]  ¦  d[4,32,0]  𝄀
+1  ¦  19990101  𝄀
+2  ¦  19990101
+create table t_char_out (id int primary key, d char(20) default (cast('990101' as date)));
+show create table t_char_out;
+➤ Table[12,10,0]  ¦  Create Table[12,120,0]  𝄀
+t_char_out  ¦  CREATE TABLE `t_char_out` (
+  `id` int NOT NULL,
+  `d` char(20) DEFAULT (cast('990101' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into t_char_out(id) values(1);
+insert into t_char_out values(2, default);
+select id,d from t_char_out order by id;
+➤ id[4,32,0]  ¦  d[1,20,0]  𝄀
+1  ¦  1999-01-01  𝄀
+2  ¦  1999-01-01
+set @saved_time_zone = @@session.time_zone;
+set @saved_explicit_timestamp = @@session.explicit_defaults_for_timestamp;
+set session explicit_defaults_for_timestamp = on;
+set session time_zone = '+08:00';
+create table t_ts_out (id int primary key, d timestamp null default (cast('990101' as date)));
+show create table t_ts_out;
+not supported: cannot emit CREATE TABLE for default for column d: SQL cannot preserve the stored text-to-DATE semantics
+set session time_zone = '-03:00';
+create table t_ts_concat (id int primary key, d timestamp null default (cast(concat('99','0101') as date)));
+show create table t_ts_concat;
+not supported: cannot emit CREATE TABLE for default for column d: SQL cannot preserve the stored text-to-DATE semantics
+set session time_zone = '+00:00';
+show create table t_ts_out;
+not supported: cannot emit CREATE TABLE for default for column d: SQL cannot preserve the stored text-to-DATE semantics
+insert into t_ts_out(id) values(1);
+insert into t_ts_out values(2, default);
+select id,d,unix_timestamp(d) from t_ts_out order by id;
+➤ id[4,32,0]  ¦  d[93,19,0]  ¦  unix_timestamp(d)[-5,64,0]  𝄀
+1  ¦  1998-12-31 16:00:00  ¦  915120000  𝄀
+2  ¦  1998-12-31 16:00:00  ¦  915120000
+insert into t_ts_concat(id) values(1);
+insert into t_ts_concat values(2, default);
+select id,d,unix_timestamp(d) from t_ts_concat order by id;
+➤ id[4,32,0]  ¦  d[93,19,0]  ¦  unix_timestamp(d)[-5,64,0]  𝄀
+1  ¦  1999-01-01 03:00:00  ¦  915159600  𝄀
+2  ¦  1999-01-01 03:00:00  ¦  915159600
+set session explicit_defaults_for_timestamp = @saved_explicit_timestamp;
+set session time_zone = @saved_time_zone;
+create table t_check_mix (id int primary key, v varchar(64), w varchar(64),
+constraint ck_mix check (cast(v as date) = w));
+show create table t_check_mix;
+➤ Table[12,11,0]  ¦  Create Table[12,191,0]  𝄀
+t_check_mix  ¦  CREATE TABLE `t_check_mix` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_mix` CHECK (cast(`v` as date) = `w`)
+)
+insert into t_check_mix values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_mix values (3,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_mix' is violated
+update t_check_mix set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_mix' is violated
+select id,v,w from t_check_mix order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02
+create table t_check_commuted (id int primary key, v varchar(64), w varchar(64),
+constraint ck_commuted check (w = cast(v as date)));
+show create table t_check_commuted;
+➤ Table[12,16,0]  ¦  Create Table[12,201,0]  𝄀
+t_check_commuted  ¦  CREATE TABLE `t_check_commuted` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_commuted` CHECK (`w` = cast(`v` as date))
+)
+insert into t_check_commuted values (1,'990101','1999-01-01'), (2,'990101',null);
+insert into t_check_commuted values (3,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_commuted' is violated
+update t_check_commuted set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_commuted' is violated
+select id,v,w from t_check_commuted order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  990101  ¦  null
+create table t_check_or_unknown (id int primary key, v varchar(64), w varchar(64),
+constraint ck_or_unknown check ((cast(v as date) = w) or (w is unknown)));
+show create table t_check_or_unknown;
+➤ Table[12,18,0]  ¦  Create Table[12,227,0]  𝄀
+t_check_or_unknown  ¦  CREATE TABLE `t_check_or_unknown` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_or_unknown` CHECK ((cast(`v` as date) = `w`) or (`w` is unknown))
+)
+insert into t_check_or_unknown values (1,'990101','1999-01-01'), (2,null,'1999-01-02'), (3,'990101',null);
+insert into t_check_or_unknown values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_or_unknown' is violated
+update t_check_or_unknown set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_or_unknown' is violated
+select id,v,w from t_check_or_unknown order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02  𝄀
+3  ¦  990101  ¦  null
+create table t_check_or_null (id int primary key, v varchar(64), w varchar(64),
+constraint ck_or_null check ((cast(v as date) = w) or (w is null)));
+show create table t_check_or_null;
+➤ Table[12,15,0]  ¦  Create Table[12,218,0]  𝄀
+t_check_or_null  ¦  CREATE TABLE `t_check_or_null` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_or_null` CHECK ((cast(`v` as date) = `w`) or (`w` is null))
+)
+insert into t_check_or_null values (1,'990101','1999-01-01'), (2,null,'1999-01-02'), (3,'990101',null);
+insert into t_check_or_null values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_or_null' is violated
+update t_check_or_null set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_or_null' is violated
+select id,v,w from t_check_or_null order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02  𝄀
+3  ¦  990101  ¦  null
+create table t_check_and_not_unknown (id int primary key, v varchar(64), w varchar(64),
+constraint ck_and_not_unknown check ((w = cast(v as date)) and (w is not unknown)));
+show create table t_check_and_not_unknown;
+➤ Table[12,23,0]  ¦  Create Table[12,242,0]  𝄀
+t_check_and_not_unknown  ¦  CREATE TABLE `t_check_and_not_unknown` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_and_not_unknown` CHECK ((`w` = cast(`v` as date)) and (`w` is not unknown))
+)
+insert into t_check_and_not_unknown values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_and_not_unknown values (3,'990101',null);
+constraint violation: Check constraint 'ck_and_not_unknown' is violated
+insert into t_check_and_not_unknown values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_and_not_unknown' is violated
+update t_check_and_not_unknown set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_and_not_unknown' is violated
+select id,v,w from t_check_and_not_unknown order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02
+create table t_check_and_not_null (id int primary key, v varchar(64), w varchar(64),
+constraint ck_and_not_null check ((w = cast(v as date)) and (w is not null)));
+show create table t_check_and_not_null;
+➤ Table[12,20,0]  ¦  Create Table[12,233,0]  𝄀
+t_check_and_not_null  ¦  CREATE TABLE `t_check_and_not_null` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_and_not_null` CHECK ((`w` = cast(`v` as date)) and (`w` is not null))
+)
+insert into t_check_and_not_null values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_and_not_null values (3,'990101',null);
+constraint violation: Check constraint 'ck_and_not_null' is violated
+insert into t_check_and_not_null values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_and_not_null' is violated
+update t_check_and_not_null set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_and_not_null' is violated
+select id,v,w from t_check_and_not_null order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02
+create table t_check_is_true (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_true check ((cast(v as date) = w) or (flag is true)));
+show create table t_check_is_true;
+➤ Table[12,15,0]  ¦  Create Table[12,252,0]  𝄀
+t_check_is_true  ¦  CREATE TABLE `t_check_is_true` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_true` CHECK ((cast(`v` as date) = `w`) or (`flag` is true))
+)
+insert into t_check_is_true values (1,'990101','1999-01-01',null), (2,'990101',null,null),
+(3,'990101','1999-01-02',true);
+insert into t_check_is_true values (4,'990101','1999-01-02',null);
+constraint violation: Check constraint 'ck_is_true' is violated
+update t_check_is_true set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_is_true' is violated
+select id,v,w,flag from t_check_is_true order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  ¦  null  𝄀
+2  ¦  990101  ¦  null  ¦  null  𝄀
+3  ¦  990101  ¦  1999-01-02  ¦  1
+create table t_check_is_false (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_false check ((w = cast(v as date)) and (flag is false)));
+show create table t_check_is_false;
+➤ Table[12,16,0]  ¦  Create Table[12,256,0]  𝄀
+t_check_is_false  ¦  CREATE TABLE `t_check_is_false` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_false` CHECK ((`w` = cast(`v` as date)) and (`flag` is false))
+)
+insert into t_check_is_false values (1,'990101','1999-01-01',false), (2,null,'1999-01-02',false);
+insert into t_check_is_false values (3,'990101',null,null);
+constraint violation: Check constraint 'ck_is_false' is violated
+insert into t_check_is_false values (4,'990101','1999-01-02',null);
+constraint violation: Check constraint 'ck_is_false' is violated
+update t_check_is_false set flag=null where id=1;
+constraint violation: Check constraint 'ck_is_false' is violated
+select id,v,w,flag from t_check_is_false order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  ¦  0  𝄀
+2  ¦  null  ¦  1999-01-02  ¦  0
+create table t_check_is_not_true (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_not_true check ((cast(v as date) = w) or (flag is not true)));
+show create table t_check_is_not_true;
+➤ Table[12,19,0]  ¦  Create Table[12,264,0]  𝄀
+t_check_is_not_true  ¦  CREATE TABLE `t_check_is_not_true` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_not_true` CHECK ((cast(`v` as date) = `w`) or (`flag` is not true))
+)
+insert into t_check_is_not_true values (1,'990101','1999-01-02',null), (2,'990101',null,true);
+insert into t_check_is_not_true values (3,'990101','1999-01-02',true);
+constraint violation: Check constraint 'ck_is_not_true' is violated
+update t_check_is_not_true set flag=true where id=1;
+constraint violation: Check constraint 'ck_is_not_true' is violated
+select id,v,w,flag from t_check_is_not_true order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-02  ¦  null  𝄀
+2  ¦  990101  ¦  null  ¦  1
+create table t_check_is_not_false (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_not_false check ((cast(v as date) = w) or (flag is not false)));
+show create table t_check_is_not_false;
+➤ Table[12,20,0]  ¦  Create Table[12,267,0]  𝄀
+t_check_is_not_false  ¦  CREATE TABLE `t_check_is_not_false` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_not_false` CHECK ((cast(`v` as date) = `w`) or (`flag` is not false))
+)
+insert into t_check_is_not_false values (1,'990101','1999-01-02',null), (2,'990101',null,false);
+insert into t_check_is_not_false values (3,'990101','1999-01-02',false);
+constraint violation: Check constraint 'ck_is_not_false' is violated
+update t_check_is_not_false set flag=false where id=1;
+constraint violation: Check constraint 'ck_is_not_false' is violated
+select id,v,w,flag from t_check_is_not_false order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-02  ¦  null  𝄀
+2  ¦  990101  ¦  null  ¦  0
+set session sql_mode = @saved_sql_mode;
+drop database compact_date_cast;

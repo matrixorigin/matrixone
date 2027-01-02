@@ -104,10 +104,13 @@ func IsTemporalTextDiagnosticCall(expr *plan.Expr) bool {
 		return false
 	}
 	source := types.T(fn.Args[0].Typ.Id)
+	id, overload := DecodeOverloadID(fn.Func.Obj)
+	if id == CAST && overload == CompactDateCastOverload {
+		return true
+	}
 	if !isTemporalTextSource(source) && !(source == types.T_any && fn.Args[0].GetP() != nil) {
 		return false
 	}
-	id, overload := DecodeOverloadID(fn.Func.Obj)
 	switch id {
 	case CAST:
 		if overload != 0 && overload != 1 && overload != TextTimeCastOverload {

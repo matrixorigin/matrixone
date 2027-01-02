@@ -3781,3 +3781,34 @@ func TestClusterSubscriptionViewLegacyDependencies(t *testing.T) {
 	require.ErrorContains(t, err, "sequence function")
 	require.Nil(t, refs)
 }
+
+func TestRestoreKeepsViewStatementWithDateBinding(t *testing.T) {
+	const stmt = "create view v as select cast(s as date) as d from t"
+	info := &tableInfo{dbName: "db", tblName: "v", typ: view, relKind: catalog.SystemViewRel,
+		viewDef: `{"Stmt":"` + stmt + `","DefaultDatabase":"db"}`}
+	restored, err := fillTableCreateSQLsForRestore("", "snapshot", []*tableInfo{info}, func(*tableInfo) (string, error) {
+		return "", moerr.NewNotSupportedNoCtx("standalone SHOW cannot preserve this cast")
+	})
+	require.NoError(t, err)
+	require.Len(t, restored, 1)
+	require.Equal(t, stmt, restored[0].createSql)
+	require.NotContains(t, restored[0].viewDef, "compact_date_cast")
+	statements, err := parseViewCreateSQLForRestore(t.Context(), restored[0], 1)
+	require.NoError(t, err)
+	require.Len(t, statements, 1)
+	defer statements[0].Free()
+	require.IsType(t, &tree.CreateView{}, statements[0])
+
+	// Current and definition-less views retain the ordinary lookup, including
+	// its handling of stale catalog rows.
+	for _, def := range []string{"", `{"Stmt":"` + stmt + `","compact_date_cast":true}`} {
+		info.viewDef = def
+		_, err = fillTableCreateSQLsForRestore("", "snapshot", []*tableInfo{info}, func(*tableInfo) (string, error) {
+			return "", moerr.NewInternalErrorNoCtx("lookup failed")
+		})
+		require.ErrorContains(t, err, "lookup failed")
+	}
+	info.viewDef = "{"
+	_, err = fillTableCreateSQLsForRestore("", "snapshot", []*tableInfo{info}, nil)
+	require.Error(t, err)
+}

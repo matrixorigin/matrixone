@@ -2372,7 +2372,7 @@ var supportedOperators = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			// cast-operator should check param types strictly
 			if len(inputs) == 2 {
-				if isTemporalTextSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
+				if TextTimeCastSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
 					return newCheckResultWithSuccess(int(TextTimeCastOverload))
 				}
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
@@ -2462,10 +2462,16 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       exactDecimalAggregateCast,
 			},
-			{
+			TextTimeCastOverload: {
 				overloadId: int(TextTimeCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       NewCast,
+			},
+			// Slot 13 remains unregistered on main.
+			CompactDateCastOverload: {
+				overloadId: int(CompactDateCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       newCompactDateCast,
 			},
 		},
 	},

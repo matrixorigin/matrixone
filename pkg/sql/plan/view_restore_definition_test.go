@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -346,6 +347,75 @@ func TestStoredViewPowerBinding(t *testing.T) {
 	require.Contains(t, altered.ViewSql.View, `"power_null_on_non_finite":true`)
 }
 
+func TestStoredViewCompactDateBinding(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	f.compiler.tables["nation"].Cols[1].Typ.NotNullable = true
+	build := func(sql string) *Plan {
+		t.Helper()
+		f.compiler.rootSQL = sql
+		return mustPlanWithContext(t, f.compiler.GetContext(), f.compiler, sql)
+	}
+	const oldSQL = "create view old_v as select cast(n_name as date) as d, n_name from nation"
+	const newSQL = "create view new_v as select cast(n_name as date) as d, n_name from nation"
+	// Released ViewData stores SQL without a binding marker.
+	const oldData = `{"Stmt":"` + oldSQL + `","DefaultDatabase":"tpch","sql_mode":""}`
+	caller := f.compiler.GetContext()
+	f.compiler.SetContext(WithRestoredViewDefinition(caller, "tpch", "old_v", oldData, oldSQL))
+	old := build(oldSQL).GetDdl().GetCreateView().TableDef
+	f.compiler.SetContext(caller)
+	fresh := build(newSQL).GetDdl().GetCreateView().TableDef
+	f.addDefinition(t, "old_v", oldSQL).ViewSql.View = oldData
+	f.addDefinition(t, "new_v", newSQL).ViewSql.View = fresh.ViewSql.View
+
+	for _, def := range []*TableDef{old, fresh} {
+		current := def == fresh
+		require.Equal(t, !current, def.Cols[0].Typ.NotNullable)
+		require.Equal(t, current, strings.Contains(def.ViewSql.View, `"compact_date_cast":true`))
+		cols, err := DescribeViewColumns(f.compiler, def.ViewSql.View)
+		require.NoError(t, err)
+		require.Equal(t, !current, cols[0].Typ.NotNullable)
+		rebuilt, err := RegenerateViewDefinition(f.compiler, def.ViewSql.View)
+		require.NoError(t, err)
+		require.Equal(t, !current, rebuilt.TableDef.Cols[0].Typ.NotNullable)
+		require.Equal(t, current, strings.Contains(rebuilt.TableDef.ViewSql.View, `"compact_date_cast":true`))
+		require.Same(t, caller, f.compiler.GetContext())
+	}
+
+	const outerOld = "create view outer_old as select d, cast(n_name as date) as d2 from new_v"
+	const outerNew = "create view outer_new as select d, cast(n_name as date) as d2 from old_v"
+	f.addDefinition(t, "outer_old", outerOld)
+	f.addDefinition(t, "outer_new", outerNew).ViewSql.View = build(outerNew).GetDdl().GetCreateView().TableDef.ViewSql.View
+	check := func(sql string, want ...int32) {
+		t.Helper()
+		seen := make(map[int32]bool)
+		for _, node := range build(sql).GetQuery().Nodes {
+			for _, expr := range node.ProjectList {
+				require.NoError(t, planpb.VisitExprTree(expr, func(e *Expr) error {
+					if ref := e.GetF().GetFunc(); ref != nil && types.T(e.Typ.Id) == types.T_date {
+						if fid, overload := function.DecodeOverloadID(ref.Obj); fid == function.CAST {
+							seen[overload] = true
+						}
+					}
+					return nil
+				}))
+			}
+		}
+		require.Len(t, seen, len(want), sql)
+		for _, overload := range want {
+			require.Contains(t, seen, overload, sql)
+		}
+		require.Same(t, caller, f.compiler.GetContext())
+	}
+	check("select d from old_v", 0)
+	check("select d from new_v", function.CompactDateCastOverload)
+	check("select d, cast(n_name as date) from old_v", 0, function.CompactDateCastOverload)
+	check("select d, d2 from outer_old", 0, function.CompactDateCastOverload)
+	check("select d, d2 from outer_new", 0, function.CompactDateCastOverload)
+	altered := build("alter view old_v as select cast(n_name as date) as d from nation").GetDdl().GetAlterView().TableDef
+	require.False(t, altered.Cols[0].Typ.NotNullable)
+	require.Contains(t, altered.ViewSql.View, `"compact_date_cast":true`)
+}
+
 func TestStoredUsingStarAliasOrder(t *testing.T) {
 	f := newViewSchemaTestFixture(t)
 	buildAt := func(sql string, pos int) *Plan {
@@ -397,4 +467,116 @@ func TestStoredUsingStarAliasOrder(t *testing.T) {
 		q := build("select first_key from " + tc.name).GetQuery()
 		require.Equal(t, tc.want, types.T(q.Nodes[q.Steps[0]].ProjectList[0].Typ.Id), tc.name)
 	}
+}
+
+func TestShowCreateViewDateReplay(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	compiler := f.compiler
+	compiler.tables["nation"].Cols[1].Typ.NotNullable = true
+	show := func(sql string) (*Plan, error) {
+		t.Helper()
+		stmt := mustParseStmt(t, t.Context(), sql)
+		defer stmt.Free()
+		return BuildPlan(compiler, stmt, false, nil)
+	}
+	const source = "select cast(n_name as date) as d from nation"
+	f.addView(t, "old_v", source)
+	for _, sql := range []string{"show create view old_v", "show create table old_v"} {
+		t.Run(sql, func(t *testing.T) {
+			p, err := show(sql)
+			require.ErrorContains(t, err, "cannot emit CREATE VIEW")
+			require.Nil(t, p)
+		})
+	}
+
+	for _, query := range []string{
+		"select cast('990101' as date) as d",
+		"select cast('0000-00-00' as date) as d",
+		"select {d '990101'} as d",
+		"select {d n_name} as d from nation",
+		"with x as (select cast(n_name as date) as d from nation) (select d from x)",
+		"select n_name from nation where convert(n_name, date) is null",
+		"select * from (select n_name::date as d from nation) x",
+		"with x as (select cast(n_name as date) as d from nation) select d from x",
+	} {
+		t.Run(query, func(t *testing.T) {
+			def := f.addView(t, "legacy_v", query)
+			_, _, _, err := bindViewForMetadata(compiler, def, compiler.objects["legacy_v"], 42, nil, true)
+			require.ErrorContains(t, err, "legacy text-to-DATE cast")
+			_, err = show("show create view legacy_v")
+			require.ErrorContains(t, err, "cannot emit CREATE VIEW")
+		})
+	}
+
+	// Read the actual SHOW result literal and feed that text back to CREATE.
+	emitted := func(t *testing.T, name string) string {
+		t.Helper()
+		p, err := show("show create view " + name)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		root := q.Nodes[q.Steps[len(q.Steps)-1]]
+		return root.ProjectList[1].GetLit().GetSval()
+	}
+	for _, query := range []string{
+		"select 'cast(n_name as date)' as s",
+		"select cast('1999-01-01' as date) as d",
+		"select cast(cast(n_name as datetime) as date) as d from nation",
+		"select cast(d as date) as d from old_v",
+		"select d from old_v",
+	} {
+		t.Run(query, func(t *testing.T) {
+			def := f.addView(t, "safe_v", query)
+			_, _, _, err := bindViewForMetadata(compiler, def, compiler.objects["safe_v"], 42, nil, true)
+			require.NoError(t, err)
+			require.Equal(t, "create view safe_v as "+query, emitted(t, "safe_v"))
+		})
+	}
+
+	// A safe DATETIME source can become text without replacing the view.
+	original := compiler.tables["nation"].Cols[1].Typ
+	compiler.tables["nation"].Cols[1].Typ = types.T_datetime.ToType().PlanType()
+	f.addView(t, "typed_v", source)
+	p, err := show("show create view typed_v")
+	require.NoError(t, err)
+	require.Equal(t, int64(10), showPrepareTargetDependency(t, p, "nation").GetObj())
+	require.NotNil(t, showPrepareTargetDependency(t, p, "typed_v"))
+	compiler.namedSnapshot = &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 456}}
+	p, err = show("show create table typed_v {snapshot='daily'}")
+	require.NoError(t, err)
+	require.Equal(t, compiler.namedSnapshot.TS, showPrepareTargetDependency(t, p, "nation").GetSnapshot().GetTS())
+	require.Nil(t, compiler.GetSnapshot())
+	compiler.tables["nation"].Cols[1].Typ = original
+	_, err = show("show create view typed_v")
+	require.ErrorContains(t, err, "cannot emit CREATE VIEW")
+
+	create := func(sql string) *TableDef {
+		t.Helper()
+		compiler.rootSQL = sql
+		return mustPlanWithContext(t, t.Context(), compiler, sql).GetDdl().GetCreateView().TableDef
+	}
+	const sql = "create view fresh_v as " + source
+	fresh := create(sql)
+	f.addDefinition(t, "fresh_v", sql).ViewSql.View = fresh.ViewSql.View
+	text := emitted(t, "fresh_v")
+	require.Equal(t, sql, text)
+	rebuilt := create(strings.Replace(text, "fresh_v", "copy_v", 1))
+	require.Contains(t, rebuilt.ViewSql.View, `"compact_date_cast":true`)
+	require.False(t, rebuilt.Cols[0].Typ.NotNullable)
+}
+
+func TestViewDateCastReplayPrefilter(t *testing.T) {
+	mode := "ANSI_QUOTES"
+	data := ViewData{SQLMode: &mode}
+	for _, stmt := range []string{
+		`select "cast(x as date)" from t`,
+		"select 'convert(x, date)' /* ::date */",
+		"select date(v), cast(id as char) from t {snapshot='daily'}",
+	} {
+		data.Stmt = stmt
+		require.False(t, data.NeedsDateCastReplayCheck(), stmt)
+	}
+	data.Stmt = "select {D '990101'}"
+	require.True(t, data.NeedsDateCastReplayCheck())
+	data.CompactDateCast = true
+	require.False(t, data.NeedsDateCastReplayCheck())
 }
