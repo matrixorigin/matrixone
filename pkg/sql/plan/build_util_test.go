@@ -33,27 +33,9 @@ import (
 )
 
 func Test_replaceFuncId(t *testing.T) {
-	case1 := &Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{
-					ObjName: "current_timestamp",
-					Obj:     function.CURRENT_TIMESTAMP,
-				},
-				Args: []*Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 1,
-								ColPos: 10,
-								Name:   "a",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	case1 := plan.NewFuncExpr(plan.Type{}, &ObjectRef{ObjName: "current_timestamp", Obj: function.CURRENT_TIMESTAMP},
+		plan.NewColExpr(plan.Type{}, 1, 10, "a"),
+	)
 
 	err := replaceFuncId(context.Background(), case1)
 	assert.NoError(t, err)
@@ -97,16 +79,9 @@ func TestRewriteCountNotNullColToStarcount(t *testing.T) {
 
 	node := &plan.Node{
 		AggList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "count"},
-						Args: []*plan.Expr{
-							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
-						},
-					},
-				},
-			},
+			plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "count"},
+				&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+			),
 		},
 	}
 	tableDef := &plan.TableDef{
@@ -758,10 +733,8 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 	source := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_text)},
 		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: NameGroupConcat},
-			Args: []*plan.Expr{{
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-			}},
+			Func:          &plan.ObjectRef{ObjName: NameGroupConcat},
+			Args:          []*plan.Expr{GetColExpr(plan.Type{}, 0, 0)},
 			AggConfig:     []byte{1, 2, 3},
 			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
 		}},

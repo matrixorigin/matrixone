@@ -57,14 +57,8 @@ func cagraVecCtx(scanNode *plan.Node) *vectorSortContext {
 		distFnExpr: &plan.Function{
 			Func: &ObjectRef{ObjName: "l2_distance"},
 			Args: []*plan.Expr{
-				{
-					Typ:  plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-				},
-				{
-					Typ:  plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{}},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode:    scanNode,
@@ -374,11 +368,8 @@ func TestApplyIndicesForSortUsingCagra_Success(t *testing.T) {
 				{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanNode.BindingTags[0], ColPos: 1}}},
 			},
 		},
-		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		distFnExpr:  distFnExpr,
+		orderExpr:   GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}}},
 		resultLimit: makePlan2Uint64ConstExprWithType(10),
 		rankOption:  &plan.RankOption{Mode: "pre"},
@@ -452,38 +443,20 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 	vecTyp := plan.Type{Id: int32(types.T_array_float32)}
 
 	// Filter "price < 10" — peelable into predsJSON (price is in INCLUDE list).
-	priceFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "price"}}},
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 10}}}},
-			},
-		}},
-	}
+	priceFilter := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "<"},
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "price"}}},
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 10}}}},
+	)
 
 	// Distance filter "l2_distance(v, [1,1,1]) < 0.5" — peelable onto the
 	// table function FilterList by peelAndRewriteDistFnFilters.
-	distFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "<"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &ObjectRef{ObjName: "l2_distance"},
-						Args: []*plan.Expr{
-							{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
-							{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
-						},
-					}},
-				},
-				{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 0.5}}}},
-			},
-		}},
-	}
+	distFilter := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "<"},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"},
+			&plan.Expr{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
+			&plan.Expr{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
+		),
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Fval{Fval: 0.5}}}},
+	)
 
 	// Residual filter that survives both peels — keeps over-fetch branch alive.
 	residual := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}}}
@@ -514,16 +487,10 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 		BindingTags: []int32{childTag},
 		ProjectList: []*plan.Expr{
 			// One slot for the order-by distance, one passthrough.
-			{
-				Typ: plan.Type{Id: int32(types.T_float64)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &ObjectRef{ObjName: "l2_distance"},
-					Args: []*plan.Expr{
-						{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
-						{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
-					},
-				}},
-			},
+			plan.NewFuncExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"},
+				&plan.Expr{Typ: vecTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 1}}},
+				&plan.Expr{Typ: vecTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}}}},
+			),
 			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 0}}},
 		},
 	}
@@ -546,10 +513,7 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 		projNode:   projNode,
 		childNode:  childNode,
 		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		orderExpr:  GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		// Constant limit + non-empty FilterList → triggers the over-fetch
 		// numeric branch (lines that scale the limit by an over-fetch factor).
 		limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 5}}}},
@@ -653,10 +617,7 @@ func TestApplyIndicesForSortUsingCagra_Success_WithFiltersOverFetch(t *testing.T
 			},
 		},
 		distFnExpr: distFnExpr,
-		orderExpr: &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-		},
+		orderExpr:  GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 0),
 		// Non-Lit limit forces the "DeepCopyExpr(limit)" branch in the
 		// over-fetch code path.
 		limit:       &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},

@@ -4503,43 +4503,19 @@ selectIndex:
 				var componentProbeExprs []*plan.Expr
 				if numParts == 1 {
 					condition := node.OnList[condIdx[0].exprIdx].GetF()
-					rfBuildExpr = &plan.Expr{
-						Typ: condition.Args[1].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: -1,
-								ColPos: int32(condIdx[0].hashSlot),
-							},
-						},
-					}
+					rfBuildExpr = GetColExpr(condition.Args[1].Typ, -1, int32(condIdx[0].hashSlot))
 				} else {
 					serialArgs := make([]*plan.Expr, len(condIdx))
 					componentProbeExprs = make([]*plan.Expr, len(condIdx))
 					for i := range condIdx {
 						componentProbeExprs[i] =
 							node.OnList[condIdx[i].exprIdx].GetF().Args[0]
-						serialArgs[i] = &plan.Expr{
-							Typ: node.OnList[condIdx[i].exprIdx].GetF().Args[1].Typ,
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: -1,
-									ColPos: int32(condIdx[i].hashSlot),
-								},
-							},
-						}
+						serialArgs[i] = GetColExpr(node.OnList[condIdx[i].exprIdx].GetF().Args[1].Typ, -1, int32(condIdx[i].hashSlot))
 					}
 					rfBuildExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableLookupSerialFunc(idxDef), serialArgs)
 				}
 
-				probeExpr := &plan.Expr{
-					Typ: idxTableDef.Cols[0].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: idxTag,
-							ColPos: 0,
-						},
-					},
-				}
+				probeExpr := GetColExpr(idxTableDef.Cols[0].Typ, idxTag, 0)
 				if len(componentProbeExprs) == 0 {
 					nodeProbeRuntimeFilter, nodeBuildRuntimeFilter, hasRuntimeFilter =
 						builder.makeExactRuntimeFilterPair(
@@ -4612,26 +4588,10 @@ selectIndex:
 				recalcStatsByRuntimeFilter(builder.qry.Nodes[idxTableNodeID], node, builder)
 			}
 
-			pkExpr := &plan.Expr{
-				Typ: leftChild.TableDef.Cols[pkIdx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: leftChild.BindingTags[0],
-						ColPos: pkIdx,
-					},
-				},
-			}
+			pkExpr := GetColExpr(leftChild.TableDef.Cols[pkIdx].Typ, leftChild.BindingTags[0], pkIdx)
 			pkJoinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 				pkExpr,
-				{
-					Typ: pkExpr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: idxTag,
-							ColPos: 1,
-						},
-					},
-				},
+				GetColExpr(pkExpr.Typ, idxTag, 1),
 			})
 
 			idxJoinNodeID := builder.appendNode(&plan.Node{

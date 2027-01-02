@@ -487,14 +487,7 @@ func TestDoMergeFiltersOnCompositeKeySupportsFoldedStringInVector(t *testing.T) 
 	tableDef := makeExprOptCompositeSortKeyTableDef()
 	tableDef.Cols[1].Typ = planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 	aEq := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, 0, "a"), 1)
-	bCol := &planpb.Expr{
-		Typ: tableDef.Cols[1].Typ,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: tag,
-			ColPos: 1,
-			Name:   "b",
-		}},
-	}
+	bCol := planpb.NewColExpr(tableDef.Cols[1].Typ, tag, 1, "b")
 	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
 		bCol,
 		makeExprOptStringVec(t, ctx.GetProcess().Mp(), "one", "two"),
@@ -666,14 +659,7 @@ func TestDoMergeFiltersOnCompositeKeySupportsScaleSensitiveFoldedInVector(t *tes
 	require.NoError(t, err)
 	vec.Free(ctx.GetProcess().Mp())
 
-	bCol := &planpb.Expr{
-		Typ: tableDef.Cols[1].Typ,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: tag,
-			ColPos: 1,
-			Name:   "b",
-		}},
-	}
+	bCol := planpb.NewColExpr(tableDef.Cols[1].Typ, tag, 1, "b")
 	bIn, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "in", []*planpb.Expr{
 		bCol,
 		{Typ: makePlan2Type(&decimalType), Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: 2, Data: data}}},
@@ -710,13 +696,7 @@ func TestDoMergeFiltersOnCompositeKeyRetainsMalformedPredicate(t *testing.T) {
 		{name: "range-nil-right", funcName: ">", args: []*planpb.Expr{bCol, nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			predicate := &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: tc.funcName},
-					Args: tc.args,
-				}},
-			}
+			predicate := planpb.NewFuncExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: tc.funcName}, tc.args...)
 			require.NotPanics(t, func() {
 				ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, predicate)
 				require.Equal(t, []*planpb.Expr{predicate}, ret)
@@ -730,13 +710,7 @@ func TestDoMergeFiltersOnCompositeKeyRetainsUnaryNonMergeableOr(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	arm := MakePlan2BoolConstExprWithType(true)
-	orExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "or"},
-			Args: []*planpb.Expr{arm},
-		}},
-	}
+	orExpr := planpb.NewFuncExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "or"}, arm)
 
 	require.NotPanics(t, func() {
 		ret := builder.doMergeFiltersOnCompositeKey(true, makeExprOptCompositeSortKeyTableDef(), tag, orExpr)
@@ -1038,16 +1012,10 @@ func BenchmarkDeduplicateBlockFiltersLargeIN(b *testing.B) {
 		data, err := vec.MarshalBinary()
 		require.NoError(b, err)
 		vec.Free(mp)
-		filters[filterIndex] = &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in"},
-				Args: []*planpb.Expr{
-					makeExprOptInt64Col(1, 0, "a"),
-					{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: valueCount, Data: data}}},
-				},
-			}},
-		}
+		filters[filterIndex] = planpb.NewFuncExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in"},
+			makeExprOptInt64Col(1, 0, "a"),
+			&planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: valueCount, Data: data}}},
+		)
 	}
 
 	b.ReportAllocs()
@@ -1158,16 +1126,7 @@ func makeExprOptCompositeClusterKeyTableDef() *planpb.TableDef {
 }
 
 func makeExprOptInt64Col(tag, pos int32, name string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: tag,
-				ColPos: pos,
-				Name:   name,
-			},
-		},
-	}
+	return planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, pos, name)
 }
 
 func makeExprOptBinaryInt64Expr(t *testing.T, ctx *MockCompilerContext, op string, col *planpb.Expr, val int64) *planpb.Expr {

@@ -1933,23 +1933,13 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 		if isEnumPlanType(&d.Typ) {
 			// A required ENUM without an explicit default uses its first member,
 			// including when that member is the empty string (ordinal 1).
-			return &Expr{
-				Typ: d.Typ,
-				Expr: &plan.Expr_Lit{Lit: &Const{
-					Value: &plan.Literal_EnumVal{EnumVal: 1},
-				}},
-			}, nil
+			return plan.NewLiteralExpr(d.Typ, &Const{Value: &plan.Literal_EnumVal{EnumVal: 1}}), nil
 		}
 		return nil, moerr.WithMySQLDiagnostic(moerr.NewInvalidInputf(ctx, "invalid default value for column '%s'", d.Name), moerr.ER_NO_DEFAULT_FOR_FIELD, "HY000")
 	}
 	if d.Default.Expr == nil {
-		return &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: true,
-				},
-			},
-			Typ: plan.Type{
+		return plan.NewLiteralExpr(
+			plan.Type{
 				Id:            d.Typ.Id,
 				NotNullable:   false,
 				Width:         d.Typ.Width,
@@ -1958,7 +1948,8 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 				EnumEncoding:  d.Typ.EnumEncoding,
 				EnumCollation: d.Typ.EnumCollation,
 			},
-		}, nil
+			&Const{Isnull: true},
+		), nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
 	if err := checkFoldedDecimalDefault(ctx, d, newDefExpr); err != nil {

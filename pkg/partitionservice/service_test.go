@@ -260,200 +260,61 @@ func newTestTablePartitionDefine(
 }
 
 func newTestHashExpr(col string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: 10},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     0,
-					ObjName: "=",
+	return plan.NewFuncExpr(plan.Type{Id: 10}, &plan.ObjectRef{Obj: 0, ObjName: "="},
+		plan.NewFuncExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 64424509440, ObjName: "%"},
+			plan.NewFuncExpr(plan.Type{Id: 28}, &plan.ObjectRef{Obj: 90194313216, ObjName: "cast"},
+				plan.NewColExpr(plan.Type{Id: 22}, 1, 0, "name"),
+				&plan.Expr{
+					Typ:  plan.Type{Id: 28},
+					Expr: &plan.Expr_T{T: &plan.TargetType{}},
 				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: 28},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     64424509440,
-									ObjName: "%",
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     90194313216,
-													ObjName: "cast",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 22},
-														Expr: &plan.Expr_Col{
-															Col: &plan.ColRef{
-																RelPos: 1,
-																ColPos: 0,
-																Name:   "name",
-															},
-														},
-													},
-													{
-														Typ:  plan.Type{Id: 28},
-														Expr: &plan.Expr_T{T: &plan.TargetType{}},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_U64Val{U64Val: 2},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-					{
-						Typ: plan.Type{Id: 28},
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Value: &plan.Literal_U64Val{U64Val: 0},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+			),
+			plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 2}}),
+		),
+		plan.NewLiteralExpr(plan.Type{Id: 28}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 0}}),
+	)
 }
 
 func newTestRangeExpr(col string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: 10},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "<",
-					Obj:     17179869184,
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: 22},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: col},
-						},
-					},
-					{
-						Typ: plan.Type{Id: 22},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     90194313216,
-									ObjName: "cast",
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 23},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_I64Val{I64Val: 1},
-											},
-										},
-									},
-									{
-										Typ:  plan.Type{Id: 22},
-										Expr: &plan.Expr_T{T: &plan.TargetType{}},
-									},
-								},
-							},
-						},
-					},
-				},
+	return plan.NewFuncExpr(plan.Type{Id: 10}, &plan.ObjectRef{ObjName: "<", Obj: 17179869184},
+		plan.NewColExpr(plan.Type{Id: 22}, 1, 0, col),
+		plan.NewFuncExpr(plan.Type{Id: 22}, &plan.ObjectRef{Obj: 90194313216, ObjName: "cast"},
+			plan.NewLiteralExpr(plan.Type{Id: 23}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+			&plan.Expr{
+				Typ:  plan.Type{Id: 22},
+				Expr: &plan.Expr_T{T: &plan.TargetType{}},
 			},
-		},
-	}
+		),
+	)
 }
 
 func newTestValuesInExpr(col string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: 10},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "in",
-					Obj:     506806140934,
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: 22},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: col},
-						},
-					},
-					{
-						Typ: plan.Type{Id: 202},
-						Expr: &plan.Expr_List{
-							List: &plan.ExprList{
-								List: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 22},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     90194313216,
-													ObjName: "cast",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 23},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_I64Val{I64Val: 1},
-															},
-														},
-													},
-													{
-														Typ:  plan.Type{Id: 23},
-														Expr: &plan.Expr_T{T: &plan.TargetType{}},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 22},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{ObjName: "cast", Obj: 90194313216},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 23},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_I64Val{I64Val: 2},
-															},
-														},
-													},
-													{
-														Typ:  plan.Type{Id: 22},
-														Expr: &plan.Expr_T{T: &plan.TargetType{}},
-													},
-												},
-											},
-										},
-									},
-								},
+	return plan.NewFuncExpr(plan.Type{Id: 10}, &plan.ObjectRef{ObjName: "in", Obj: 506806140934},
+		plan.NewColExpr(plan.Type{Id: 22}, 1, 0, col),
+		&plan.Expr{
+			Typ: plan.Type{Id: 202},
+			Expr: &plan.Expr_List{
+				List: &plan.ExprList{
+					List: []*plan.Expr{
+						plan.NewFuncExpr(plan.Type{Id: 22}, &plan.ObjectRef{Obj: 90194313216, ObjName: "cast"},
+							plan.NewLiteralExpr(plan.Type{Id: 23}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+							&plan.Expr{
+								Typ:  plan.Type{Id: 23},
+								Expr: &plan.Expr_T{T: &plan.TargetType{}},
 							},
-						},
+						),
+						plan.NewFuncExpr(plan.Type{Id: 22}, &plan.ObjectRef{ObjName: "cast", Obj: 90194313216},
+							plan.NewLiteralExpr(plan.Type{Id: 23}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}),
+							&plan.Expr{
+								Typ:  plan.Type{Id: 22},
+								Expr: &plan.Expr_T{T: &plan.TargetType{}},
+							},
+						),
 					},
 				},
 			},
 		},
-	}
+	)
 }
 
 func getCreateTableStatement(

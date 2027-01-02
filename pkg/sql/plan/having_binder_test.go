@@ -28,20 +28,13 @@ import (
 func TestRemapAggToTimeWindowResultAggUsesRegularSumForPartialSums(t *testing.T) {
 	for _, typ := range []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()} {
 		t.Run(typ.Oid.String(), func(t *testing.T) {
-			expr := &plan.Expr{
-				Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							Obj:     function.AggSumOverloadID,
-							ObjName: "sum",
-						},
-						Args: []*plan.Expr{{
-							Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-						}},
-					},
+			expr := plan.NewFuncExpr(
+				plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
+				&plan.ObjectRef{Obj: function.AggSumOverloadID, ObjName: "sum"},
+				&plan.Expr{
+					Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
 				},
-			}
+			)
 
 			got, err := (&HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}).remapAggToTimeWindowResultAgg(expr)
 			require.NoError(t, err)
@@ -74,20 +67,13 @@ func TestRemapAggToTimeWindowResultAggUsesRegularSumForCountCache(t *testing.T) 
 			countFn, err := function.GetFunctionByName(context.Background(), name, []types.Type{types.T_int64.ToType()})
 			require.NoError(t, err)
 
-			expr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_int64), Width: 64},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							Obj:     countFn.GetEncodedOverloadID(),
-							ObjName: name,
-						},
-						Args: []*plan.Expr{{
-							Typ: plan.Type{Id: int32(types.T_int64), Width: 64},
-						}},
-					},
+			expr := plan.NewFuncExpr(
+				plan.Type{Id: int32(types.T_int64), Width: 64},
+				&plan.ObjectRef{Obj: countFn.GetEncodedOverloadID(), ObjName: name},
+				&plan.Expr{
+					Typ: plan.Type{Id: int32(types.T_int64), Width: 64},
 				},
-			}
+			)
 
 			got, err := (&HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}).remapAggToTimeWindowResultAgg(expr)
 			require.NoError(t, err)
@@ -108,13 +94,11 @@ func TestRemapMaxByToTimeWindowIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			valueType := types.New(types.T_varchar, 42, 0)
-			expr := &plan.Expr{
-				Typ: makePlan2Type(&valueType),
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0), ObjName: tc.name},
-					Args: []*plan.Expr{{Typ: makePlan2Type(&valueType)}},
-				}},
-			}
+			expr := plan.NewFuncExpr(
+				makePlan2Type(&valueType),
+				&plan.ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0), ObjName: tc.name},
+				&plan.Expr{Typ: makePlan2Type(&valueType)},
+			)
 
 			got, err := (&HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}).remapAggToTimeWindowResultAgg(expr)
 			require.NoError(t, err)
@@ -126,12 +110,10 @@ func TestRemapMaxByToTimeWindowIdentity(t *testing.T) {
 
 func TestSlidingTimeWindowRejectsMaxByWithoutMergeableCache(t *testing.T) {
 	valueType := types.T_varchar.ToType()
-	expr := &plan.Expr{
-		Typ: makePlan2Type(&valueType),
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MAX_BY, 0), ObjName: "max_by"},
-		}},
-	}
+	expr := plan.NewFuncExpr(
+		makePlan2Type(&valueType),
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.MAX_BY, 0), ObjName: "max_by"},
+	)
 
 	ctx := NewBindContext(nil, nil)
 	ctx.explicitSliding = true
@@ -141,12 +123,10 @@ func TestSlidingTimeWindowRejectsMaxByWithoutMergeableCache(t *testing.T) {
 
 func TestGapFillTimeWindowKeepsMaxByChildAggregate(t *testing.T) {
 	valueType := types.T_varchar.ToType()
-	expr := &plan.Expr{
-		Typ: makePlan2Type(&valueType),
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MAX_BY, 0), ObjName: "max_by"},
-		}},
-	}
+	expr := plan.NewFuncExpr(
+		makePlan2Type(&valueType),
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.MAX_BY, 0), ObjName: "max_by"},
+	)
 	ctx := NewBindContext(nil, nil)
 	ctx.sliding = true
 

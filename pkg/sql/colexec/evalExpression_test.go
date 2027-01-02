@@ -229,10 +229,7 @@ func TestEvalIffShrinkingBatchDoesNotReuseStaleBranchSelection(t *testing.T) {
 	defer largeBatch.Clean(proc.Mp())
 	defer smallBatch.Clean(proc.Mp())
 
-	conditionExecutor, err := NewExpressionExecutor(proc, &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-		Typ:  plan.Type{Id: int32(types.T_bool), NotNullable: true},
-	})
+	conditionExecutor, err := NewExpressionExecutor(proc, plan.NewColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, 0, 0, ""))
 	require.NoError(t, err)
 	thenValue, err := vector.NewConstFixed(types.T_int64.ToType(), int64(11), 1, proc.Mp())
 	require.NoError(t, err)
@@ -437,10 +434,9 @@ func TestFloatLiteralKeepsDeclaredTypeAndSign(t *testing.T) {
 		{types.New(types.T_float64, 10, 2), &plan.Literal{Value: &plan.Literal_Dval{Dval: zero}}},
 	} {
 		t.Run(tc.typ.String(), func(t *testing.T) {
-			exec, err := NewExpressionExecutor(proc, &plan.Expr{
-				Typ:  plan.Type{Id: int32(tc.typ.Oid), Width: tc.typ.Width, Scale: tc.typ.Scale},
-				Expr: &plan.Expr_Lit{Lit: tc.lit},
-			})
+			exec, err := NewExpressionExecutor(proc,
+				plan.NewLiteralExpr(plan.Type{Id: int32(tc.typ.Oid), Width: tc.typ.Width, Scale: tc.typ.Scale}, tc.lit),
+			)
 			require.NoError(t, err)
 			defer exec.Free()
 			v, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
@@ -458,20 +454,10 @@ func TestFloatLiteralKeepsDeclaredTypeAndSign(t *testing.T) {
 func TestGeometryLiteralExpressionExecutor(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	expr := &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_geometry),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Sval{
-					Sval: "POINT(1 1)",
-				},
-			},
-		},
-	}
+	expr := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_geometry), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Sval{Sval: "POINT(1 1)"}},
+	)
 
 	executor, err := NewExpressionExecutor(proc, expr)
 	require.NoError(t, err)
@@ -647,18 +633,7 @@ func TestVarExpressionExecutorWithoutResolveVariableFunc(t *testing.T) {
 func TestColumnExpressionExecutor(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	col := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 2,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_int32),
-			NotNullable: true,
-		},
-	}
+	col := plan.NewColExpr(plan.Type{Id: int32(types.T_int32), NotNullable: true}, 0, 2, "")
 	colExprExecutor, err := NewExpressionExecutor(proc, col)
 	require.NoError(t, err)
 	tree, err := DebugShowExecutor(colExprExecutor)
@@ -690,18 +665,7 @@ func TestColumnExpressionExecutor_RelIndexOutOfRange(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	// relIndex=2 but we will only pass 2 batches (valid indices: 0, 1).
-	col := &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 2,
-				ColPos: 0,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_int32),
-			NotNullable: true,
-		},
-	}
+	col := plan.NewColExpr(plan.Type{Id: int32(types.T_int32), NotNullable: true}, 2, 0, "")
 	executor, err := NewExpressionExecutor(proc, col)
 	require.NoError(t, err)
 	defer executor.Free()
@@ -757,18 +721,7 @@ func TestFunctionExpressionExecutor(t *testing.T) {
 		fExprExecutor.freeFn = nil
 		require.NoError(t, err)
 
-		col1 := &plan.Expr{
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: 0,
-				},
-			},
-			Typ: plan.Type{
-				Id:          int32(types.T_int64),
-				NotNullable: true,
-			},
-		}
+		col1 := plan.NewColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 0, 0, "")
 		col2 := makePlan2Int64ConstExprWithType(100)
 		executor1, err := NewExpressionExecutor(proc, col1)
 		require.NoError(t, err)
@@ -808,21 +761,15 @@ func TestFunctionExpressionExecutor(t *testing.T) {
 
 		col1 := makePlan2BoolConstExprWithType(true)
 		col2 := makePlan2BoolConstExprWithType(true)
-		fExpr := &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: true,
+		fExpr := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool), NotNullable: true},
+			&plan.ObjectRef{
+				ObjName: function.AndFunctionName,
+				Obj:     function.AndFunctionEncodedID,
 			},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: function.AndFunctionName,
-						Obj:     function.AndFunctionEncodedID,
-					},
-					Args: []*plan.Expr{col1, col2},
-				},
-			},
-		}
+			col1,
+			col2,
+		)
 		currNb := proc.Mp().CurrNB()
 		executor, err := NewExpressionExecutor(proc, fExpr)
 		require.NoError(t, err)
@@ -840,10 +787,11 @@ func TestRandomBytesExpressionIsEvaluatedPerRow(t *testing.T) {
 	defer proc.Free()
 	fn, err := function.GetFunctionByName(proc.Ctx, "random_bytes", []types.Type{types.T_int64.ToType()})
 	require.NoError(t, err)
-	expr := &plan.Expr{Typ: plan.Type{Id: int32(types.T_blob)}, Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "random_bytes"},
-		Args: []*plan.Expr{makePlan2Int64ConstExprWithType(1)},
-	}}}
+	expr := plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_blob)},
+		&plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "random_bytes"},
+		makePlan2Int64ConstExprWithType(1),
+	)
 	executor, err := NewExpressionExecutor(proc, expr)
 	require.NoError(t, err)
 	defer executor.Free()
@@ -882,16 +830,11 @@ func testFunctionExpressionExecutorShrinkingSelectList(t *testing.T, op string, 
 	require.NoError(t, err)
 	resultType := fn.GetReturnType()
 
-	column := &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-		Typ:  plan.Type{Id: int32(types.T_float64), NotNullable: true},
-	}
-	constant := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Dval{Dval: 2},
-		}},
-		Typ: plan.Type{Id: int32(types.T_float64), NotNullable: true},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_float64), NotNullable: true}, 0, 0, "")
+	constant := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_float64), NotNullable: true},
+		&plan.Literal{Value: &plan.Literal_Dval{Dval: 2}},
+	)
 	expr := &plan.Expr{
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{ObjName: op, Obj: fn.GetEncodedOverloadID()},
@@ -929,20 +872,16 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 	defer proc.Free()
 
 	stringConst := func(value string) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varchar), NotNullable: true},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: value},
-			}},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), NotNullable: true},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: value}},
+		)
 	}
 	uint8Const := func(value uint8) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_uint8), NotNullable: true},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_U8Val{U8Val: uint32(value)},
-			}},
-		}
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_uint8), NotNullable: true},
+			&plan.Literal{Value: &plan.Literal_U8Val{U8Val: uint32(value)}},
+		)
 	}
 	bindFunction := func(name string, args ...*plan.Expr) *plan.Expr {
 		argTypes := make([]types.Type, len(args))
@@ -952,13 +891,11 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 		fn, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
 		require.NoError(t, err)
 		retType := fn.GetReturnType()
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(retType.Oid), Width: retType.Width, Scale: retType.Scale},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: name},
-				Args: args,
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(retType.Oid), Width: retType.Width, Scale: retType.Scale},
+			&plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: name},
+			args...,
+		)
 	}
 	invalidCast := func() *plan.Expr {
 		target := &plan.Expr{
@@ -1022,10 +959,7 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 	})
 
 	t.Run("coalesce evaluates remaining argument", func(t *testing.T) {
-		nullInt64 := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-		}
+		nullInt64 := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Isnull: true})
 		expr := bindFunction("coalesce", nullInt64, invalidCast())
 		executor, err := NewExpressionExecutor(proc, expr)
 		require.NoError(t, err)
@@ -1051,10 +985,7 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 	})
 
 	column := func(pos int32, typ types.Type) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos}},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}, 0, pos, "")
 	}
 	castTo := func(source *plan.Expr, typ types.Type) *plan.Expr {
 		target := &plan.Expr{
@@ -1780,17 +1711,13 @@ func BenchmarkConstantFlowControlExpression(b *testing.B) {
 		types.T_int64.ToType(),
 	})
 	require.NoError(b, err)
-	expr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "if"},
-			Args: []*plan.Expr{
-				makePlan2BoolConstExprWithType(true),
-				makePlan2Int64ConstExprWithType(7),
-				makePlan2Int64ConstExprWithType(9),
-			},
-		}},
-	}
+	expr := plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_int64)},
+		&plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "if"},
+		makePlan2BoolConstExprWithType(true),
+		makePlan2Int64ConstExprWithType(7),
+		makePlan2Int64ConstExprWithType(9),
+	)
 	executor, err := NewExpressionExecutor(proc, expr)
 	require.NoError(b, err)
 	defer executor.Free()
@@ -1816,21 +1743,15 @@ func TestExpressionReset(t *testing.T) {
 	{
 		col1 := makePlan2BoolConstExprWithType(true)
 		col2 := makePlan2BoolConstExprWithType(true)
-		fExpr := &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: true,
+		fExpr := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool), NotNullable: true},
+			&plan.ObjectRef{
+				ObjName: function.AndFunctionName,
+				Obj:     function.AndFunctionEncodedID,
 			},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: function.AndFunctionName,
-						Obj:     function.AndFunctionEncodedID,
-					},
-					Args: []*plan.Expr{col1, col2},
-				},
-			},
-		}
+			col1,
+			col2,
+		)
 
 		originNb := proc.Mp().CurrNB()
 
@@ -1934,22 +1855,18 @@ func TestVolatileStringAssignmentCastReset(t *testing.T) {
 			sourceType := types.T_text.ToType()
 			fn, err := function.GetFunctionByName(proc.Ctx, "cast_assign", []types.Type{sourceType, target.typ})
 			require.NoError(t, err)
-			expr := &plan.Expr{
-				Typ: plan.Type{Id: int32(target.typ.Oid), Width: target.typ.Width, Scale: target.typ.Scale},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_assign"},
-					Args: []*plan.Expr{
-						{
-							Typ:  plan.Type{Id: int32(sourceType.Oid), Width: sourceType.Width, Scale: sourceType.Scale},
-							Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
-						},
-						{
-							Typ:  plan.Type{Id: int32(target.typ.Oid), Width: target.typ.Width, Scale: target.typ.Scale},
-							Expr: &plan.Expr_T{T: &plan.TargetType{}},
-						},
-					},
-				}},
-			}
+			expr := plan.NewFuncExpr(
+				plan.Type{Id: int32(target.typ.Oid), Width: target.typ.Width, Scale: target.typ.Scale},
+				&plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_assign"},
+				&plan.Expr{
+					Typ:  plan.Type{Id: int32(sourceType.Oid), Width: sourceType.Width, Scale: sourceType.Scale},
+					Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
+				},
+				&plan.Expr{
+					Typ:  plan.Type{Id: int32(target.typ.Oid), Width: target.typ.Width, Scale: target.typ.Scale},
+					Expr: &plan.Expr_T{T: &plan.TargetType{}},
+				},
+			)
 			executor, err := NewExpressionExecutor(proc, expr)
 			require.NoError(t, err)
 			defer executor.Free()
@@ -2117,32 +2034,23 @@ func TestJsonOrderingWithTextPrepareParamExact(t *testing.T) {
 			textType := types.T_text.ToType()
 			normalizeFn, err := function.GetFunctionByName(proc.Ctx, function.JsonOrderingParamFunctionName, []types.Type{textType})
 			require.NoError(t, err)
-			paramExpr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_json)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: function.JsonOrderingParamFunctionName, Obj: normalizeFn.GetEncodedOverloadID()},
-					Args: []*plan.Expr{
-						{Typ: plan.Type{Id: int32(types.T_text)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}},
-					},
-				}},
-			}
-			jsonExpr := &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_json)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-			}
+			paramExpr := plan.NewFuncExpr(
+				plan.Type{Id: int32(types.T_json)},
+				&plan.ObjectRef{ObjName: function.JsonOrderingParamFunctionName, Obj: normalizeFn.GetEncodedOverloadID()},
+				&plan.Expr{Typ: plan.Type{Id: int32(types.T_text)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}},
+			)
+			jsonExpr := plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 0, "")
 			args := []*plan.Expr{jsonExpr, paramExpr}
 			if !test.jsonOnLeft {
 				args[0], args[1] = args[1], args[0]
 			}
 			compareFn, err := function.GetFunctionByName(proc.Ctx, test.op, []types.Type{jsonType, jsonType})
 			require.NoError(t, err)
-			expr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_bool)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: test.op, Obj: compareFn.GetEncodedOverloadID()},
-					Args: args,
-				}},
-			}
+			expr := plan.NewFuncExpr(
+				plan.Type{Id: int32(types.T_bool)},
+				&plan.ObjectRef{ObjName: test.op, Obj: compareFn.GetEncodedOverloadID()},
+				args...,
+			)
 
 			json, err := types.ParseStringToByteJson(test.jsonValue)
 			require.NoError(t, err)
@@ -2223,19 +2131,10 @@ func makePlan2BoolConstExpr(b bool) *plan.Expr_Lit {
 }
 
 func makePlan2TimestampConstExprWithType(v int64, scale int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Isnull: false,
-			Value: &plan.Literal_Timestampval{
-				Timestampval: v,
-			},
-		}},
-		Typ: plan.Type{
-			Id:          int32(types.T_timestamp),
-			Scale:       scale,
-			NotNullable: true,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_timestamp), Scale: scale, NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Timestampval{Timestampval: v}},
+	)
 }
 
 // TestTimestampLiteral_ScaleValidation tests scale validation for TIMESTAMP literals
@@ -2463,13 +2362,10 @@ func TestIntegerAssignment15345SelectedRows(t *testing.T) {
 	fn, err := function.GetFunctionByName(proc.Ctx, "cast_ignore", []types.Type{source, target})
 	require.NoError(t, err)
 	targetType := plan.Type{Id: int32(target.Oid)}
-	expr := &plan.Expr{Typ: targetType, Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_ignore"},
-		Args: []*plan.Expr{
-			{Typ: plan.Type{Id: int32(source.Oid)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
-			{Typ: targetType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-		},
-	}}}
+	expr := plan.NewFuncExpr(targetType, &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_ignore"},
+		&plan.Expr{Typ: plan.Type{Id: int32(source.Oid)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+		&plan.Expr{Typ: targetType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+	)
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vector.NewVec(source)
 	defer bat.Clean(proc.Mp())
@@ -2520,13 +2416,11 @@ func TestLogicalShortCircuitFallibleOperands(t *testing.T) {
 		fn, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
 		require.NoError(t, err)
 		ret := fn.GetReturnType()
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(ret.Oid), Width: ret.Width, Scale: ret.Scale},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()},
-				Args: args,
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(ret.Oid), Width: ret.Width, Scale: ret.Scale},
+			&plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()},
+			args...,
+		)
 	}
 
 	makeExplicitCast := func(colPos int32, target types.T) *plan.Expr {

@@ -1336,15 +1336,7 @@ func (b *baseBinder) bindPreparedRowsFrameBound(expr tree.Expr) (*plan.Expr, err
 }
 
 func buildWindowColRefExpr(ctx *BindContext, typ plan.Type, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: ctx.windowTag,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(typ, ctx.windowTag, colPos)
 }
 
 func makeWindowFrameConstValue(
@@ -1380,10 +1372,7 @@ func makeWindowFrameConstValue(
 	}
 	c := rule.GetConstantValue(vec, false, 0)
 
-	return &plan.Expr{
-		Typ:  *typ,
-		Expr: &plan.Expr_Lit{Lit: c},
-	}, nil
+	return plan.NewLiteralExpr(*typ, c), nil
 }
 
 func resetWindowIntervalExpr(bindCtx context.Context, proc *process.Process, e *Expr) (*Expr, error) {
