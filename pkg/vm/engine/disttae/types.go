@@ -370,15 +370,7 @@ type Engine struct {
 	//for message on multiCN, use uuid to get the messageBoard
 	messageCenter *message.MessageCenter
 
-	timeFixed bool
-	// sysTablesCreatedTime stores the created_time vectors for system tables.
-	// Index mapping:
-	//   0 - mo_catalog (database)
-	//   1 - mo_database (table in mo_tables)
-	//   2 - mo_tables (table in mo_tables)
-	//   3 - mo_columns (table in mo_tables)
-	//   4 - __mo_index_unique_mo_tables_logical_id (index table in mo_tables)
-	sysTablesCreatedTime []*vector.Vector
+	catalogBootstrapChecked bool
 
 	dynamicCtx
 	// for test only.
