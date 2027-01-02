@@ -77,10 +77,6 @@ pkg/objectio/exact_scan_filter.go	NewExactScanFilter	decimal	1	T_decimal128,T_de
 pkg/objectio/exact_scan_filter.go	NewExactScanFilter	temporal	1	T_datetime,T_time,T_timestamp,T_year
 pkg/objectio/mergeutil/types.go	MergeSortBatches	float chain	1	T_bf16,T_float16,T_float4,T_float8
 pkg/objectio/types.go	NewReadFilterSearch	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
-pkg/objectio/utils.go	NewVector	decimal	1	T_decimal256
-pkg/objectio/utils.go	NewVector	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/objectio/utils.go	NewVector	temporal	1	T_year
-pkg/objectio/utils.go	NewVector	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/objectio/vector_topn.go	newVectorTopAccumulator	vector	1	T_array_float4,T_array_float8
 pkg/partitionprune/filter.go	getConstantFromBytes	decimal	2	T_decimal256
 pkg/partitionprune/filter.go	getConstantFromBytes	float	2	T_bf16,T_float16,T_float4,T_float8
@@ -558,10 +554,6 @@ pkg/sql/util/index_util.go	compactSingleIndexCol	float	1	T_bf16,T_float16,T_floa
 pkg/sql/util/index_util.go	compactSingleIndexCol	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/sql/util/index_util.go	serialWithCompacted	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/util/index_util.go	serialWithCompacted	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
-pkg/testutil/util_new.go	NewVectorWithNulls	decimal	1	T_decimal256
-pkg/testutil/util_new.go	NewVectorWithNulls	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/testutil/util_new.go	NewVectorWithNulls	temporal	1	T_year
-pkg/testutil/util_new.go	NewVectorWithNulls	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/tools/checkpointtool/table_dump.go	sqlTypeFromMOType	temporal	1	T_date,T_year
 pkg/tools/objecttool/interactive/state.go	CurrentRows	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/tools/objecttool/interactive/state.go	formatRows	float	1	T_bf16,T_float16,T_float4,T_float8

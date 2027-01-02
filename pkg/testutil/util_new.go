@@ -29,7 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
-	"github.com/matrixorigin/matrixone/pkg/internal/vecfixture"
+
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -258,7 +258,7 @@ func NewETLFS() fileservice.FileService {
 }
 
 func NewBatch(ts []types.Type, random bool, n int, m *mpool.MPool) *batch.Batch {
-	return vecfixture.Batch(ts, random, n, m, NewVector)
+	return batch.NewTestBatch(ts, random, n, m, NewVector)
 }
 
 func NewBatchWithNulls(ts []types.Type, random bool, n int, m *mpool.MPool) *batch.Batch {
@@ -285,101 +285,101 @@ func NewVector(n int, typ types.Type, m *mpool.MPool, random bool, Values interf
 }
 
 func NewVectorWithNulls(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, values any) *vector.Vector {
-	return vecfixture.New(n, typ, m, random, nulls, values)
+	return vector.NewTestVector(n, typ, m, random, nulls, values)
 }
 
 func NewTsVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.TS) *vector.Vector {
-	return vecfixture.TS(n, typ, m, false, nulls, vs)
+	return vector.NewTestTSVector(n, typ, m, false, nulls, vs)
 }
 
 func NewRowidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Rowid) *vector.Vector {
-	return vecfixture.Rowid(n, typ, m, false, nulls, vs)
+	return vector.NewTestRowidVector(n, typ, m, false, nulls, vs)
 }
 
 func NewBlockidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Blockid) *vector.Vector {
-	return vecfixture.Blockid(n, typ, m, false, nulls, vs)
+	return vector.NewTestBlockidVector(n, typ, m, false, nulls, vs)
 }
 
 func NewJsonVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []string) *vector.Vector {
-	return vecfixture.JSON(n, typ, m, false, nulls, vs)
+	return vector.NewTestJSONVector(n, typ, m, false, nulls, vs)
 }
 
 func NewBoolVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []bool) *vector.Vector {
-	return vecfixture.Bool(n, typ, m, false, nulls, vs)
+	return vector.NewTestBoolVector(n, typ, m, false, nulls, vs)
 }
 
 func NewInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int8) *vector.Vector {
-	return vecfixture.Integer[int8](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[int8](n, typ, m, random, nulls, vs)
 }
 
 func NewInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int16) *vector.Vector {
-	return vecfixture.Integer[int16](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[int16](n, typ, m, random, nulls, vs)
 }
 
 func NewInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int32) *vector.Vector {
-	return vecfixture.Integer[int32](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[int32](n, typ, m, random, nulls, vs)
 }
 
 func NewInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int64) *vector.Vector {
-	return vecfixture.Integer[int64](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[int64](n, typ, m, random, nulls, vs)
 }
 
 func NewUInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint8) *vector.Vector {
-	return vecfixture.Integer[uint8](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[uint8](n, typ, m, random, nulls, vs)
 }
 
 func NewUInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint16) *vector.Vector {
-	return vecfixture.Integer[uint16](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[uint16](n, typ, m, random, nulls, vs)
 }
 
 func NewUInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint32) *vector.Vector {
-	return vecfixture.Integer[uint32](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[uint32](n, typ, m, random, nulls, vs)
 }
 
 func NewUInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint64) *vector.Vector {
-	return vecfixture.Integer[uint64](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[uint64](n, typ, m, random, nulls, vs)
 }
 
 func NewFloat32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float32) *vector.Vector {
-	return vecfixture.Float32(n, typ, m, random, nulls, vs)
+	return vector.NewTestFloat32Vector(n, typ, m, random, nulls, vs)
 }
 
 func NewFloat64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float64) *vector.Vector {
-	return vecfixture.Float64(n, typ, m, random, nulls, vs)
+	return vector.NewTestFloat64Vector(n, typ, m, random, nulls, vs)
 }
 
 func NewDecimal64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Decimal64) *vector.Vector {
-	return vecfixture.Integer[types.Decimal64](n, typ, m, random, nulls, vs)
+	return vector.NewTestIntegerVector[types.Decimal64](n, typ, m, random, nulls, vs)
 }
 
 func NewDecimal128Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Decimal128) *vector.Vector {
-	return vecfixture.Decimal128(n, typ, m, random, nulls, vs)
+	return vector.NewTestDecimal128Vector(n, typ, m, random, nulls, vs)
 }
 
 func NewDateVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	return vecfixture.Date(n, typ, m, random, nulls, vs)
+	return vector.NewTestDateVector(n, typ, m, random, nulls, vs)
 }
 
 func NewTimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	return vecfixture.Time(n, typ, m, random, nulls, vs)
+	return vector.NewTestTimeVector(n, typ, m, random, nulls, vs)
 }
 
 func NewDatetimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	return vecfixture.Datetime(n, typ, m, random, nulls, vs)
+	return vector.NewTestDatetimeVector(n, typ, m, random, nulls, vs)
 }
 
 func NewTimestampVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	return vecfixture.Timestamp(n, typ, m, random, nulls, vs)
+	return vector.NewTestTimestampVector(n, typ, m, random, nulls, vs)
 }
 
 func NewStringVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	return vecfixture.String(n, typ, m, random, nulls, vs)
+	return vector.NewTestStringVector(n, typ, m, random, nulls, vs)
 }
 
 func NewUUIDVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Uuid) *vector.Vector {
-	return vecfixture.UUID(n, typ, m, random, nulls, vs)
+	return vector.NewTestUUIDVector(n, typ, m, random, nulls, vs)
 }
 
 func NewArrayVector[T types.RealNumbers](n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs [][]T) *vector.Vector {
-	return vecfixture.Array(n, typ, m, random, nulls, vs)
+	return vector.NewTestArrayVector(n, typ, m, random, nulls, vs)
 }
