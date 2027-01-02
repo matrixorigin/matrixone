@@ -21,16 +21,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/stretchr/testify/require"
@@ -569,4 +573,36 @@ func TestGetOrCreateSnapPartRejectsMissingCheckpointPrefix(t *testing.T) {
 	_, err := tbl.eng.(*Engine).getOrCreateSnapPartBy(context.Background(), tbl, ts)
 	require.ErrorContains(t, err, "No available checkpoints for snapshot read")
 	require.Equal(t, 1, calls, "a successful malformed response is not temporary lag")
+}
+
+func TestCatalogBootstrapReleasesTuples(t *testing.T) {
+	sid := t.Name()
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime(sid, rt)
+	t.Cleanup(func() { runtime.CompareAndDeleteServiceBasedRuntime(sid, rt) })
+	catalog.SetupDefines(sid)
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	packer := types.NewPacker()
+	t.Cleanup(packer.Close)
+	e := &Engine{service: sid, mp: mp, packerPool: fileservice.NewPool(1, func() *types.Packer { return packer }, (*types.Packer).Reset, nil)}
+	t.Cleanup(func() { e.catalog.Load().CloseSchemaCache() })
+	require.NoError(t, e.init(t.Context()))
+	tables := e.partitions[[2]uint64{catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID}].Snapshot()
+	// Rebuild the catalog before reading the previous generation.
+	require.NoError(t, e.init(t.Context()))
+	require.Zero(t, mp.CurrNB())
+	rows := tables.NewRowsIter(types.MaxTs(), nil, false)
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		entry := rows.Entry()
+		names = append(names, entry.Batch.Vecs[cache.MO_OFF+catalog.MO_TABLES_REL_NAME_IDX].GetStringAt(int(entry.Offset)))
+	}
+	require.ElementsMatch(t, []string{catalog.MO_DATABASE, catalog.MO_TABLES, catalog.MO_COLUMNS, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME}, names)
+	for _, name := range names {
+		table := e.catalog.Load().GetTableByName(0, catalog.MO_CATALOG_ID, name)
+		require.NotNil(t, table)
+		require.Equal(t, name, table.Name)
+	}
 }

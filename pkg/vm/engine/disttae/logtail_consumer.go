@@ -1213,7 +1213,7 @@ func (c *PushClient) replayCatalogCache(ctx context.Context, e *Engine) (err err
 		return moerr.NewInternalError(ctx, "FIND_TABLE replay catalog cache error injected")
 	}
 	ts := c.receivedLogTailTime.getTimestamp()
-	if err = e.adjustSysTablesCreatedTime(ctx, ts); err != nil {
+	if err = e.checkCatalogBootstrap(ctx, ts); err != nil {
 		return err
 	}
 	ccache := e.catalog.Load()

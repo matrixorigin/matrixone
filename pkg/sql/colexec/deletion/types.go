@@ -396,83 +396,82 @@ func (ctr *container) freeBlockBitmaps() {
 	}
 }
 
-// Collect relevant information about intermediate batche
-func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batch.Batch, rowIdIdx int, pIdx int, pkIdx int) error {
-	vs := vector.MustFixedColWithTypeCheck[types.Rowid](destBatch.GetVector(int32(rowIdIdx)))
-	var bitmap *nulls.Nulls
-	tableId := uint64(0)
-	txnID := []byte(nil)
+// collectBatchInfo groups unique row IDs and their keys for remote deletion.
+func collectBatchInfo(proc *process.Process, deletion *Deletion, src *batch.Batch, rowIdIdx, pIdx, pkIdx int) error {
+	ctr := &deletion.ctr
+	mp := proc.Mp()
+	ids := src.Vecs[rowIdIdx]
+	keys := src.Vecs[pkIdx]
+	blocks := ctr.partitionId_blockId_rowIdBatch[pIdx]
+	var tableID uint64
+	var txnID []byte
 	if deletion.DeleteCtx != nil && deletion.DeleteCtx.Ref != nil {
-		tableId = uint64(deletion.DeleteCtx.Ref.Obj)
+		tableID = uint64(deletion.DeleteCtx.Ref.Obj)
 	}
 	if txnOp := proc.GetTxnOperator(); txnOp != nil {
 		txnID = txnOp.Txn().ID
 	}
-	for i, rowId := range vs {
-		blkid := rowId.CloneBlockID()
-		segid := rowId.CloneSegmentID()
-		blkOffset := rowId.GetBlockOffset()
-		rowOffset := rowId.GetRowOffset()
-		if blkOffset%uint16(deletion.Nbucket) != uint16(deletion.IBucket) {
+	for i, id := range vector.MustFixedColWithTypeCheck[types.Rowid](ids) {
+		if ids.IsNull(uint64(i)) || uint32(id.GetBlockOffset())%deletion.Nbucket != deletion.IBucket {
 			continue
 		}
-		if deletion.ctr.blockId_bitmap[blkid] == nil {
-			bm, err := nulls.NewWithSize(int(options.DefaultBlockMaxRows), proc.Mp())
+		block := id.CloneBlockID()
+		offset := uint64(id.GetRowOffset())
+		seen := ctr.blockId_bitmap[block]
+		if seen == nil {
+			var err error
+			seen, err = nulls.NewWithSize(int(options.DefaultBlockMaxRows), mp)
 			if err != nil {
 				return err
 			}
-			deletion.ctr.blockId_bitmap[blkid] = bm
+			ctr.blockId_bitmap[block] = seen
 		}
-		bitmap = deletion.ctr.blockId_bitmap[blkid]
-		if bitmap.Contains(uint64(rowOffset)) {
+		if seen.Contains(offset) {
 			continue
-		} else {
-			bitmap.Add(uint64(rowOffset))
 		}
-
-		deletion.ctr.deleted_length += 1
-
-		if colexec.IsDeletionOnTxnUnCommit(deletion.SegmentMap, &segid, tableId, txnID) {
-			deletion.ctr.blockId_type[blkid] = DeletionOnTxnUnCommit
-		} else {
-			deletion.ctr.blockId_type[blkid] = DeletionOnCommitted
-		}
-
-		if _, ok := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx]; !ok {
-			blockIdRowIdBatchMap := make(map[types.Blockid]*batch.Batch)
-			var tmpBat *batch.Batch
-			tmpBat = deletion.ctr.pool.get()
-			if tmpBat == nil {
-				tmpBat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType(), proc.Mp())
+		dst := blocks[block]
+		if dst == nil {
+			if blocks == nil {
+				blocks = make(map[types.Blockid]*batch.Batch)
+				ctr.partitionId_blockId_rowIdBatch[pIdx] = blocks
 			}
-			blockIdRowIdBatchMap[blkid] = tmpBat
-			deletion.ctr.partitionId_blockId_rowIdBatch[pIdx] = blockIdRowIdBatchMap
-		} else {
-			blockIdRowIdBatchMap := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx]
-			if _, ok := blockIdRowIdBatchMap[blkid]; !ok {
-				var bat *batch.Batch
-				bat = deletion.ctr.pool.get()
-				if bat == nil {
-					bat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType(), proc.Mp())
-				}
-				blockIdRowIdBatchMap[blkid] = bat
+			dst = ctr.pool.get()
+			if dst == nil {
+				dst = makeDelBatch(*keys.GetType(), mp)
 			}
+			blocks[block] = dst
+			segment := id.CloneSegmentID()
+			kind := int8(DeletionOnCommitted)
+			if colexec.IsDeletionOnTxnUnCommit(deletion.SegmentMap, &segment, tableID, txnID) {
+				kind = DeletionOnTxnUnCommit
+			}
+			ctr.blockId_type[block] = kind
 		}
-		rbat := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx][blkid]
-		vector.AppendFixed(rbat.GetVector(0), rowId, false, proc.GetMPool())
-		// Typed copy of the key; rbat's key column has the key's type (makeDelBatch).
-		if err := rbat.GetVector(1).UnionOne(destBatch.GetVector(int32(pkIdx)), int64(i), proc.GetMPool()); err != nil {
+		// Publish only complete row/key pairs. The size delta matches the bytes
+		// subtracted by flush without rescanning previously buffered blocks.
+		before := dst.Size()
+		if err := appendDeleteRow(dst, id, keys, int64(i), mp); err != nil {
 			return err
 		}
-
+		seen.Add(offset)
+		ctr.deleted_length++
+		ctr.batch_size += uint32(dst.Size() - before)
 	}
-	var batchSize int
-	for _, bat := range deletion.ctr.partitionId_blockId_rowIdBatch[pIdx] {
-		batchSize += bat.Size()
-		bat.SetRowCount(bat.Vecs[0].Length())
-	}
+	return nil
+}
 
-	deletion.ctr.batch_size = uint32(batchSize)
+func appendDeleteRow(dst *batch.Batch, id types.Rowid, keys *vector.Vector, row int64, mp *mpool.MPool) error {
+	ids, pk := dst.Vecs[0], dst.Vecs[1]
+	prevID := ids.MakeAppendCheckpoint()
+	if err := vector.AppendFixed(ids, id, false, mp); err != nil {
+		return vector.JoinAppendRollbackError(err, ids.RollbackAppend(prevID, 1))
+	}
+	prevKey := pk.MakeAppendCheckpoint()
+	if err := pk.UnionOne(keys, row, mp); err != nil {
+		err = vector.JoinAppendRollbackError(err, ids.RollbackAppend(prevID, 1))
+		return vector.JoinAppendRollbackError(err, pk.RollbackAppend(prevKey, 1))
+	}
+	dst.SetRowCount(ids.Length())
 	return nil
 }
 
