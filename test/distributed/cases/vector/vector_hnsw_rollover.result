@@ -1,0 +1,38 @@
+drop database if exists hnsw_rollover;
+create database hnsw_rollover;
+use hnsw_rollover;
+set experimental_hnsw_index = 1;
+set hnsw_threads_build = 8;
+set hnsw_max_index_capacity = 16;
+create table t(id bigint primary key, v vecf32(4));
+insert into t select result, cast(concat('[', result, ',1,2,3]') as vecf32(4)) from generate_series(1, 67, 1) g;
+create index idx using hnsw on t(v) m 16 ef_construction 200 ef_search 100 op_type 'vector_l2_ops';
+explain select id from t order by l2_distance(v,'[16.25,1,2,3]') limit 3;
+-- @regex("Vector Index Scan on idx", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_rollover.t  𝄀
+                    Runtime Filter Probe: t.id  𝄀
+              ->  Vector Index Scan on idx [l2_distance]  𝄀
+                    Vector Index: idx, Metric: l2_distance, Candidate Limit: 3
+select id from t order by l2_distance(v,'[16.25,1,2,3]') limit 3;
+➤ id[-5,64,0]  𝄀
+16  𝄀
+17  𝄀
+15
+select id from t order by l2_distance(v,'[67,1,2,3]') limit 3;
+➤ id[-5,64,0]  𝄀
+67  𝄀
+66  𝄀
+65
+set hnsw_max_index_capacity = default;
+set hnsw_threads_build = default;
+set experimental_hnsw_index = default;
+drop database hnsw_rollover;
