@@ -466,8 +466,7 @@ func TestRunLockstepBarrierRoundsCancellation(t *testing.T) {
 
 func TestTemporaryTableTruncate(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-		defer cancel()
+		const timeout = 3 * time.Minute
 
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -485,6 +484,8 @@ func TestTemporaryTableTruncate(t *testing.T) {
 
 		runCase := func(name, dbName string, body func(e *tempTruncateSubtestEnv)) {
 			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
 				conn, err := db.Conn(ctx)
 				require.NoError(t, err)
 				env := &tempTruncateSubtestEnv{
@@ -536,7 +537,7 @@ func TestTemporaryTableTruncate(t *testing.T) {
 		})
 
 		runCase("direct_truncate_repeated_autoinc_indexes_and_shadow_isolation", "temp_trunc_direct", func(e *tempTruncateSubtestEnv) {
-			sess2, err := db.Conn(ctx)
+			sess2, err := db.Conn(e.ctx)
 			require.NoError(e.t, err)
 			defer func() { require.NoError(e.t, sess2.Close()) }()
 
@@ -604,7 +605,7 @@ func TestTemporaryTableTruncate(t *testing.T) {
 		})
 
 		runCase("stored_procedure_truncate_preserves_client_owner_gc_and_rollback", "temp_trunc_proc", func(e *tempTruncateSubtestEnv) {
-			sess2, err := db.Conn(ctx)
+			sess2, err := db.Conn(e.ctx)
 			require.NoError(e.t, err)
 			defer func() { require.NoError(e.t, sess2.Close()) }()
 			e.exec(sess2, "USE `"+e.dbName+"`")
@@ -673,7 +674,7 @@ func TestTemporaryTableTruncate(t *testing.T) {
 		})
 
 		runCase("concurrent_two_sessions_same_temp_name_truncate", "temp_trunc_two_sess", func(e *tempTruncateSubtestEnv) {
-			sess2, err := db.Conn(ctx)
+			sess2, err := db.Conn(e.ctx)
 			require.NoError(e.t, err)
 			defer func() { require.NoError(e.t, sess2.Close()) }()
 
@@ -773,7 +774,7 @@ func TestTemporaryTableTruncate(t *testing.T) {
 		})
 
 		runCase("prepare_execute_across_permanent_temp_drop_transitions", "temp_trunc_prepare", func(e *tempTruncateSubtestEnv) {
-			sess2, err := db.Conn(ctx)
+			sess2, err := db.Conn(e.ctx)
 			require.NoError(e.t, err)
 			defer func() { require.NoError(e.t, sess2.Close()) }()
 			e.exec(sess2, "USE `"+e.dbName+"`")
@@ -880,7 +881,7 @@ func TestTemporaryTableTruncate(t *testing.T) {
 		})
 
 		runCase("special_names_show_tables_and_disconnect_cleanup", "temp_trunc_cleanup", func(e *tempTruncateSubtestEnv) {
-			ephemeralConn, err := db.Conn(ctx)
+			ephemeralConn, err := db.Conn(e.ctx)
 			require.NoError(e.t, err)
 			e.exec(ephemeralConn, "USE `"+e.dbName+"`")
 
@@ -925,7 +926,7 @@ func TestTemporaryTableTruncate(t *testing.T) {
 			}
 			exportDir := t.TempDir()
 			defer func() {
-				cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				cleanupCtx, stop := context.WithTimeout(t.Context(), 30*time.Second)
 				defer stop()
 				for _, dbName := range replayDBs {
 					_, _ = db.ExecContext(cleanupCtx, "DROP DATABASE IF EXISTS `"+dbName+"`")
@@ -934,6 +935,8 @@ func TestTemporaryTableTruncate(t *testing.T) {
 
 			for round := 1; round <= 2; round++ {
 				t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), timeout)
+					defer cancel()
 					re := &tempTruncateSubtestEnv{t: t, ctx: ctx, db: db, sqlExec: sqlExec, sessionMgr: sessionMgr}
 
 					// Replay 1: temporary_table_truncate_shadow.sql (exact statements + wire types).
