@@ -353,13 +353,35 @@ test('inactive and release runs never look up the approval workflow', async () =
   }
 });
 
+test('retry an incomplete active listing without using its partial candidates', async () => {
+  const h = harness();
+  const actions = h.options.github.rest.actions;
+  const list = actions.listWorkflowRuns;
+  h.runs.set(101, older({ id: 101 }));
+  let reads = 0;
+  actions.listWorkflowRuns = args => {
+    if (args.status === 'queued' && ++reads === 1) {
+      return { data: { total_count: 2, workflow_runs: [older({ id: 101 })] } };
+    }
+    return list(args);
+  };
+  await h.run();
+  assert.equal(reads, 2);
+  assert.deepEqual(h.calls, [['cancel', 100, 5000], ['force', 100, 125000]]);
+});
+
 test('incomplete approval discovery cannot authorize cancellation', async () => {
   const h = mainUpdate();
   const actions = h.options.github.rest.actions;
   const list = actions.listWorkflowRuns;
-  actions.listWorkflowRuns = args => args.workflow_id === 44
-    ? { data: { total_count: 1, workflow_runs: [] } } : list(args);
+  let reads = 0;
+  actions.listWorkflowRuns = args => {
+    if (args.workflow_id !== 44) return list(args);
+    reads++;
+    return { data: { total_count: 1, workflow_runs: [] } };
+  };
   await assert.rejects(h.run(), /Incomplete active run history/);
+  assert.equal(reads, 3);
   assert.deepEqual(h.calls, []);
 });
 
