@@ -809,6 +809,7 @@ func TestRandomBytesExpressionIsEvaluatedPerRow(t *testing.T) {
 
 func TestGeoHashKeepsNullableRowsAligned(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	point, prec := types.T_geometry.ToType(), types.T_int64.ToType()
 	fn, err := function.GetFunctionByName(proc.Ctx, "st_geohash", []types.Type{point, prec})

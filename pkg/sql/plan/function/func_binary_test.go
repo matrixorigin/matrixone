@@ -2585,6 +2585,7 @@ func TestMBRPredicates(t *testing.T) {
 
 func TestGeoHashBatchPositions(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	const point = "POINT(-5.603 42.605)"
 	requireFunction(t, proc, StGeoHashFromPoint,
@@ -2631,6 +2632,7 @@ func TestGeoHashBatchPositions(t *testing.T) {
 
 func TestScalarTemplateSelection(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true, false}}
 	for _, tc := range []struct {
@@ -2662,6 +2664,7 @@ func TestScalarTemplateSelection(t *testing.T) {
 
 func TestGeoHashFunctions(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 
 	// ST_GeoHash(point, len) and ST_GeoHash(lon, lat, len) -> "ezs42".
