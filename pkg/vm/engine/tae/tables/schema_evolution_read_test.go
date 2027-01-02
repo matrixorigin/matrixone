@@ -53,10 +53,16 @@ func evolutionSchemas(t *testing.T) (*catalog.Schema, *catalog.Schema) {
 	return old, current
 }
 
+func closeOraclePool(t *testing.T, mp *mpool.MPool) {
+	t.Helper()
+	defer mpool.DeleteMPool(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
 func TestSchemaEvolutionMemoryNodeOracle(t *testing.T) {
 	old, current := evolutionSchemas(t)
 	mp := mpool.MustNewZero()
-	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
+	defer closeOraclePool(t, mp)
 	rt := dbutils.NewRuntime(dbutils.WithRuntimeTransientPool(vector.NewVectorPool("oracle", 0, vector.WithMPool(mp))))
 	makeInput := func(t *testing.T, id int64, isNull bool, schema *catalog.Schema) *batch.BatchWithDeletes {
 		bat := batch.NewBatchWithDeletesTypes(schema.AllTypes(), mp)
@@ -537,7 +543,7 @@ func persistedOracleNode(t *testing.T, schema *catalog.Schema, tableID uint64) (
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(ctx) })
 	mp := mpool.MustNewZero()
-	t.Cleanup(func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) })
+	t.Cleanup(func() { closeOraclePool(t, mp) })
 	rt := dbutils.NewRuntime(dbutils.WithRuntimeObjectFS(fs), dbutils.WithRuntimeTransientPool(
 		vector.NewVectorPool("oracle", 0, vector.WithMPool(mp))))
 	cat := catalog.MockCatalog(nil)
