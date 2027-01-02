@@ -43,6 +43,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -141,6 +142,61 @@ func TestNormalizeL2Array(t *testing.T) {
 			{0.18257418, 0.36514837, 0.5477226, 0.73029673},
 		}),
 		inputColumn(types.T_array_uint8, [][]uint8{{0, 1, 2, 3}, {10, 20, 30, 40}}))
+}
+
+func TestNormalizeL2Selection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	typ := types.T_array_float32
+	input := inputColumn(typ, [][]float32{{3, 4}, {}, {0, 0}, {4, 3}})
+	want := wantColumn(typ, [][]float32{{0.6, 0.8}, {}, {0, 0}, {0.8, 0.6}}, 1)
+	mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true, true}}
+	fn := NormalizeL2Array[float32]
+	c := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, fn).WithSelectList(mask)
+	defer c.Free()
+	ok, info := c.Run()
+	require.True(t, ok, info)
+
+	require.NoError(t, c.result.PreExtendAndReset(4))
+	require.ErrorContains(t, fn(c.parameters, c.result, proc, 4, nil), "cannot normalize empty vector")
+}
+
+func TestNormalizeL2WriteFailure(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	const rows, dim = 600, 1024
+	for _, oid := range []types.T{
+		types.T_array_float32, types.T_array_float64, types.T_array_bf16,
+		types.T_array_float16, types.T_array_int8, types.T_array_uint8,
+	} {
+		t.Run(oid.String(), func(t *testing.T) {
+			typ := types.New(oid, dim, 0)
+			res, err := GetFunctionByName(proc.Ctx, "normalize_l2", []types.Type{typ})
+			require.NoError(t, err)
+			ov, err := GetFunctionById(proc.Ctx, res.GetEncodedOverloadID())
+			require.NoError(t, err)
+			fn, _, _, _ := ov.GetExecuteMethod()
+			want := typ
+			if oid == types.T_array_int8 || oid == types.T_array_uint8 {
+				want = types.New(types.T_array_float32, dim, 0)
+			}
+			require.Equal(t, want, res.GetReturnType())
+
+			v, err := vector.NewConstBytes(typ, make([]byte, dim*typ.GetArrayElementSize()), rows, proc.Mp())
+			require.NoError(t, err)
+			defer v.Free(proc.Mp())
+			mp, err := mpool.NewMPool(t.Name(), mpool.MB, mpool.NoFixed)
+			require.NoError(t, err)
+			defer mpool.DeleteMPool(mp)
+			out := vector.NewFunctionResultWrapper(res.GetReturnType(), mp)
+			defer out.Free()
+			require.NoError(t, out.PreExtendAndReset(rows))
+			err = fn([]*vector.Vector{v}, out, proc, rows, nil)
+			require.True(t, mpool.IsMPoolCapacityFailure(err), "got %v", err)
+		})
+	}
 }
 
 func TestSummationArray(t *testing.T) {
