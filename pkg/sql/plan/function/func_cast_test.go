@@ -1700,7 +1700,7 @@ func makeJSONEncodedFromText(t *testing.T, jsonTexts []string, nulls []bool) []s
 // rejected when cast to float(5,2) — but if the fixed-range check sees the
 // float32-quantized value (~999.9949951) it will truncate to 999.99 and let
 // it through. This guards the intentional re-parse-at-64 that
-// decimal128ToFloat / decimal256ToFloat do when bitSize==32.
+// decimalToFloat performs for FLOAT32.
 func TestDecimalToFloatRangeCheckUsesFullPrecision(t *testing.T) {
 	ctx := context.Background()
 	mp := mpool.MustNewZero()
@@ -1722,7 +1722,7 @@ func TestDecimalToFloatRangeCheckUsesFullPrecision(t *testing.T) {
 	defer f32Res.Free()
 	require.NoError(t, f32Res.PreExtendAndReset(1))
 	f32Res.GetResultVector().SetType(floatTyp)
-	err = decimal128ToFloat[float32](
+	err = decimalToFloat[float32](
 		ctx,
 		vector.GenerateFunctionFixedTypeParameter[types.Decimal128](d128Vec),
 		f32Res, 1, 32)
@@ -1732,170 +1732,133 @@ func TestDecimalToFloatRangeCheckUsesFullPrecision(t *testing.T) {
 
 }
 
-// TestDecimal256ToOthersRouting sanity-checks the cast-target matrix wired
-// through decimal256ToOthers by invoking each helper with a small input.
-// Having these helpers in place means CAST(decimal256_col AS VARCHAR) and
-// similar statements no longer hit "unsupported cast".
-func TestDecimal256ToOthersRouting(t *testing.T) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
-
-	d256Typ := types.T_decimal256.ToType()
-	d256, err := types.ParseDecimal256("42", 65, 0)
-	require.NoError(t, err)
-	srcVec := vector.NewVec(d256Typ)
-	defer srcVec.Free(mp)
-	require.NoError(t, vector.AppendFixedList(srcVec, []types.Decimal256{d256}, nil, mp))
-	src := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](srcVec)
-
-	// int64
-	intRes := vector.NewFunctionResultWrapper(types.T_int64.ToType(), mp).(*vector.FunctionResult[int64])
-	defer intRes.Free()
-	require.NoError(t, intRes.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToSigned[int64](ctx, src, intRes, 64, 1, nil))
-	require.Equal(t, int64(42), vector.MustFixedColNoTypeCheck[int64](intRes.GetResultVector())[0])
-
-	// uint32
-	uRes := vector.NewFunctionResultWrapper(types.T_uint32.ToType(), mp).(*vector.FunctionResult[uint32])
-	defer uRes.Free()
-	require.NoError(t, uRes.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToUnsigned[uint32](ctx, src, uRes, 32, 1, nil))
-	require.Equal(t, uint32(42), vector.MustFixedColNoTypeCheck[uint32](uRes.GetResultVector())[0])
-
-	// bit
-	bitRes := vector.NewFunctionResultWrapper(types.T_bit.ToType(), mp).(*vector.FunctionResult[uint64])
-	defer bitRes.Free()
-	require.NoError(t, bitRes.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToBit(ctx, src, bitRes, 64, 1, nil))
-	require.Equal(t, uint64(42), vector.MustFixedColNoTypeCheck[uint64](bitRes.GetResultVector())[0])
-
-	// decimal64
-	d64Res := vector.NewFunctionResultWrapper(types.T_decimal64.ToType(), mp).(*vector.FunctionResult[types.Decimal64])
-	defer d64Res.Free()
-	require.NoError(t, d64Res.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToDecimal64(src, d64Res, 1, nil))
-
-	// decimal128
-	d128Res := vector.NewFunctionResultWrapper(types.T_decimal128.ToType(), mp).(*vector.FunctionResult[types.Decimal128])
-	defer d128Res.Free()
-	require.NoError(t, d128Res.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToDecimal128(src, d128Res, 1, nil))
-
-	// decimal256 -> decimal256 narrow
-	d256bRes := vector.NewFunctionResultWrapper(types.T_decimal256.ToType(), mp).(*vector.FunctionResult[types.Decimal256])
-	defer d256bRes.Free()
-	require.NoError(t, d256bRes.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToDecimal256(src, d256bRes, 1, nil))
-
-	// varchar
-	vcTyp := types.T_varchar.ToType()
-	vcTyp.Width = 64
-	vcRes := vector.NewFunctionResultWrapper(vcTyp, mp).(*vector.FunctionResult[types.Varlena])
-	defer vcRes.Free()
-	require.NoError(t, vcRes.PreExtendAndReset(1))
-	require.NoError(t, decimal256ToStr(ctx, src, vcRes, 1, vcTyp))
-	strParam := vector.GenerateFunctionStrParameter(vcRes.GetResultVector())
-	got, null := strParam.GetStrValue(0)
-	require.False(t, null)
-	require.Equal(t, "42", string(got))
+func TestDecimalCastIntegerBoundaries(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	mp := proc.Mp()
+	for _, in := range []struct {
+		oid   types.T
+		width int32
+	}{{types.T_decimal64, 18}, {types.T_decimal128, 38}, {types.T_decimal256, 65}} {
+		t.Run(in.oid.String(), func(t *testing.T) {
+			proc.SetStmtProfile(&process.StmtProfile{})
+			source := func(literal string) *vector.Vector {
+				typ := types.New(in.oid, in.width, 2)
+				v := vector.NewVec(typ)
+				t.Cleanup(func() { v.Free(mp) })
+				switch in.oid {
+				case types.T_decimal64:
+					d, err := types.ParseDecimal64(literal, in.width, 2)
+					require.NoError(t, err)
+					require.NoError(t, vector.AppendFixedList(v, []types.Decimal64{d, 0}, []bool{false, true}, mp))
+				case types.T_decimal128:
+					d, err := types.ParseDecimal128(literal, in.width, 2)
+					require.NoError(t, err)
+					require.NoError(t, vector.AppendFixedList(v, []types.Decimal128{d, {}}, []bool{false, true}, mp))
+				case types.T_decimal256:
+					d, err := types.ParseDecimal256(literal, in.width, 2)
+					require.NoError(t, err)
+					require.NoError(t, vector.AppendFixedList(v, []types.Decimal256{d, {}}, []bool{false, true}, mp))
+				}
+				return v
+			}
+			cast := func(literal string, target types.Type, wantError string) *vector.Vector {
+				t.Helper()
+				dst := vector.NewVec(target)
+				defer dst.Free(mp)
+				r := vector.NewFunctionResultWrapper(target, mp)
+				t.Cleanup(r.Free)
+				require.NoError(t, r.PreExtendAndReset(2))
+				err := NewCast([]*vector.Vector{source(literal), dst}, r, proc, 2, nil)
+				if wantError != "" {
+					require.ErrorContains(t, err, wantError)
+					return nil
+				}
+				require.NoError(t, err)
+				out := r.GetResultVector()
+				require.Equal(t, 2, out.Length())
+				require.False(t, out.IsNull(0))
+				require.True(t, out.IsNull(1))
+				return out
+			}
+			require.Equal(t, int8(-128), vector.MustFixedColNoTypeCheck[int8](cast("-127.50", types.T_int8.ToType(), ""))[0])
+			cast("127.50", types.T_int8.ToType(), "128")
+			require.Equal(t, uint8(255), vector.MustFixedColNoTypeCheck[uint8](cast("255.99", types.T_uint8.ToType(), ""))[0])
+			cast("256.00", types.T_uint8.ToType(), "256")
+			cast("-0.01", types.T_uint64.ToType(), "-0")
+			bit := types.New(types.T_bit, 4, 0)
+			require.Equal(t, uint64(15), vector.MustFixedColNoTypeCheck[uint64](cast("15.99", bit, ""))[0])
+			cast("16.01", bit, "16")
+			cast("-0.01", bit, "-0")
+			cast("42.00", types.New(types.T_binary, 1, 0), "truncated for binary/varbinary")
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+			require.Equal(t, uint64(0), vector.GetAny(cast("-0.01", bit, ""), 0, false))
+			require.Equal(t, uint64(15), vector.GetAny(cast("16.01", bit, ""), 0, false))
+			proc.GetStmtProfile().SetStatementRuntimeProfile("", "", false)
+			if in.width > 18 {
+				require.Equal(t, int64(math.MinInt64), vector.MustFixedColNoTypeCheck[int64](cast("-9223372036854775808", types.T_int64.ToType(), ""))[0])
+				cast("9223372036854775807.50", types.T_int64.ToType(), "9223372036854775808")
+				require.Equal(t, uint64(math.MaxUint64), vector.MustFixedColNoTypeCheck[uint64](cast("18446744073709551615.99", types.T_uint64.ToType(), ""))[0])
+				cast("18446744073709551616", types.T_uint64.ToType(), "18446744073709551616")
+			}
+		})
+	}
 }
 
-// TestDecimal256ToOthersDispatcher drives every arm of decimal256ToOthers,
-// including the null/error branches inside each helper and the unsupported
-// target-type fallback. This is what lights up the routing table's
-// coverage the most — calling the helpers directly (as the routing test
-// above does) skips the dispatcher case rows.
-func TestDecimal256ToOthersDispatcher(t *testing.T) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
-
-	d256Typ := types.T_decimal256.ToType()
-	buildSrc := func(values []types.Decimal256, nulls []bool) vector.FunctionParameterWrapper[types.Decimal256] {
-		srcVec := vector.NewVec(d256Typ)
-		t.Cleanup(func() { srcVec.Free(mp) })
-		require.NoError(t, vector.AppendFixedList(srcVec, values, nulls, mp))
-		return vector.GenerateFunctionFixedTypeParameter[types.Decimal256](srcVec)
-	}
-
-	d42, err := types.ParseDecimal256("42", 65, 0)
-	require.NoError(t, err)
-	src := buildSrc([]types.Decimal256{d42}, nil)
-
-	// Feed every supported Oid. We're not asserting numeric correctness here
-	// (that belongs in per-helper tests); the point is to execute each case
-	// branch of the switch so the dispatcher table is covered.
-	targets := []types.T{
-		types.T_bit,
-		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256,
-		types.T_float32, types.T_float64,
-		types.T_char, types.T_varchar, types.T_blob, types.T_text,
-		types.T_binary, types.T_varbinary, types.T_datalink,
-	}
-	for _, oid := range targets {
-		toType := oid.ToType()
-		if oid == types.T_char || oid == types.T_varchar || oid == types.T_binary ||
-			oid == types.T_varbinary {
-			toType.Width = 64
-		}
-		res := vector.NewFunctionResultWrapper(toType, mp)
-		require.NoError(t, res.PreExtendAndReset(1))
-		err := decimal256ToOthers(ctx, src, toType, res, 1, nil)
-		// Some combinations (e.g. 42 fits int8) are ok; others reject by
-		// design (e.g. too-narrow decimal). Either is fine — we just want
-		// the case to execute.
-		_ = err
-		res.Free()
-	}
-
-	// Unsupported target hits the default arm.
-	err = decimal256ToOthers(ctx, src, types.T_uuid.ToType(),
-		vector.NewFunctionResultWrapper(types.T_uuid.ToType(), mp), 1, nil)
-	require.Error(t, err)
-
-	// Null input lights up every helper's null-append arm.
-	srcNull := buildSrc([]types.Decimal256{{}}, []bool{true})
+func TestDecimal256CastTargets(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	mp := proc.Mp()
+	src := vector.NewVec(types.New(types.T_decimal256, 65, 0))
+	defer src.Free(mp)
+	require.NoError(t, vector.AppendFixedList(src, []types.Decimal256{{B0_63: 42}, {}}, []bool{false, true}, mp))
 	for _, oid := range []types.T{
-		types.T_bit, types.T_int16, types.T_uint16,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256,
-		types.T_float32, types.T_varchar,
+		types.T_bit, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink,
+		types.T_uuid,
 	} {
-		toType := oid.ToType()
-		if oid == types.T_varchar {
-			toType.Width = 64
-		}
-		res := vector.NewFunctionResultWrapper(toType, mp)
-		require.NoError(t, res.PreExtendAndReset(1))
-		require.NoError(t, decimal256ToOthers(ctx, srcNull, toType, res, 1, nil))
-		res.Free()
+		t.Run(oid.String(), func(t *testing.T) {
+			typ := oid.ToType()
+			if typ.IsVarlen() || oid == types.T_bit {
+				typ.Width = 64
+			}
+			dst := vector.NewVec(typ)
+			defer dst.Free(mp)
+			r := vector.NewFunctionResultWrapper(typ, mp)
+			defer r.Free()
+			require.NoError(t, r.PreExtendAndReset(2))
+			err := NewCast([]*vector.Vector{src, dst}, r, proc, 2, nil)
+			if oid == types.T_uuid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			out := r.GetResultVector()
+			require.Equal(t, 2, out.Length())
+			require.True(t, out.IsNull(1))
+			require.False(t, out.IsNull(0))
+			switch oid {
+			case types.T_binary:
+				require.Equal(t, "42"+strings.Repeat("\x00", 62), out.GetStringAt(0))
+			case types.T_decimal64:
+				require.Equal(t, types.Decimal64(42), vector.GetAny(out, 0, false))
+			case types.T_decimal128:
+				require.Equal(t, types.Decimal128FromInt64(42), vector.GetAny(out, 0, false))
+			case types.T_decimal256:
+				require.Equal(t, types.Decimal256FromInt64(42), vector.GetAny(out, 0, false))
+			default:
+				if typ.IsVarlen() {
+					require.Equal(t, "42", out.GetStringAt(0))
+				} else {
+					require.EqualValues(t, 42, vector.GetAny(out, 0, false))
+				}
+			}
+		})
 	}
-
-	// Out-of-range for narrow integer types goes through each helper's
-	// ParseInt/ParseUint error branch.
-	dLarge, err := types.ParseDecimal256("99999999999999", 65, 0)
-	require.NoError(t, err)
-	srcLarge := buildSrc([]types.Decimal256{dLarge}, nil)
-	for _, oid := range []types.T{types.T_int8, types.T_uint8, types.T_bit} {
-		toType := oid.ToType()
-		if oid == types.T_bit {
-			toType.Width = 4
-		}
-		res := vector.NewFunctionResultWrapper(toType, mp)
-		require.NoError(t, res.PreExtendAndReset(1))
-		require.Error(t, decimal256ToOthers(ctx, srcLarge, toType, res, 1, nil))
-		res.Free()
-	}
-
-	// decimal256ToStr with a small binary target exercises the Width-bound
-	// rejection path inside decimal256ToStr.
-	tinyBin := types.T_binary.ToType()
-	tinyBin.Width = 1
-	res := vector.NewFunctionResultWrapper(tinyBin, mp)
-	require.NoError(t, res.PreExtendAndReset(1))
-	// 42 is 2 characters, exceeds Width=1 — expect error.
-	require.Error(t, decimal256ToStr(ctx, src, res.(*vector.FunctionResult[types.Varlena]), 1, tinyBin))
-	res.Free()
 }
 
 func TestCastJsonToNumeric(t *testing.T) {

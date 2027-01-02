@@ -54,6 +54,9 @@ func indexRangeFiltersAreTotal(node *plan.Node) bool {
 		if col == nil || col.GetCol().RelPos != node.BindingTags[0] {
 			return false
 		}
+		if fn.Func.ObjName == "=" && staticEnumOrdinal(col.Typ, fn.Args[1]) {
+			continue
+		}
 		if _, _, ok := integerTypeWidth(types.T(col.Typ.Id)); !ok {
 			return false
 		}

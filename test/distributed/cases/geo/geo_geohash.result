@@ -7,6 +7,11 @@ ezs42
 select st_geohash(0, 0, 11) as gh_origin;
 gh_origin
 s0000000000
+select st_geohash(st_geomfromtext('POINT(-5.603 42.605)'), nullif(result, 4)) as gh_nullable from generate_series(3, 5) g order by result;
+gh_nullable
+ezs
+null
+ezs42
 select st_latfromgeohash('ezs42') as lat;
 lat
 42.60498046875
