@@ -113,4 +113,32 @@ group by grouping sets ((t.e,t.v),(t.E)) order by 1,3;
 select t.s, grouping(t.s), count(*) from t
 group by grouping sets ((t.s,t.v),(t.S)) order by 1,3;
 
+-- A repeated outer key survives the detail and subtotal. Only the grand total is NULL.
+select a.v, (select group_concat(coalesce(c,'N') order by c is null separator '~')
+             from (select e as c group by a.e,e with rollup) y) as vals
+from t a order by a.v;
+select a.v, (select group_concat(coalesce(c,'N') order by c is null separator '~')
+             from (select s as c group by a.s,s with rollup) y) as vals
+from t a order by a.v;
+
+-- The current SELECT alias cannot hide an outer key from its own ROLLUP projection.
+select a.id,
+       (select count(y.id) from (select id as id group by a.id with rollup) y) as same_name,
+       (select count(y.c) from (select id as c group by a.id with rollup) y) as renamed,
+       (select count(y.id) from (select a.id as id group by a.id with rollup) y) as qualified,
+       (select (select count(y.id) from (select id as id group by a.id with rollup) y) as id) as nested_name,
+       (select count(*) from (select id as id group by a.id with rollup) y) as total_rows
+from (select 1 as id union all select null) a order by a.id is null;
+
+-- A subquery's local id is distinct from a.id, regardless of the SELECT alias.
+select (select (select id from (select 7 as id) z) as id
+        group by (select a.id from (select 7 as id) z)) as local_id,
+       (select (select id from (select 7 as id) z) as v
+        group by (select a.id from (select 7 as id) z)) as renamed_id
+from (select 1 as id) a;
+
+-- A tableless scalar still sees the same outer column under either spelling.
+select (select id) as k, count(*) as n
+from (select 1 as id union all select 1) a group by (select a.id);
+
 drop database mysql_compat_null_rollup_grouping;

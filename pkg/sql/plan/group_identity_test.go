@@ -92,6 +92,102 @@ func TestGroupingSetRewrittenColumnIdentity(t *testing.T) {
 	require.Equal(t, []bool{true, false}, ctx.groupingFlag)
 }
 
+func TestCorrelatedRollupColumnIdentity(t *testing.T) {
+	builder, outer := genBuilderAndCtx(t)
+	outer.binder = NewWhereBinder(builder, outer)
+	ctx := NewBindContext(builder, outer)
+	id := tree.NewUnresolvedColName("a")
+	qualified := tree.NewUnresolvedName(tree.NewCStr("bind_select", 1), tree.NewCStr("a", 1))
+	clause := &tree.GroupByClause{
+		Apart:            true,
+		GroupByExprsList: []tree.Exprs{{qualified, id}, {qualified}},
+		GroupingSet:      tree.Exprs{qualified},
+	}
+	_, err := builder.bindGroupBy(ctx, clause, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true}, ctx.groupingFlag)
+	pos, ok := lookupGroupByAst(ctx, id, semanticAstKey(id))
+	require.True(t, ok)
+	require.Zero(t, pos)
+	// A scalar one level down must read this group's result, including a
+	// rolled-up NULL, even though the source belongs to the outer query.
+	ctx.groupTag = 23
+	ctx.binder = NewProjectionBinder(builder, ctx, nil)
+	child := NewBindContext(builder, ctx)
+	withDB := func(db string) *tree.UnresolvedName {
+		return tree.NewUnresolvedName(tree.NewCStr(db, 1), tree.NewCStr("bind_select", 1), tree.NewCStr("a", 1))
+	}
+	for _, ref := range []*tree.UnresolvedName{id, qualified, withDB("select_test")} {
+		bound, err := NewWhereBinder(builder, child).BindColRef(ref, 0, false)
+		require.NoError(t, err)
+		require.NotNil(t, bound.GetCorr())
+		require.Equal(t, ctx.groupTag, bound.GetCorr().RelPos)
+		require.Equal(t, int32(1), bound.GetCorr().Depth)
+	}
+	// Even an exact spelling cannot override a failed explicit database lookup.
+	wrongDB := withDB("wrong_db")
+	ctx.groupByAst[semanticAstKey(wrongDB)] = pos
+	_, err = NewWhereBinder(builder, child).BindColRef(wrongDB, 0, false)
+	require.Error(t, err)
+
+	// The merged value of a FULL JOIN USING is distinct from its first arm.
+	outer.outerUsingCols["a"] = []string{"bind_select", "other"}
+	_, ok = lookupGroupByAst(ctx, id, semanticAstKey(id))
+	require.False(t, ok)
+	delete(outer.outerUsingCols, "a")
+	// An ambiguous local column must not fall through to the parent.
+	ctx.bindingByCol["a"] = nil
+	_, ok = lookupGroupByAst(ctx, id, semanticAstKey(id))
+	require.False(t, ok)
+}
+
+func TestCorrelatedRollupProjectionAlias(t *testing.T) {
+	const groupTag, projectTag int32 = 23, 24
+	builder, outer := genBuilderAndCtx(t)
+	outer.bindingByCol["a"].types[0].NotNullable = true
+	outer.binder = NewWhereBinder(builder, outer)
+	for _, tc := range []struct {
+		projection string
+		aliasIdx   int32
+		refIdx     int
+		wantTag    int32
+	}{
+		{"a as a", 0, 0, groupTag},      // Self reference.
+		{"a, 7 as a", 1, 0, groupTag},   // A later alias is not visible yet.
+		{"7 as a, a", 0, 1, projectTag}, // A completed alias still hides the outer column.
+	} {
+		t.Run(tc.projection, func(t *testing.T) {
+			ctx := NewBindContext(builder, outer)
+			ctx.groupTag, ctx.projectTag = groupTag, projectTag
+			stmt := mustParseStmt(t, t.Context(), "select "+tc.projection+" group by bind_select.a with rollup")
+			defer stmt.Free()
+			clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+			ctx.aliasMap["a"] = &aliasItem{idx: tc.aliasIdx, astExpr: clause.Exprs[tc.aliasIdx].Expr}
+			ctx.aliasFrequency["a"] = 1
+			// Bind the grand total, which supplies NULL for the inactive key.
+			clause.GroupBy.Apart, clause.GroupBy.Rollup = true, false
+			_, err := builder.bindGroupBy(ctx, clause.GroupBy, clause.Exprs, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, []bool{false}, ctx.groupingFlag)
+			require.NoError(t, bindProjectionList(ctx, NewProjectionBinder(builder, ctx, nil), clause.Exprs))
+			ref := ctx.projects[tc.refIdx]
+			require.NotNil(t, ref.GetCol())
+			require.Equal(t, tc.wantTag, ref.GetCol().RelPos)
+			require.Zero(t, ref.GetCol().ColPos)
+			if tc.wantTag == ctx.groupTag {
+				require.False(t, ref.Typ.NotNullable)
+			}
+		})
+	}
+}
+
+func TestNestedCorrelatedGroupKey(t *testing.T) {
+	mustPlanSQL(t, "select (select n_regionkey), count(*) from nation a group by (select a.n_regionkey)")
+	mustPlanSQL(t, "select (select (select n_regionkey) group by a.n_regionkey) from nation a")
+	mustPlanSQL(t, "select (select count(*) from (select (select a.n_regionkey) as k "+
+		"group by a.n_regionkey with rollup) x) from nation a")
+}
+
 func TestGroupingSetEnumSetColumnIdentity(t *testing.T) {
 	mysql := newMySQLSpecialOrderMock(t)
 	native, _ := nativeModeOptimizer(t)
@@ -131,4 +227,67 @@ func TestGroupingSetProcedureLocal(t *testing.T) {
 	require.Equal(t, StoredProcedureVariablePrefix+"x", ctx.projects[0].GetV().GetName())
 	require.Equal(t, []bool{true, false, false}, ctx.groupingFlag)
 	require.Equal(t, int32(1), ctx.projects[1].GetCol().GetColPos())
+}
+
+func TestCorrelatedGroupByProcedureLocal(t *testing.T) {
+	builder, outer := procedureGroupingContext(t, types.T_int64)
+	ctx := NewBindContext(builder, outer)
+	ctx.groupTag = 23
+	stmt := mustParseStmt(t, builder.GetContext(), "select x, bind_select.x group by bind_select.x")
+	defer stmt.Free()
+	clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+	_, err := builder.bindGroupBy(ctx, clause.GroupBy, clause.Exprs, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, bindProjectionList(ctx, NewProjectionBinder(builder, ctx, nil), clause.Exprs))
+	require.Equal(t, StoredProcedureVariablePrefix+"x", ctx.projects[0].GetV().GetName())
+	require.Equal(t, ctx.groupTag, ctx.projects[1].GetCol().GetRelPos())
+}
+
+func TestCorrelatedRollupEnumSetColumnIdentity(t *testing.T) {
+	for _, typ := range []types.T{types.T_enum, types.T_uint64} {
+		t.Run(typ.String(), func(t *testing.T) {
+			builder, outer := genBuilderAndCtxWithColumnType(t, typ, "k")
+			key := outer.bindingByCol["k"].types[0]
+			key.Enumvalues, key.NotNullable = "red,blue", true
+			outer.binder = NewWhereBinder(builder, outer)
+			stmt := mustParseStmt(t, t.Context(), "select k, bind_select.k group by bind_select.k, k with rollup")
+			defer stmt.Free()
+			clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+			expandRollupGroupByForTest(clause.GroupBy)
+			projected := make([]bool, 0, len(clause.GroupBy.GroupByExprsList))
+			for _, set := range clause.GroupBy.GroupByExprsList {
+				ctx := NewBindContext(builder, outer)
+				branch := *clause.GroupBy
+				branch.Apart, branch.Rollup, branch.GroupingSet = true, false, set
+				_, err := builder.bindGroupBy(ctx, &branch, clause.Exprs, nil, nil)
+				require.NoError(t, err)
+				require.NoError(t, bindProjectionList(ctx, NewProjectionBinder(builder, ctx, nil), clause.Exprs))
+				col := ctx.projects[0].GetCol()
+				require.NotNil(t, col)
+				require.Equal(t, col, ctx.projects[1].GetCol())
+				active := ctx.groupingFlag[col.ColPos]
+				require.Equal(t, []bool{active, active}, ctx.groupingFlag)
+				projected = append(projected, active)
+			}
+			// Detail and subtotal both project the key. Only the grand total is NULL.
+			require.Equal(t, []bool{true, true, false}, projected)
+		})
+	}
+}
+
+func TestCorrelatedGroupByEnumSetCapture(t *testing.T) {
+	mock := newTestOptimizer(t)
+	table := registerMockV1IndexDDL(t, mock, 99201, "create table set_rollup (id int primary key, s set('a','b'))")
+	declared := table.Cols[table.Name2ColIndex["s"]].Typ
+	for _, keys := range []string{"a.s, a.s", "a.s, s"} {
+		// The display call and hidden bitmap read one captured SET column.
+		q := mustPlan(t, mock, "select (select count(c) from (select s as c group by "+
+			keys+" with rollup) d) from set_rollup a").GetQuery()
+		require.NoError(t, q.ValidateCorrelation())
+		require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+		inputs := q.Correlation.Programs[0].InputTypes
+		require.Len(t, inputs, 1)
+		require.Equal(t, declared.Id, inputs[0].Id)
+		require.Equal(t, declared.Enumvalues, inputs[0].Enumvalues)
+	}
 }
