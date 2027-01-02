@@ -74,8 +74,12 @@ func (Hooks) BuildSecondaryIndexDefs(
 		}
 	}
 
-	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts,
-		catalog.Hnsw_TblType_Metadata, catalog.Hnsw_TblType_Storage)
+	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts, planplugin.VectorTableLayout{
+		MetadataType: catalog.Hnsw_TblType_Metadata,
+		StorageType:  catalog.Hnsw_TblType_Storage,
+		ExtraTables:  2, // Optional dictionary and ignored rows.
+		TagInKey:     false,
+	})
 	if err != nil {
 		return nil, nil, err
 	}

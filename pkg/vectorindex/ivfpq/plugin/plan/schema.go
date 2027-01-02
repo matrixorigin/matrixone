@@ -108,8 +108,12 @@ func (Hooks) BuildSecondaryIndexDefs(
 		}
 	}
 
-	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts,
-		catalog.Ivfpq_TblType_Metadata, catalog.Ivfpq_TblType_Storage)
+	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts, planplugin.VectorTableLayout{
+		MetadataType: catalog.Ivfpq_TblType_Metadata,
+		StorageType:  catalog.Ivfpq_TblType_Storage,
+		ExtraTables:  1, // Ignored rows.
+		TagInKey:     true,
+	})
 	if err != nil {
 		return nil, nil, err
 	}

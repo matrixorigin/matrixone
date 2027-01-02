@@ -106,8 +106,12 @@ func (Hooks) BuildSecondaryIndexDefs(
 		}
 	}
 
-	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts,
-		catalog.Cagra_TblType_Metadata, catalog.Cagra_TblType_Storage)
+	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts, planplugin.VectorTableLayout{
+		MetadataType: catalog.Cagra_TblType_Metadata,
+		StorageType:  catalog.Cagra_TblType_Storage,
+		ExtraTables:  1, // Ignored rows.
+		TagInKey:     true,
+	})
 	if err != nil {
 		return nil, nil, err
 	}

@@ -22,20 +22,27 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
+// VectorTableLayout describes the shared tables and the space a plugin
+// needs for additional tables.
+type VectorTableLayout struct {
+	MetadataType string
+	StorageType  string
+	ExtraTables  int
+	TagInKey     bool
+}
+
 // BuildVectorIndexTables pairs the metadata and chunk tables with their index
-// definitions, in that order. Plugins append their dictionary and ignored rows.
+// definitions, in that order. Plugins append their remaining tables.
 func BuildVectorIndexTables(
 	ctx CompilerContext, index *tree.Index, parts []string,
-	metadataType, storageType string,
+	layout VectorTableLayout,
 ) ([]*plan.IndexDef, []*plan.TableDef, error) {
 	provenance := ClusterHasIndexProvenance(ctx)
-	capacity := 3 // Metadata, storage and ignored rows.
-	if storageType == catalog.Hnsw_TblType_Storage {
-		capacity++ // Optional quantization dictionary.
-	}
-	indexes := make([]*plan.IndexDef, 2, capacity)
-	tables := make([]*plan.TableDef, 2, capacity)
-	for i, kind := range [...]string{metadataType, storageType} {
+	kinds := [...]string{layout.MetadataType, layout.StorageType}
+	capacity := len(kinds) + layout.ExtraTables
+	indexes := make([]*plan.IndexDef, len(kinds), capacity)
+	tables := make([]*plan.TableDef, len(kinds), capacity)
+	for i, kind := range kinds {
 		name, err := util.BuildIndexTableName(ctx.GetContext(), false)
 		if err != nil {
 			return nil, nil, err
@@ -55,7 +62,7 @@ func BuildVectorIndexTables(
 		}
 	}
 	defineVectorMetadata(tables[0], provenance)
-	defineVectorStorage(tables[1])
+	defineVectorStorage(tables[1], layout.TagInKey)
 	return indexes, tables, nil
 }
 
@@ -94,7 +101,7 @@ func defineVectorMetadata(table *plan.TableDef, provenance bool) {
 	}
 }
 
-func defineVectorStorage(table *plan.TableDef) {
+func defineVectorStorage(table *plan.TableDef, tagInKey bool) {
 	id := vectorIndexColumn(catalog.IndexStorage_TblCol_Index_Id, types.T_varchar, 128)
 	chunk := vectorIndexColumn(catalog.IndexStorage_TblCol_Chunk_Id, types.T_int64, 0)
 	data := vectorIndexColumn(catalog.IndexStorage_TblCol_Data, types.T_blob, 65536)
@@ -104,12 +111,12 @@ func defineVectorStorage(table *plan.TableDef) {
 	hidden.Primary = true
 	table.Cols = []*plan.ColDef{id, chunk, data, tag, hidden}
 	table.Pkey = &plan.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName}
-	if table.TableType == catalog.Hnsw_TblType_Storage {
-		// HNSW stores a two-part key and references the tag column in its plan.
-		table.Pkey.Names = []string{id.Name, chunk.Name}
-		table.Pkey.CompPkeyCol = tag
-	} else {
+	if tagInKey {
 		table.Pkey.Names = []string{id.Name, chunk.Name, tag.Name}
 		table.Pkey.CompPkeyCol = hidden
+	} else {
+		// The two-part key references the tag column in the plan.
+		table.Pkey.Names = []string{id.Name, chunk.Name}
+		table.Pkey.CompPkeyCol = tag
 	}
 }
