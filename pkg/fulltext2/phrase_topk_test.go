@@ -117,7 +117,9 @@ func TestSingleExactPhraseTopKParity(t *testing.T) {
 				base := NewBuilder("base", int32(types.T_int64), WithIncludeTypes(incTypesTest))
 				tail := NewBuilder("tail", int32(types.T_int64), WithIncludeTypes(incTypesTest))
 				add := func(b *Builder, pk int64, text string, visits int, status string, version int64) {
-					b.SetDoc(pk, tokenize(strings.Repeat(text+" ", visits)), []any{version, []byte(status)})
+					wps, err := tokenize(strings.Repeat(text+" ", visits))
+					require.NoError(t, err)
+					b.SetDoc(pk, wps, []any{version, []byte(status)})
 				}
 				add(base, 101, lang.multi, 9, "keep", 1) // superseded by a lower-TF match
 				add(base, 102, lang.multi, 8, "keep", 1) // deleted

@@ -33,6 +33,9 @@ compute-group-account = "acc1"   # optional
   "Joining and leaving".
 - The identity is the pair (account, group). Two accounts can both have an
   `analytics` group, and these share no CN.
+- With mutual TLS, the certificate of the CN must also name the group, see
+  [the design](tn_connection_security.md#step-2-the-compute-group-in-the-certificate).
+  Otherwise the config file alone decides.
 - The values are read once at startup. No command changes them; `mo_ctl` label
   updates do not touch them. To move a CN, change the file and restart it.
 - Group names use letters, digits, `_` and `-`, up to 64 characters, and are

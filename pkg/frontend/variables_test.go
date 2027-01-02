@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -29,6 +30,35 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/smartystreets/goconvey/convey"
 )
+
+func TestVersionCompileVariables(t *testing.T) {
+	for _, tc := range []struct{ goos, goarch, machine, system string }{
+		{"linux", "amd64", "x86_64", "Linux"},
+		{"linux", "arm64", "aarch64", "Linux"},
+		{"darwin", "amd64", "x86_64", "Darwin"},
+		{"darwin", "arm64", "arm64", "Darwin"},
+		{"other", "otherarch", "otherarch", "other"},
+	} {
+		machine, system := mysqlCompileTarget(tc.goos, tc.goarch)
+		require.Equal(t, tc.machine, machine)
+		require.Equal(t, tc.system, system)
+	}
+
+	machine, system := mysqlCompileTarget(runtime.GOOS, runtime.GOARCH)
+	for name, want := range map[string]string{
+		"version_compile_machine": machine,
+		"version_compile_os":      system,
+	} {
+		sv, ok := gSysVarsDefs[name]
+		require.True(t, ok, name)
+		require.Equal(t, ScopeGlobal, sv.Scope, name)
+		require.False(t, sv.Dynamic, name)
+		require.False(t, sv.SetVarHintApplies, name)
+		require.IsType(t, SystemVariableStringType{}, sv.Type, name)
+		require.NotEmpty(t, want, name)
+		require.Equal(t, want, sv.Default, name)
+	}
+}
 
 func TestRollupAlgorithmVariable(t *testing.T) {
 	sv, ok := gSysVarsDefs["rollup_algorithm"]

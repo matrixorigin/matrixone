@@ -1481,7 +1481,8 @@ func (proc *Process) GetWarningSink() any {
 
 // EnableHugePagesVariable is the session variable that lets a statement's
 // hash tables map their large cell blocks on huge pages (see
-// hashtable.Int64HashMap.SetHugePages). It is off by default.
+// hashtable.Int64HashMap.SetHugePages), and its join key filters their blocks
+// (see bloomfilter.NewHugeBlockedFilter). It is off by default.
 const EnableHugePagesVariable = "enable_huge_pages"
 
 // HugePagesEnabled reports whether the statement asked for huge pages. A

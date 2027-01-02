@@ -935,6 +935,12 @@ func (bc *BindContext) isSQLUdfArgument(name string) bool {
 	return false
 }
 
+// An unqualified routine argument or local hides a column of the same name.
+func (bc *BindContext) isRoutineVariable(name string) bool {
+	return bc.isSQLUdfArgument(name) || (bc.binder != nil &&
+		storedProcedureVariableScope(bc.binder.GetContext(), strings.ToLower(name)) >= 0)
+}
+
 func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandAliasMode) (tree.Expr, error) {
 	var err error
 
@@ -1071,9 +1077,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					return astExpr, nil
 				}
 			}
-			if bc.isSQLUdfArgument(col) || (bc.binder != nil &&
-				storedProcedureVariableScope(bc.binder.GetContext(), strings.ToLower(col)) >= 0) {
-				// An unqualified routine argument or local hides a column of the same name.
+			if bc.isRoutineVariable(col) {
 				return astExpr, nil
 			}
 			if binding, ok := bc.bindingByCol[col]; ok {
@@ -1430,7 +1434,7 @@ func resolveColumnIdentity(ctx *BindContext, ref *tree.UnresolvedName) (*Binding
 		binding = ctx.bindingByCol[ref.ColName()]
 	} else {
 		var ambiguous bool
-		binding, ambiguous = ctx.resolveTableBinding(ref.DbName(), ref.TblName())
+		binding, ambiguous = ctx.builder.resolveTableBinding(ctx, ref.DbName(), ref.TblName())
 		if ambiguous {
 			return nil, AmbiguousName, false
 		}

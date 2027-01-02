@@ -116,6 +116,18 @@ func (u *CDCWatermarkUpdater) checkOwnerFence(ctx context.Context, fence *OwnerF
 	return fence.Check(ctx)
 }
 
+func (u *CDCWatermarkUpdater) checkCheckpointFence(ctx context.Context, fence *OwnerFence) error {
+	if fence == nil || fence.checkCheckpoint == nil {
+		return u.checkOwnerFence(ctx, fence)
+	}
+	ctx, done, err := u.beginIO(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return classifyOwnerFenceError(fence.checkCheckpoint(ctx))
+}
+
 func (u *CDCWatermarkUpdater) enqueue(ctx context.Context, job *UpdaterJob) error {
 	ctx, done, err := u.beginIO(ctx)
 	if err != nil {

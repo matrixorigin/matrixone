@@ -85,6 +85,11 @@ import (
 )
 
 var ErrSetAlreadyPersisted = moerr.NewInternalErrorNoCtx("set already persisted")
+var errWatermarkCircuitSkip = moerr.NewInternalErrorNoCtx("watermark commit skipped due to circuit breaker")
+
+// ErrWatermarkRetiring defers reader admission until the previous reader's
+// final checkpoint has drained. The detector can retry on its next scan.
+var ErrWatermarkRetiring = moerr.NewInternalErrorNoCtx("CDC watermark retirement is pending")
 var ErrNoWatermarkFound = moerr.NewInternalErrorNoCtx("no watermark found")
 
 const (
@@ -290,6 +295,7 @@ func NewRemoveCachedWMJob(
 	)
 	job.Key = key
 	job.CleanupMode = mode
+	job.OwnerFence, _ = ctx.Value(watermarkOwnerFenceContextKey{}).(*OwnerFence)
 	return job
 }
 
@@ -337,9 +343,10 @@ type CDCWatermarkUpdater struct {
 
 	// Three-tier cache for watermark consistency
 	// Read priority: cacheUncommitted -> cacheCommitting -> cacheCommitted
-	cacheUncommitted map[WatermarkKey]types.TS // Write buffer, not yet persisted
-	cacheCommitting  map[WatermarkKey]types.TS // Being persisted to database
-	cacheCommitted   map[WatermarkKey]types.TS // Completed writes; guarded updates may be durable no-ops
+	pendingCleanup   map[WatermarkKey]WatermarkCleanupMode // Reader retirement waiting for a checkpoint retry
+	cacheUncommitted map[WatermarkKey]types.TS             // Write buffer, not yet persisted
+	cacheCommitting  map[WatermarkKey]types.TS             // Being persisted to database
+	cacheCommitted   map[WatermarkKey]types.TS             // Completed writes; guarded updates may be durable no-ops
 	// Stable watermarks are ordered first by source table generation and then
 	// by timestamp. Missing entries are legacy generation zero.
 	cacheUncommittedGeneration map[WatermarkKey]uint64
@@ -405,6 +412,7 @@ func NewCDCWatermarkUpdater(
 ) *CDCWatermarkUpdater {
 	u := &CDCWatermarkUpdater{
 		ie:                         ie,
+		pendingCleanup:             make(map[WatermarkKey]WatermarkCleanupMode),
 		cacheUncommitted:           make(map[WatermarkKey]types.TS),
 		cacheCommitting:            make(map[WatermarkKey]types.TS),
 		cacheCommitted:             make(map[WatermarkKey]types.TS),
@@ -556,32 +564,7 @@ func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
 			}
 			u.committingErrMsgBuffer = append(u.committingErrMsgBuffer, job)
 		case JT_CDC_RemoveCachedWM:
-			u.Lock()
-			keepDiagnostic := job.CleanupMode == WatermarkCleanupKeepDiagnostic
-			var inCommitted bool
-			if keepDiagnostic {
-				inCommitted = u.retireWatermarkProgressLocked(*job.Key)
-			} else {
-				inCommitted = u.removeWatermarkStateLocked(*job.Key)
-			}
-			u.Unlock()
-
-			if keepDiagnostic {
-				u.removeWatermarkProgressMetrics(*job.Key)
-			} else {
-				u.removeWatermarkMetrics(*job.Key)
-			}
-
-			job.DoneWithErr(nil)
-
-			fields := []zap.Field{
-				zap.String("key", job.Key.String()),
-			}
-			if inCommitted {
-				logutil.Info("cdc.watermark.remove_cached_success", fields...)
-			} else {
-				logutil.Info("cdc.watermark.remove_cached_skip", fields...)
-			}
+			job.DoneWithErr(u.retireReaderWatermark(job, false))
 		default:
 			logutil.Fatal("unknown job type", zap.Int("job-type", int(job.Type())))
 		}
@@ -779,7 +762,7 @@ func (u *CDCWatermarkUpdater) persistBatchUpdateWM() (errMsg string, err error) 
 	retryKeys := make(map[WatermarkKey]struct{})
 	var fenceCheckErr error
 	for fence, keys := range fencedKeys {
-		if fenceErr := u.checkOwnerFence(u.lifecycle.ctx, fence); fenceErr != nil {
+		if fenceErr := u.checkCheckpointFence(u.lifecycle.ctx, fence); fenceErr != nil {
 			if IsOwnerFenceLostError(fenceErr) {
 				staleKeys = append(staleKeys, keys...)
 				logutil.Warn(
@@ -846,7 +829,7 @@ func (u *CDCWatermarkUpdater) persistBatchUpdateWM() (errMsg string, err error) 
 	err = fenceCheckErr
 	if committingCount == 0 {
 		if skippedDueToCircuit {
-			err = moerr.NewInternalErrorNoCtx("watermark commit skipped due to circuit breaker")
+			err = errWatermarkCircuitSkip
 		}
 	} else if batchCount > 0 {
 		ctx, cancel := context.WithTimeoutCause(u.lifecycle.ctx, 20*time.Second, moerr.CauseWatermarkUpdate)
@@ -973,6 +956,21 @@ func (u *CDCWatermarkUpdater) persistBatchUpdateWM() (errMsg string, err error) 
 		delete(u.cacheCommittingGeneration, key)
 		delete(u.cacheCommittingFence, key)
 	}
+	// A failed final flush leaves retirement with the queue worker. Release
+	// the reader's state as soon as its last checkpoint has drained.
+	for key, mode := range u.pendingCleanup {
+		if _, stillPending := u.cacheUncommitted[key]; stillPending {
+			continue
+		}
+		if mode == WatermarkCleanupKeepDiagnostic {
+			u.retireWatermarkProgressLocked(key)
+			u.removeWatermarkProgressMetrics(key)
+		} else {
+			u.removeWatermarkStateLocked(key)
+			u.removeWatermarkMetrics(key)
+		}
+	}
+
 	return
 }
 
@@ -1589,6 +1587,13 @@ func (u *CDCWatermarkUpdater) ClaimWatermarkOwner(
 		return types.TS{}, 0, err
 	}
 
+	u.RLock()
+	_, retiring := u.pendingCleanup[*key]
+	u.RUnlock()
+	if retiring {
+		return types.TS{}, 0, ErrWatermarkRetiring
+	}
+
 	claimCtx, cancel := context.WithTimeoutCause(
 		ctx, snapshotEpochPersistenceTimeout, moerr.CauseWatermarkUpdate)
 	defer cancel()
@@ -1708,6 +1713,10 @@ func (u *CDCWatermarkUpdater) loadWatermarkProgress(
 			revision = observation.revision
 			u.Unlock()
 			continue
+		}
+		if _, retiring := u.pendingCleanup[*key]; retiring && fence != nil {
+			u.Unlock()
+			return types.TS{}, 0, false, ErrWatermarkRetiring
 		}
 		if fence != nil && !u.activateWatermarkFenceLocked(*key, fence) {
 			u.Unlock()
@@ -2162,8 +2171,6 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkOnly(
 	if _, deleted := u.deletedTasks.Load(key.TaskId); deleted {
 		return nil
 	}
-	// FIX: Check if this task is paused
-	// If paused, reject watermark updates to prevent data loss on resume
 	if pauseTime, paused := u.pausedTasks.Load(key.TaskId); paused {
 		logutil.Debug(
 			"cdc.watermark.update_blocked_by_pause",
@@ -2177,6 +2184,12 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkOnly(
 		return nil
 	}
 
+	return u.updateConfirmedWatermark(ctx, key, watermark)
+}
+
+// updateConfirmedWatermark also admits an acknowledged target commit during
+// pause. Deletion and superseding owner generations fence every caller.
+func (u *CDCWatermarkUpdater) updateConfirmedWatermark(ctx context.Context, key *WatermarkKey, watermark *types.TS) error {
 	u.Lock()
 	defer u.Unlock()
 	if _, deleted := u.deletedTasks.Load(key.TaskId); deleted {
@@ -2373,6 +2386,7 @@ func (u *CDCWatermarkUpdater) resetWatermarkCircuitLocked(key WatermarkKey) {
 // activeWatermarkFence alone: those have distinct lifecycle owners. The caller
 // must hold u.Lock.
 func (u *CDCWatermarkUpdater) retireWatermarkProgressLocked(key WatermarkKey) bool {
+	delete(u.pendingCleanup, key)
 	u.invalidateProgressReadLocked(key, true)
 	_, inCommitted := u.cacheCommitted[key]
 	delete(u.cacheUncommitted, key)
@@ -2435,34 +2449,30 @@ func (u *CDCWatermarkUpdater) RemoveCachedWM(
 	key *WatermarkKey,
 	mode WatermarkCleanupMode,
 ) (err error) {
-	if err = u.ForceFlush(ctx); err != nil {
-		logutil.Warn(
-			"cdc.watermark.remove.force_flush_failed",
-			zap.String("key", key.String()),
-			zap.Error(err),
-		)
-		// Continue even if flush fails
+	// The flush is already a queue barrier. Register retirement locally even
+	// if cancellation prevents the reader from admitting a queue job.
+	err = u.ForceFlush(ctx)
+	if err != nil {
+		logutil.Warn("cdc.watermark.remove.force_flush_failed", zap.String("key", key.String()), zap.Error(err))
 	}
-	job := NewRemoveCachedWMJob(ctx, key, mode)
-	if err = u.enqueue(ctx, job); err != nil {
-		if errors.Is(err, sm.ErrClose) {
-			u.removeCachedWMSynchronously(key, mode, true)
-			return nil
-		}
-		job.DoneWithErr(err)
-		return err
-	}
-	err = job.WaitDoneContext(ctx).Err
-	return
+	return u.retireReaderWatermark(NewRemoveCachedWMJob(ctx, key, mode), errors.Is(err, sm.ErrClose))
 }
 
-func (u *CDCWatermarkUpdater) removeCachedWMSynchronously(
-	key *WatermarkKey,
-	mode WatermarkCleanupMode,
-	logSkip bool,
-) {
+func (u *CDCWatermarkUpdater) retireReaderWatermark(job *UpdaterJob, stopped bool) error {
+	key := job.Key
 	u.Lock()
-	keepDiagnostic := mode == WatermarkCleanupKeepDiagnostic
+	if active := u.activeWatermarkFence[*key]; active != nil && job.OwnerFence != nil && active != job.OwnerFence {
+		u.Unlock()
+		return nil
+	}
+	_, buffered := u.cacheUncommitted[*key]
+	_, committing := u.cacheCommitting[*key]
+	if !stopped && (buffered || committing) {
+		u.pendingCleanup[*key] = job.CleanupMode
+		u.Unlock()
+		return moerr.NewInternalErrorf(job.ctx, "CDC checkpoint pending for %s", key)
+	}
+	keepDiagnostic := job.CleanupMode == WatermarkCleanupKeepDiagnostic
 	var inCommitted bool
 	if keepDiagnostic {
 		inCommitted = u.retireWatermarkProgressLocked(*key)
@@ -2477,19 +2487,20 @@ func (u *CDCWatermarkUpdater) removeCachedWMSynchronously(
 		u.removeWatermarkMetrics(*key)
 	}
 
-	if !u.shouldLogFallback(key) {
-		return
+	if stopped && !u.shouldLogFallback(key) {
+		return nil
 	}
 
 	fields := []zap.Field{
 		zap.String("key", key.String()),
-		zap.Bool("fallback", true),
+		zap.Bool("fallback", stopped),
 	}
 	if inCommitted {
 		logutil.Info("cdc.watermark.remove_cached_success", fields...)
-	} else if logSkip {
+	} else {
 		logutil.Info("cdc.watermark.remove_cached_skip", fields...)
 	}
+	return nil
 }
 
 func collectTaskWatermarkKeys[V any](
@@ -2536,6 +2547,24 @@ func (u *CDCWatermarkUpdater) ForceFlush(ctx context.Context) (err error) {
 	}
 	err = job.WaitDoneContext(ctx).Err
 	return
+}
+
+// FlushPausedTask is called after the task's readers have joined. A shared
+// flush can complete another table while this task's circuit is still open.
+func (u *CDCWatermarkUpdater) FlushPausedTask(ctx context.Context, taskID string) error {
+	if err := u.ForceFlush(ctx); err != nil && !errors.Is(err, errWatermarkCircuitSkip) {
+		return err
+	}
+	u.RLock()
+	defer u.RUnlock()
+	for _, pending := range []map[WatermarkKey]types.TS{u.cacheUncommitted, u.cacheCommitting} {
+		for key := range pending {
+			if key.TaskId == taskID {
+				return moerr.NewInternalErrorf(ctx, "CDC checkpoint pending for %s", key.String())
+			}
+		}
+	}
+	return nil
 }
 
 // DeleteTaskWatermarks drains watermark writes queued before task cancellation,
@@ -2651,22 +2680,14 @@ func (u *CDCWatermarkUpdater) EvictTaskLocalStateForOwner(
 
 	removedMetrics := make([]WatermarkKey, 0, len(keys))
 	for key := range keys {
-		newerOwner := false
-		if fence := u.activeWatermarkFence[key]; fence != nil {
-			newerOwner = fence.GenerationToken() > ownerGeneration
-		}
-		for _, generation := range []uint64{
-			u.cacheUncommittedGeneration[key],
-			u.cacheCommittingGeneration[key],
-			u.cacheCommittedGeneration[key],
-		} {
-			if generation > ownerGeneration {
-				newerOwner = true
-				break
-			}
-		}
+		// The generation maps contain source table IDs. Only daemon fences
+		// identify the owner that admitted each checkpoint.
+		newerOwner := u.activeWatermarkFence[key].GenerationToken() > ownerGeneration ||
+			u.cacheUncommittedFence[key].GenerationToken() > ownerGeneration ||
+			u.cacheCommittingFence[key].GenerationToken() > ownerGeneration
 
 		if !newerOwner {
+			delete(u.pendingCleanup, key)
 			u.invalidateProgressReadLocked(key, true)
 			// Keep the last committed progress in the CN-owned updater. CN
 			// services in an embedded cluster share this updater, so deleting the
@@ -2699,8 +2720,7 @@ func (u *CDCWatermarkUpdater) EvictTaskLocalStateForOwner(
 			{u.cacheUncommitted, u.cacheUncommittedGeneration, u.cacheUncommittedFence},
 			{u.cacheCommitting, u.cacheCommittingGeneration, u.cacheCommittingFence},
 		} {
-			generation := state.generations[key]
-			if generation == 0 || generation <= ownerGeneration {
+			if state.fences[key].GenerationToken() <= ownerGeneration {
 				delete(state.cache, key)
 				delete(state.generations, key)
 				delete(state.fences, key)
@@ -3192,50 +3212,17 @@ func (u *CDCWatermarkUpdater) scanAndUpdateNonRetryableErrorMetrics(
 	)
 }
 
-// cronRun is the periodic job that moves watermarks from cacheUncommitted to database.
-//
-// Execution Interval: Every 3 seconds (configurable via cronJobInterval)
-//
-// Process:
-// 1. Check if previous commit is still in progress (cacheCommitting not empty)
-//   - If yes: Skip this run to avoid concurrent commits
-//
-// 2. Move all watermarks: cacheUncommitted -> cacheCommitting
-// 3. Call ForceFlush to persist cacheCommitting to database
-//
-// Concurrency Control:
-// - Only one CronJob execution at a time (skips if cacheCommitting is not empty)
-// - This prevents concurrent database updates for the same watermarks
-//
-// Error Handling:
-// - Errors are logged but suppressed (only log every N times to avoid spam)
-// - Failed keys remain buffered for retry with a per-key circuit breaker
+// cronRun requests persistence from the queue worker. Only that worker
+// moves entries into cacheCommitting, so an in-flight SQL batch cannot
+// acknowledge a replacement checkpoint staged by a concurrent timer.
 func (u *CDCWatermarkUpdater) cronRun(ctx context.Context) {
-	u.Lock()
-	// if there is any watermark in committing, skip the current run
-	if len(u.cacheCommitting) > 0 || len(u.cacheUncommitted) == 0 {
+	u.RLock()
+	pending := len(u.cacheUncommitted) > 0
+	u.RUnlock()
+	if !pending {
 		u.stats.skipTimes.Add(1)
-		u.Unlock()
 		return
 	}
-	// move all watermarks from uncommitted to committing
-	for key, watermark := range u.cacheUncommitted {
-		u.cacheCommitting[key] = watermark
-		if generation, ok := u.cacheUncommittedGeneration[key]; ok {
-			u.cacheCommittingGeneration[key] = generation
-		} else {
-			delete(u.cacheCommittingGeneration, key)
-		}
-		if fence, ok := u.cacheUncommittedFence[key]; ok {
-			u.cacheCommittingFence[key] = fence
-		} else {
-			delete(u.cacheCommittingFence, key)
-		}
-		delete(u.cacheUncommitted, key)
-		delete(u.cacheUncommittedGeneration, key)
-		delete(u.cacheUncommittedFence, key)
-	}
-	u.Unlock()
 
 	var err error
 	defer func() {

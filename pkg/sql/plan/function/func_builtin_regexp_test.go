@@ -198,18 +198,26 @@ func Test_BuiltIn_RegexpEndPositionOccurrenceAndTemplate(t *testing.T) {
 			require.Equal(t, "ab", got)
 			_, err = rs.regularReplace(tc.pattern, "ab", "$9", 3, 1)
 			require.Error(t, err)
-			require.NotContains(t, err.Error(), "Search start position")
+			require.False(t, moerr.IsMoErrCode(err, moerr.ErrRegexpIndexOutOfBounds))
 		})
 	}
 }
 
 func Test_BuiltIn_RegexpEndPositionBounds(t *testing.T) {
 	rs := newOpBuiltInRegexp().regMap
-	checkPositionError := func(t *testing.T, err error, pos, length int64) {
+	checkPositionError := func(t *testing.T, err error, function string, pos int64) {
 		t.Helper()
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
-		require.Contains(t, err.Error(), fmt.Sprintf("Search start position: %d, Search string length: %d", pos, length))
+		var e *moerr.Error
+		require.ErrorAs(t, err, &e)
+		if function != "regexp_instr" && pos < 1 {
+			require.EqualValues(t, 1583, e.MySQLCode())
+			require.Equal(t, "42000", e.SqlState())
+			require.Equal(t, fmt.Sprintf("Incorrect parameters in the call to native function '%s'", function), e.Error())
+		} else {
+			require.EqualValues(t, 3686, e.MySQLCode())
+			require.Equal(t, "HY000", e.SqlState())
+			require.Equal(t, "Index out of bounds in regular expression search.", e.Error())
+		}
 	}
 	for _, tc := range []struct {
 		name, subject, pattern string
@@ -225,17 +233,17 @@ func Test_BuiltIn_RegexpEndPositionBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, pos := range []int64{math.MinInt64, -1, 0, tc.length + 2, math.MaxInt64} {
 				_, _, err := rs.regularSubstrWithMode(tc.pattern, tc.subject, pos, 1, tc.binary)
-				checkPositionError(t, err, pos, tc.length)
+				checkPositionError(t, err, "regexp_substr", pos)
 				_, err = rs.regularReplaceWithMode(tc.pattern, tc.subject, "X", pos, 1, tc.binary)
-				checkPositionError(t, err, pos, tc.length)
+				checkPositionError(t, err, "regexp_replace", pos)
 			}
 			for _, pos := range []int64{math.MinInt64, -1, 0} {
 				_, err := rs.regularInstrWithMode(tc.pattern, tc.subject, pos, 1, 0, tc.binary)
-				checkPositionError(t, err, pos, tc.length)
+				checkPositionError(t, err, "regexp_instr", pos)
 			}
 			if tc.length > 0 {
 				_, err := rs.regularInstrWithMode(tc.pattern, tc.subject, tc.length+1, 1, 0, tc.binary)
-				checkPositionError(t, err, tc.length+1, tc.length)
+				checkPositionError(t, err, "regexp_instr", tc.length+1)
 			}
 		})
 	}
@@ -244,7 +252,7 @@ func Test_BuiltIn_RegexpEndPositionBounds(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 3, index)
 	_, err = rs.regularInstr("$", "ab", 3, 1, 0)
-	checkPositionError(t, err, 3, 2)
+	checkPositionError(t, err, "regexp_instr", 3)
 	index, err = rs.regularInstr("(?<=a)b", "ab", 2, 1, 0)
 	require.NoError(t, err)
 	require.Zero(t, index)
@@ -292,15 +300,10 @@ func Test_BuiltIn_RegexpEndPositionArgumentErrors(t *testing.T) {
 	op := newOpBuiltInRegexp()
 	for _, tc := range []struct {
 		name, pattern, matchType string
-		substrOccurrence         int64
-		replaceOccurrence        int64
-		wantError                string
 	}{
-		{name: "empty_pattern", substrOccurrence: 1, replaceOccurrence: 1},
-		{name: "invalid_pattern", pattern: "[", substrOccurrence: 1, replaceOccurrence: 1},
-		{name: "invalid_match_type", pattern: ".", matchType: "z", substrOccurrence: 1, replaceOccurrence: 1, wantError: "invalid match_type"},
-		{name: "ordinary_occurrence", pattern: "$", substrOccurrence: 0, replaceOccurrence: -1, wantError: "return occurrence"},
-		{name: "extended_occurrence", pattern: "(?<=b)$", substrOccurrence: 0, replaceOccurrence: -1, wantError: "return occurrence"},
+		{name: "empty_pattern"},
+		{name: "invalid_pattern", pattern: "["},
+		{name: "invalid_match_type", pattern: ".", matchType: "z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			subject := NewFunctionTestInput(text, []string{"ab"}, nil)
@@ -310,23 +313,23 @@ func Test_BuiltIn_RegexpEndPositionArgumentErrors(t *testing.T) {
 			result := NewFunctionTestResult(text, false, nil, nil)
 
 			substr := NewFunctionTestCase(proc, []FunctionTestInput{
-				subject, pattern, pos, NewFunctionTestInput(integer, []int64{tc.substrOccurrence}, nil), matchType,
+				subject, pattern, pos, NewFunctionTestInput(integer, []int64{1}, nil), matchType,
 			}, result, op.builtInRegexpSubstr)
 			defer substr.Free()
 			_, substrErr := substr.DebugRun()
 
 			replace := NewFunctionTestCase(proc, []FunctionTestInput{
 				subject, pattern, NewFunctionTestInput(text, []string{"X"}, nil),
-				pos, NewFunctionTestInput(integer, []int64{tc.replaceOccurrence}, nil), matchType,
+				pos, NewFunctionTestInput(integer, []int64{1}, nil), matchType,
 			}, result, op.builtInRegexpReplace)
 			defer replace.Free()
 			_, replaceErr := replace.DebugRun()
 
-			for _, err := range []error{substrErr, replaceErr} {
+			for fn, err := range map[string]error{"regexp_substr": substrErr, "regexp_replace": replaceErr} {
 				require.Error(t, err)
-				require.NotContains(t, err.Error(), "Search start position")
-				if tc.wantError != "" {
-					require.ErrorContains(t, err, tc.wantError)
+				require.False(t, moerr.IsMoErrCode(err, moerr.ErrRegexpIndexOutOfBounds))
+				if tc.matchType != "" {
+					require.EqualError(t, err, "Incorrect arguments to "+fn)
 				}
 			}
 		})
@@ -465,7 +468,7 @@ func Test_BuiltIn_RegexpReplaceCaptureTemplate(t *testing.T) {
 	want := []byte{'[', 0x00, ']', '[', 0xff, ']', '[', 0xc3, ']', '[', 0x28, ']'}
 	require.Equal(t, string(want), got, "binary captures preserve NUL and invalid UTF-8 bytes")
 
-	pureMatchType, err := getPureMatchType("i")
+	pureMatchType, err := getPureMatchType("regexp_like", "i")
 	require.NoError(t, err)
 	got, err = op.regMap.regularReplaceWithMatchType(
 		string([]byte{0xe9}), string([]byte{0xc9}), "<$0>", 1, 1, true, pureMatchType)
@@ -517,7 +520,7 @@ func Test_BuiltIn_RegexpValueFunctionsHonorMatchType(t *testing.T) {
 	op := newOpBuiltInRegexp()
 	pureMatchType := func(input string) string {
 		t.Helper()
-		pure, err := getPureMatchType(input)
+		pure, err := getPureMatchType("regexp_like", input)
 		require.NoError(t, err, input)
 		return pure
 	}
@@ -673,11 +676,11 @@ func TestRegexpMatchTypeParser(t *testing.T) {
 		{input: "ic", want: ""},
 		{input: "ci", want: "i"},
 	} {
-		got, err := getPureMatchType(tc.input)
+		got, err := getPureMatchType("regexp_like", tc.input)
 		require.NoError(t, err, tc.input)
 		require.Equal(t, tc.want, got, tc.input)
 	}
-	_, err := getPureMatchType("z")
+	_, err := getPureMatchType("regexp_like", "z")
 	require.Error(t, err)
 }
 
@@ -1752,10 +1755,10 @@ func Test_BuiltIn_RegexpEmptySubject(t *testing.T) {
 	}
 
 	_, err = op.regMap.regularInstr("^$", "", 1, 0, 0)
-	require.Error(t, err)
+	require.NoError(t, err)
 	_, err = op.regMap.regularInstr("^$", "", 1, 1, -1)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongArguments), err)
 	_, err = op.regMap.regularInstr("^$", "", 1, 1, 2)
 	require.Error(t, err)
 	_, err = op.regMap.regularInstr("*", "", 1, 1, 0)
@@ -1775,7 +1778,7 @@ func Test_BuiltIn_RegexpEmptySubject(t *testing.T) {
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.pattern}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{-1}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-1}, nil),
 			}
 			tcc := NewFunctionTestCase(proc, inputs,
 				NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil),
@@ -1783,12 +1786,12 @@ func Test_BuiltIn_RegexpEmptySubject(t *testing.T) {
 			defer tcc.Free()
 			_, err := tcc.DebugRun()
 			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongArguments), err)
 		})
 	}
 
 	_, _, err = op.regMap.regularSubstr("^$", "", 1, 0)
-	require.Error(t, err)
+	require.NoError(t, err)
 	_, _, err = op.regMap.regularSubstr("*", "", 1, 1)
 	require.Error(t, err)
 }
@@ -3456,4 +3459,26 @@ func (rs *regexpSet) regularMatchForLikeOp(pat, str []byte) (bool, error) {
 
 func (rs *regexpSet) regularMatchForLikeOpWithEscape(pat, str []byte, escape rune, escapeEnabled bool, fold likeFoldMode) (bool, error) {
 	return rs.likeMatchFn(context.Background(), false, escape, escapeEnabled, fold)(str, pat)
+}
+
+func TestRegexpOccurrenceSemantics(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, pattern := range []string{"a", "(?=a)a"} {
+		for _, n := range []int64{math.MinInt64, -1, 0, 1} {
+			at, err := rs.regularInstr(pattern, "baa", 1, n, 0)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, at)
+			found, got, err := rs.regularSubstr(pattern, "baa", 1, n)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, "a", got)
+			replaced, err := rs.regularReplace(pattern, "baa", "X", 1, n)
+			require.NoError(t, err)
+			if n == 0 {
+				require.Equal(t, "bXX", replaced)
+			} else {
+				require.Equal(t, "bXa", replaced)
+			}
+		}
+	}
 }

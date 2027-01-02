@@ -233,7 +233,7 @@ type Config struct {
 	// RPC rpc config used to build txn sender
 	RPC rpc.Config `toml:"rpc"`
 
-	// Security has the certificate files for mutual TLS with the TN.
+	// Security sets which connections from and to this CN use mutual TLS.
 	Security morpc.SecurityConfig `toml:"security"`
 
 	// Cluster configuration

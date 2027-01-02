@@ -7631,6 +7631,7 @@ func Test_statement_type(t *testing.T) {
 		kases := []kase{
 			{&tree.CreateTable{}},
 			{&tree.CreateTable{IsAsSelect: true}},
+			{&tree.RefreshMaterializedView{}},
 			{&tree.RenameTable{}},
 			{&tree.PrepareStmt{Stmt: &tree.RenameTable{}}},
 			{&tree.PrepareString{Sql: "rename table old_name to new_name"}},
@@ -11387,6 +11388,12 @@ func Test_getExplainOption(t *testing.T) {
 	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "text"}})
 	require.Nil(t, err)
 	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TEXT)
+
+	for _, format := range []string{"TREE", "'TrEe'", `"tree"`} {
+		option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: format}})
+		require.NoError(t, err)
+		require.Equal(t, explain.EXPLAIN_FORMAT_TEXT, option.Format)
+	}
 
 	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "json"}})
 	require.Nil(t, err)

@@ -86,6 +86,9 @@ func NewScanMoTables(checkpoints []CheckpointLocation, end types.TS, fs fileserv
 				return err
 			}
 		}
+		// Keep the checkpoint listing across passes, but release the filtered
+		// tombstone batches on every exit, including a failed visitor.
+		defer source.Close()
 		for _, stats := range data {
 			for i := range stats.BlkCnt() {
 				if ctx.Err() != nil {
@@ -420,21 +423,29 @@ func (t *TableSnapshots) databaseSnapshotsLocked(dbID uint64) []types.TS {
 	return t.byDatabase[dbID]
 }
 
+func (t *TableSnapshots) parentLocked(table *tableInfo) *tableInfo {
+	if table.owner.parentID == 0 {
+		return nil
+	}
+	parent := t.infoLocked(table.dbID, table.owner.parentID)
+	if parent == nil || parent.dbID != table.dbID || parent.accountID != table.accountID {
+		return nil
+	}
+	return parent
+}
+
 func (t *TableSnapshots) pitrOfTableLocked(table *tableInfo) *types.TS {
 	dbID, accountID := table.dbID, table.accountID
 	ts := t.pitr.GetTS(accountID, dbID, table.tid)
 	// Legacy table policies used the stable logical ID. A physical index
 	// can also inherit its partition's or the partitioned table's policy.
-	for depth := 0; depth <= 2 && table != nil && table.dbID == dbID && table.accountID == accountID; depth++ {
+	for depth := 0; depth <= 2 && table != nil; depth++ {
 		for _, id := range []uint64{table.tid, table.owner.logicalID} {
 			if bounds := t.pitr.tables[id]; id != 0 && len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
 				ts = bounds[0]
 			}
 		}
-		if table.owner.parentID == 0 {
-			break
-		}
-		table = t.infoLocked(dbID, table.owner.parentID)
+		table = t.parentLocked(table)
 	}
 	return &ts
 }
@@ -479,9 +490,24 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 		}
 		catalogPITR := t.minPitr
 		hasDatabaseHistory := !catalogPITR.IsEmpty()
+		// An index can outlive its partition and the physical table that
+		// links it to a logical PITR. Keep that path until its last user expires.
+		parents := make(map[uint64]struct{})
+		keepParents := func(child *tableInfo) {
+			for parent := t.parentLocked(child); parent != nil; parent = t.parentLocked(parent) {
+				if _, kept := parents[parent.tid]; kept {
+					break
+				}
+				parents[parent.tid] = struct{}{}
+			}
+		}
+		for _, table := range t.live.infos {
+			keepParents(table)
+		}
 		var drop []*tableInfo
 		for _, table := range sm.tableIDIndex {
 			if table.deleteAt.IsEmpty() || table.deleteAt.GT(&end) {
+				keepParents(table)
 				continue
 			}
 			if t.live.ids.Contains(table.tid) {
@@ -495,6 +521,7 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 				continue
 			}
 			if t.ActiveSnapshotRefers(table.createAt, table.deleteAt) {
+				keepParents(table)
 				continue
 			}
 			snapshots, ts := slices.Concat(
@@ -514,11 +541,16 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 				snapshots = append(append(snapshots, catalogs...), t.snapshots.unscopedDatabaseCatalog...)
 				ts = &catalogPITR
 			}
-			if !isSnapshotRefers(table, sortAndDedupTS(snapshots), ts) {
+			if isSnapshotRefers(table, sortAndDedupTS(snapshots), ts) {
+				keepParents(table)
+			} else {
 				drop = append(drop, table)
 			}
 		}
 		for _, table := range drop {
+			if _, kept := parents[table.tid]; kept {
+				continue
+			}
 			sm.removeTableLocked(table)
 			if len(sm.objects[table.tid]) > 0 {
 				if sm.pendingSnapshotTables == nil {
@@ -539,19 +571,10 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 	return nil
 }
 
-// ErrNotFlushed means that SnapshotMeta cannot be updated with a checkpoint yet. It
-// can be when a newer checkpoint exists.
-var ErrNotFlushed = moerr.NewInternalErrorNoCtx("rows that were deleted after the checkpoint are not flushed yet")
-
-// loadDroppedTables reads the rows of mo_tables that the tombstones delete, and
-// returns the tables by ID. GC did not delete the objects of these rows, because
-// they were not dropped before the tombstones.
-// If rebuild is set, GC has no state of an earlier run. Then it may have deleted the
-// object of a table that was dropped long ago, and the table is left out.
-// A tombstone object can have rows from after the end of the checkpoint, and they
-// can delete rows of an object that was created after it. If that object has no file
-// yet, the error is ErrNotFlushed.
-func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []tombstone, end types.TS, rebuild bool) (map[uint64]*tableInfo, error) {
+// loadDroppedTables resolves only tombstones committed within the scan window.
+// Their target rows must be readable unless a rebuild encounters objects that
+// an earlier GC already deleted.
+func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []tombstone, rebuild bool) (map[uint64]*tableInfo, error) {
 	slices.SortFunc(rows, func(a, b tombstone) int { return a.rowid.Compare(&b.rowid) })
 	dropped := make(map[uint64]*tableInfo)
 	var current objectio.ObjectId
@@ -577,10 +600,6 @@ func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []t
 				logutil.Warn("GC-Dropped-Tables-Not-Found", zap.String("object", name.String()), zap.Int("tables", n))
 				rows = rows[n:]
 				continue
-			}
-			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) &&
-				!slices.ContainsFunc(rows[:n], func(row tombstone) bool { return row.ts.LE(&end) }) {
-				return nil, ErrNotFlushed
 			}
 			if err != nil {
 				return nil, err

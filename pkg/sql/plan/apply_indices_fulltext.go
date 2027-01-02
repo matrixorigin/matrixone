@@ -1084,6 +1084,20 @@ func (builder *QueryBuilder) fullTextCandidateLimitRule(
 	return true, true
 }
 
+// boundedFulltextCandidateLimit builds LIMIT+OFFSET for fulltext search pushdown,
+// declining when the literal sum exceeds math.MaxInt32 so deep pagination falls back
+// to unbounded streaming instead of silently clamping at MaxInt32.
+func boundedFulltextCandidateLimit(limit, offset *plan.Expr) (*plan.Expr, bool) {
+	bound, ok := buildCandidateLimit(limit, offset)
+	if !ok {
+		return nil, false
+	}
+	if lit, isLit := getLiteralUint64(bound); isLit && lit > math.MaxInt32 {
+		return nil, false
+	}
+	return bound, true
+}
+
 // candidateLimitForRule returns the LIMIT+OFFSET bound for a fulltext search admitted by
 // fullTextCandidateLimitRule, or nil when the rule or the LIMIT expression declines.
 func candidateLimitForRule(ok, literalOnly bool, limit, offset *plan.Expr) *plan.Expr {
@@ -1095,7 +1109,7 @@ func candidateLimitForRule(ok, literalOnly bool, limit, offset *plan.Expr) *plan
 			return nil
 		}
 	}
-	bound, _ := buildCandidateLimit(limit, offset)
+	bound, _ := boundedFulltextCandidateLimit(limit, offset)
 	return bound
 }
 
@@ -1268,8 +1282,15 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	ftnode.TableDef.Cols[0].Typ.Scale = pkType.Scale
 
 	// Register the TVF's output column names for EXPLAIN/name resolution.
+	// Covered INCLUDE coldefs carry slot-bound internal attr names (__mo_ft_include_<j>)
+	// on TableDef.Cols to prevent collisions with __mo_ft_doc_id/__mo_ft_score, while
+	// EXPLAIN displays the user-facing INCLUDE column names.
 	for colPos, colDef := range ftnode.TableDef.Cols {
-		builder.nameByColRef[[2]int32{ftTag, int32(colPos)}] = "mo_fulltext_alias_0." + colDef.Name
+		displayName := colDef.Name
+		if colPos >= 2 && colPos-2 < len(incCols) {
+			displayName = incCols[colPos-2]
+		}
+		builder.nameByColRef[[2]int32{ftTag, int32(colPos)}] = "mo_fulltext_alias_0." + displayName
 	}
 
 	// Keep the default score-DESC SORT unless an ancestor explicit order makes it
@@ -1359,6 +1380,23 @@ func isProjIndexPosition(projids []int32, i int32) bool {
 	return false
 }
 
+// fulltext2ProjectedScore reports whether an ORDER BY column is the score
+// output of a PROJECT. ColPos on the ORDER BY expression is an output
+// position, not the input score position; resolving it through ProjectList
+// keeps the early candidate cutoff tied to the actual fulltext2 score.
+func fulltext2ProjectedScore(project *plan.Node, orderExpr *plan.Expr, scoreTag int32) bool {
+	if project == nil || len(project.BindingTags) != 1 || orderExpr == nil {
+		return false
+	}
+	keyCol := orderExpr.GetCol()
+	if keyCol == nil || keyCol.RelPos != project.BindingTags[0] || keyCol.ColPos < 0 ||
+		int(keyCol.ColPos) >= len(project.ProjectList) {
+		return false
+	}
+	scoreCol := project.ProjectList[keyCol.ColPos].GetCol()
+	return scoreCol != nil && scoreCol.RelPos == scoreTag && scoreCol.ColPos == 1
+}
+
 // coveredFulltext2ScoreLimit is called only after exact predicate and projection
 // coverage has been proved. OFFSET remains on the outer sort; the search keeps
 // LIMIT+OFFSET score-ranked candidates, including legal arbitrary cutoff ties. A sort
@@ -1379,7 +1417,7 @@ func (builder *QueryBuilder) coveredFulltext2ScoreLimit(nodeID int32, projNode, 
 			return nil
 		}
 	}
-	bound, ok := buildCandidateLimit(limit, offset)
+	bound, ok := boundedFulltextCandidateLimit(limit, offset)
 	if !ok {
 		return nil
 	}
@@ -1395,9 +1433,68 @@ func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *pl
 		len(sortNode.Children) != 1 || len(sortNode.OrderBy) == 0 || len(sortNode.FilterList) != 0 {
 		return
 	}
-	bound, ok := buildCandidateLimit(sortNode.Limit, sortNode.Offset)
+	bound, ok := boundedFulltextCandidateLimit(sortNode.Limit, sortNode.Offset)
 	if !ok || !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 		return
+	}
+	// A covered rewrite can leave the explicit score sort directly above the
+	// search scan. In that shape the projection that originally sat between
+	// the sort and scan has already been bypassed, so the chained-shape check
+	// below cannot see the equivalent score key. The direct shape is safe only
+	// when the sort key is the search scan's score column and the scan has no
+	// competing pagination or residual filter.
+	if len(sortNode.Children) == 1 {
+		search := builder.qry.Nodes[sortNode.Children[0]]
+		if search.NodeType == plan.Node_INDEX_SEARCH_SCAN &&
+			search.IndexSearchScan != nil &&
+			search.IndexSearchScan.GetIndex() != nil &&
+			catalog.IsFullText2IndexAlgo(search.IndexSearchScan.GetIndex().GetIndexAlgo()) &&
+			search.IndexSearchScan.CandidateLimit == nil &&
+			search.Limit == nil && search.Offset == nil && search.RankOption == nil &&
+			len(search.FilterList) == 0 {
+			keyCol := sortNode.OrderBy[0].Expr.GetCol()
+			if len(search.BindingTags) == 1 && keyCol != nil &&
+				keyCol.RelPos == search.BindingTags[0] && keyCol.ColPos == 1 {
+				search.IndexSearchScan.CandidateLimit = bound
+				return
+			}
+		}
+	}
+	// During the post-order index walk the parent SORT can still point at the
+	// rewritten PROJECT while that PROJECT already points directly at the
+	// covered search scan. This is the same safe score-only shape with one
+	// projection node left in between.
+	if len(sortNode.Children) == 1 {
+		project := builder.qry.Nodes[sortNode.Children[0]]
+		if project.NodeType == plan.Node_PROJECT &&
+			len(project.Children) == 1 && len(project.FilterList) == 0 &&
+			project.Limit == nil && project.Offset == nil && project.RankOption == nil {
+			search := builder.qry.Nodes[project.Children[0]]
+			if search.NodeType == plan.Node_INDEX_SEARCH_SCAN &&
+				search.IndexSearchScan != nil &&
+				search.IndexSearchScan.GetIndex() != nil &&
+				catalog.IsFullText2IndexAlgo(search.IndexSearchScan.GetIndex().GetIndexAlgo()) &&
+				search.IndexSearchScan.CandidateLimit == nil &&
+				search.Limit == nil && search.Offset == nil && search.RankOption == nil &&
+				len(search.FilterList) == 0 {
+				if len(search.BindingTags) == 1 &&
+					fulltext2ProjectedScore(project, sortNode.OrderBy[0].Expr, search.BindingTags[0]) {
+					allFromSearch := true
+					for _, expr := range project.ProjectList {
+						col := expr.GetCol()
+						if col == nil || col.RelPos != search.BindingTags[0] {
+							allFromSearch = false
+							break
+						}
+					}
+					if !allFromSearch {
+						return
+					}
+					search.IndexSearchScan.CandidateLimit = bound
+					return
+				}
+			}
+		}
 	}
 	keyCol := sortNode.OrderBy[0].Expr.GetCol()
 	project := builder.qry.Nodes[sortNode.Children[0]]

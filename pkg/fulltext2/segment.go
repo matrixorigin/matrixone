@@ -315,6 +315,83 @@ func (p *termPostings) materializeTfs() []uint8 {
 	return out
 }
 
+// materializeDocIDsChecked decodes all posting blocks and returns an error if any
+// block is truncated or yields an out-of-range ordinal (used by MERGE/ReconstructLiveDocs).
+func (p *termPostings) materializeDocIDsChecked(docLimit int64) ([]int64, error) {
+	if p.docIDs != nil {
+		return p.docIDs, nil
+	}
+	out := make([]int64, p.ndoc)
+	var scratch [BlockSize]uint8
+	for b := 0; b < p.nblk(); b++ {
+		lo := b * BlockSize
+		want := p.blockLen(b)
+		got := p.fillBlock(b, out[lo:], scratch[:])
+		if got != want {
+			return nil, moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d (decoded %d/%d docs)", b, got, want)
+		}
+		if docLimit > 0 && got > 0 && (out[lo] < 0 || out[lo+got-1] >= docLimit) {
+			return nil, moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d ordinal out of range [0,%d)", b, docLimit)
+		}
+	}
+	return out, nil
+}
+
+// materializeTfsChecked decodes all tf bytes and returns an error if any block is truncated.
+func (p *termPostings) materializeTfsChecked() ([]uint8, error) {
+	if p.tfs != nil {
+		return p.tfs, nil
+	}
+	out := make([]uint8, p.ndoc)
+	var scratch [BlockSize]int64
+	for b := 0; b < p.nblk(); b++ {
+		lo := b * BlockSize
+		want := p.blockLen(b)
+		got := p.fillBlock(b, scratch[:], out[lo:])
+		if got != want {
+			return nil, moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d tf bytes (decoded %d/%d docs)", b, got, want)
+		}
+	}
+	return out, nil
+}
+
+// materializePositionsChecked decodes per-doc token positions and returns an error on
+// truncated or malformed varints instead of silently dropping remaining positions.
+func (p *termPostings) materializePositionsChecked() ([][]int32, error) {
+	if p.positions != nil {
+		return p.positions, nil
+	}
+	df := p.df()
+	out := make([][]int32, df)
+	off := 0
+	for i := 0; i < df; i++ {
+		if off >= len(p.posRaw) {
+			return nil, moerr.NewInternalErrorNoCtxf("fulltext2: truncated positions at doc %d/%d", i, df)
+		}
+		pc, n := binary.Uvarint(p.posRaw[off:])
+		if n <= 0 {
+			return nil, moerr.NewInternalErrorNoCtxf("fulltext2: corrupt position count varint at doc %d", i)
+		}
+		off += n
+		if pc > uint64(len(p.posRaw)-off) {
+			return nil, moerr.NewInternalErrorNoCtxf("fulltext2: position count %d exceeds remaining bytes %d", pc, len(p.posRaw)-off)
+		}
+		doc := make([]int32, pc)
+		var pp int32
+		for m := uint64(0); m < pc; m++ {
+			g, k := binary.Uvarint(p.posRaw[off:])
+			if k <= 0 {
+				return nil, moerr.NewInternalErrorNoCtxf("fulltext2: corrupt position gap varint at doc %d pos %d", i, m)
+			}
+			off += k
+			pp += int32(g)
+			doc[m] = pp
+		}
+		out[i] = doc
+	}
+	return out, nil
+}
+
 // materializePositions decodes this term's per-doc token positions (df entries):
 // the build-side stored [][]int32 as-is, or the loaded-side compressed posRaw
 // (delta+varint) transiently. Positions are NOT resident on a loaded segment, so a

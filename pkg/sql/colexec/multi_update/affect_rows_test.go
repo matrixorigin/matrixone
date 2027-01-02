@@ -18,11 +18,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -141,6 +146,90 @@ func TestFilterODKUPhysicalRowsFastPathAndMalformedMetadata(t *testing.T) {
 		AffectedRowsWeightCol: &badWeightCol,
 	}, input)
 	require.ErrorContains(t, err, "invalid ODKU affected-row weight column")
+}
+
+func TestS3UpdateChangedRowsTransferredToFlush(t *testing.T) {
+	_, ctrl, proc := prepareTestCtx(t, true)
+	defer proc.Free()
+	mp := proc.Mp()
+	input, _ := prepareUpdateTestBatchs(mp, testS3BatchCount, testS3BatchRows, false, false)
+	child := colexec.NewMockOperator().WithBatchs(input)
+	defer child.Free(proc, false, nil)
+
+	ctxs := prepareTestUpdateMultiUpdateCtx(false, false)
+	ctxs[0].ChangedRowsCol = ptrTo(len(input[0].Vecs))
+	for _, bat := range input {
+		marker := vector.NewVec(types.T_bool.ToType(), mp)
+		bat.Vecs = append(bat.Vecs, marker)
+		for row := 0; row < bat.RowCount(); row++ {
+			require.NoError(t, vector.AppendFixed(marker, row%2 == 0, false, mp))
+		}
+	}
+	writer := &MultiUpdate{Action: UpdateWriteS3, MultiUpdateCtx: ctxs}
+	defer writer.Free(proc, false, nil)
+	writer.AppendChild(child)
+	require.NoError(t, writer.Prepare(proc))
+
+	// The flush models the coordinator's only counted operator: it consumes
+	// both the ordinary block metadata and the logical count from the writer.
+	relation := mock_frontend.NewMockRelation(ctrl)
+	relation.EXPECT().GetTableName().Return(ctxs[0].TableDef.Name).AnyTimes()
+	relation.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).MinTimes(1)
+	relation.EXPECT().Write(gomock.Any(), gomock.Any(), colexec.CNS3ResultAttrs).Return(nil).Times(1)
+	flush := newAffectRowsTestOp(actionUpdate, false)
+	flush.Action = UpdateFlushS3Info
+	flush.MultiUpdateCtx = ctxs
+	flush.ctr.sources = map[uint64]engine.Relation{ctxs[0].TableDef.TblId: relation}
+	flush.OpAnalyzer = process.NewAnalyzer(0, false, false, "s3-update-changed-rows-test")
+	flush.AppendChild(writer)
+
+	for range len(input) + 1 {
+		res, err := vm.Exec(flush, proc)
+		require.NoError(t, err)
+		require.Same(t, batch.EmptyBatch, res.Batch)
+	}
+	res, err := vm.Exec(flush, proc)
+	require.NoError(t, err)
+	require.NotNil(t, res.Batch)
+	require.Contains(t, vector.MustFixedColWithTypeCheck[uint8](res.Batch.Vecs[0]), uint8(actionAffectedRows))
+	require.EqualValues(t, 3, flush.GetAffectedRows(), "three changes, not six physical inserts")
+	require.Zero(t, writer.GetAffectedRows(), "the writer must not publish the count a second time")
+	require.Zero(t, writer.takeS3AffectedRows(), "the pending count must have been drained")
+
+	// Once the writer has ended there is no second control record.
+	res, err = vm.Exec(flush, proc)
+	require.NoError(t, err)
+	require.Nil(t, res.Batch)
+	require.EqualValues(t, 3, flush.GetAffectedRows())
+}
+
+func TestHasSingleTargetChangedRows(t *testing.T) {
+	indexed := prepareTestUpdateMultiUpdateCtx(true, false)
+	main, index := indexed[0], indexed[1]
+	main.ChangedRowsCol = ptrTo(8)
+	index.TableDef.FeatureFlag |= features.IndexTable
+	require.True(t, hasSingleTargetChangedRows(indexed), "an index leg is not a second SQL target")
+
+	other := *main
+	require.False(t, hasSingleTargetChangedRows([]*MultiUpdateCtx{main, &other}))
+	for _, tc := range []struct {
+		name   string
+		modify func(*MultiUpdateCtx)
+	}{
+		{"found rows", func(ctx *MultiUpdateCtx) { ctx.ChangedRowsCol = nil }},
+		{"partitioned", func(ctx *MultiUpdateCtx) { ctx.TableDef.FeatureFlag |= features.Partitioned }},
+		{"physical partition", func(ctx *MultiUpdateCtx) { ctx.TableDef.FeatureFlag |= features.Partition }},
+		{"multi-target dedup", func(ctx *MultiUpdateCtx) { ctx.DedupByTargetRowID = true }},
+		{"semantic selectors", func(ctx *MultiUpdateCtx) { ctx.AffectedRowsCols = []int{8} }},
+		{"physical count suppressed", func(ctx *MultiUpdateCtx) { ctx.SuppressPhysicalAffectedRows = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := prepareTestUpdateMultiUpdateCtx(false, false)[0]
+			ctx.ChangedRowsCol = ptrTo(5)
+			tc.modify(ctx)
+			require.False(t, hasSingleTargetChangedRows([]*MultiUpdateCtx{ctx}))
+		})
+	}
 }
 
 func TestS3ODKUAffectedRowsTransferredToFlush(t *testing.T) {
