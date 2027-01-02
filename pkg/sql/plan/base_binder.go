@@ -963,12 +963,11 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 
 	if b.ctx.timeTag > 0 && (col == TimeWindowStart || col == TimeWindowEnd) {
 		colPos := int32(len(b.ctx.times))
-		typ := plan.Type{Id: int32(types.T_timestamp), NotNullable: true}
+		typ := plan.Type{Id: int32(types.T_timestamp)}
 		if b.ctx.timeBoundaryType != nil {
 			typ = *DeepCopyType(b.ctx.timeBoundaryType)
-			typ.NotNullable = true
 		}
-		expr = plan.NewColExpr(typ, b.ctx.timeTag, colPos, col)
+		expr = plan.NewColExpr(timeWindowOutputType(typ, col), b.ctx.timeTag, colPos, col)
 		b.ctx.timeByAst[key] = colPos
 		b.ctx.times = append(b.ctx.times, expr)
 		return

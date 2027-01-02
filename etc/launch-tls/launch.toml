@@ -1,0 +1,14 @@
+# Local launch with mutual TLS between the nodes. Start from the repo root:
+#   ./etc/launch-tls/gen-certs.sh
+#   ./mo-service -launch etc/launch-tls/launch.toml
+logservices = [
+    "./etc/launch-tls/log.toml",
+]
+
+tnservices = [
+    "./etc/launch-tls/tn.toml"
+]
+
+cnservices = [
+    "./etc/launch-tls/cn.toml"
+]

@@ -1318,7 +1318,7 @@ type BindContext struct {
 	// for ONLY_FULL_GROUP_BY correlation checks.
 	pendingAggregateQuery bool
 
-	// timeBoundaryType is the public type for _wstart/_wend. It is filled once
+	// timeBoundaryType is the shared carrier type for _wstart/_wend. It is filled once
 	// the time-window grouping key is bound, before the SELECT projection binds
 	// boundary column references.
 	timeBoundaryType *plan.Type
