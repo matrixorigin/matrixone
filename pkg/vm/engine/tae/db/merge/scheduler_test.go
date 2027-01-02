@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 )
@@ -495,6 +496,82 @@ func TestVacuumBackpressure(t *testing.T) {
 	require.Empty(t, executor.tasks)
 	sched.doSched(gen, supp.todo)
 	require.NotContains(t, sched.supps, table.ID())
+}
+
+func TestL0MergeWithOutstandingReservation(t *testing.T) {
+	// Model a wide IVF entry table using metadata only. With 9 GiB of
+	// headroom and 5 GiB held by other work, only 1 GiB is admissible.
+	const held = 5 << 30
+	rc := rscthrottler.NewMemThrottler(t.Name(), 0.75,
+		rscthrottler.WithSpecializedForMerge(),
+		rscthrottler.WithMemorySampleForTesting(32<<30, 15<<30))
+	_, ok := rc.Acquire(held)
+	require.True(t, ok)
+	require.Equal(t, int64(4<<30), rc.Available())
+
+	table := &reservationProbeTable{MergeTable: reservationProbeBaseTable(9030)}
+	for i := range int32(469) {
+		table.stats = append(table.stats, newTestObjectStats(t, i, i+1, 64<<20, 21000, 0, nil, 0))
+	}
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, newFakeClock())
+	sched.PatchTestRscController(rc)
+	supp := sched.supps[table.ID()]
+	supp.baseTrigger = NewMMsgTaskTrigger(table).WithL0(DefaultLayerZeroOpts.Clone())
+	sched.doSched(newMergeSchedulerGeneration(), supp.todo)
+	require.Len(t, executor.tasks, 1, "a smaller L0 batch fits alongside the existing reservation")
+	task := <-executor.tasks
+	require.GreaterOrEqual(t, len(task.objs), 2)
+	require.Equal(t, mergesort.EstimateMergeSize(IterStats(task.objs)), task.eSize)
+	require.Equal(t, sumOsize(task.objs), task.oSize)
+	require.Equal(t, int64(4<<30)-int64(task.eSize), rc.Available())
+	require.Positive(t, task.eSize)
+	require.LessOrEqual(t, task.eSize, 1<<30)
+	task.doneCB.OnExecDone(nil)
+	require.Equal(t, int64(4<<30), rc.Available())
+	require.Equal(t, int64(9<<30), rc.Release(held))
+}
+
+type rejectResizeProbe struct {
+	reservationProbeRSC
+	hint int64
+}
+
+func (r *rejectResizeProbe) Acquire(ask int64) (int64, bool) {
+	r.decisions = append(r.decisions, reservationProbeDecision{ask: ask})
+	return r.hint, false
+}
+
+func TestL0MergeResizeDenied(t *testing.T) {
+	var objs []*objectio.ObjectStats
+	for i := range int32(3) {
+		objs = append(objs, newTestObjectStats(t, i, i+1, 64<<20, 21000, 0, nil, 0))
+	}
+	pair := int64(mergesort.EstimateMergeSize(IterStats(objs[:2])))
+	for _, tc := range []struct {
+		name     string
+		auto     bool
+		hint     int64
+		attempts int
+	}{
+		{"no pair fits", true, pair - 1, 1},
+		{"budget changed before second acquire", true, pair, 2},
+		{"manual work is indivisible", false, pair, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := &rejectResizeProbe{hint: tc.hint}
+			task := mergeTask{objs: objs, eSize: mergesort.EstimateMergeSize(IterStats(objs)), autoL0: tc.auto}
+			got, ok := acquireMergeTask(rc, task)
+			require.False(t, ok)
+			require.Equal(t, task, got)
+			require.Len(t, rc.decisions, tc.attempts)
+			if tc.attempts == 2 {
+				require.Equal(t, pair, rc.decisions[1].ask)
+			}
+			require.Empty(t, rc.releases)
+		})
+	}
 }
 
 func TestBusyVacuumSlotAllowsNormalPolicy(t *testing.T) {
