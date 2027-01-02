@@ -280,38 +280,31 @@ func buildNextNumBatch[T int32 | int64](g *genNumState[int64], rbat *batch.Batch
 }
 
 func buildNextDatetimeBatch(g *genDatetimeState, rbat *batch.Batch, maxSz int, proc *process.Process) error {
-	var ok bool
-	cnt := 0
-	for cnt = 0; cnt < maxSz; cnt++ {
-		if (g.step > 0 && (g.next < g.start || g.next > g.end)) || (g.step < 0 && (g.next > g.start || g.next < g.end)) {
+	vec, mp := rbat.Vecs[0], proc.Mp()
+	asText := vec.GetType().Oid == types.T_varchar
+	// Keep the cursor local until the whole batch is ready to publish.
+	next := g.next
+	for i := 0; i < maxSz; i++ {
+		if (g.step > 0 && (next < g.start || next > g.end)) || (g.step < 0 && (next > g.start || next < g.end)) {
 			break
 		}
-		vector.AppendFixed(rbat.Vecs[0], g.next, false, proc.Mp())
-		g.next, ok = g.next.AddInterval(g.step, g.tp, types.DateTimeType)
-		if !ok {
-			return moerr.NewInvalidInputf(proc.Ctx, "invalid step '%v %v'", g.step, g.tp)
+		var err error
+		if asText {
+			err = vector.AppendBytes(vec, []byte(next.String2(g.scale)), false, mp)
+		} else {
+			err = vector.AppendFixed(vec, next, false, mp)
 		}
-	}
-	rbat.SetRowCount(cnt)
-	return nil
-}
-
-func buildNextDatetimeStringBatch(g *genDatetimeState, rbat *batch.Batch, maxSz int, proc *process.Process) error {
-	cnt := 0
-	for cnt = 0; cnt < maxSz; cnt++ {
-		if (g.step > 0 && (g.next < g.start || g.next > g.end)) || (g.step < 0 && (g.next > g.start || g.next < g.end)) {
-			break
-		}
-		if err := vector.AppendBytes(rbat.Vecs[0], []byte(g.next.String2(g.scale)), false, proc.Mp()); err != nil {
+		if err != nil {
 			return err
 		}
 		var ok bool
-		g.next, ok = g.next.AddInterval(g.step, g.tp, types.DateTimeType)
+		next, ok = next.AddInterval(g.step, g.tp, types.DateTimeType)
 		if !ok {
 			return moerr.NewInvalidInputf(proc.Ctx, "invalid step '%v %v'", g.step, g.tp)
 		}
 	}
-	rbat.SetRowCount(cnt)
+	g.next = next
+	rbat.SetRowCount(vec.Length())
 	return nil
 }
 
@@ -324,10 +317,8 @@ func (g *generateSeriesArg) call(tf *TableFunction, proc *process.Process) (vm.C
 		err = buildNextNumBatch[int32](&g.i64State, g.batch, 8192, proc)
 	case types.T_int64:
 		err = buildNextNumBatch[int64](&g.i64State, g.batch, 8192, proc)
-	case types.T_datetime:
+	case types.T_datetime, types.T_varchar:
 		err = buildNextDatetimeBatch(&g.dtState, g.batch, 8192, proc)
-	case types.T_varchar:
-		err = buildNextDatetimeStringBatch(&g.dtState, g.batch, 8192, proc)
 	}
 	if err != nil {
 		return vm.CancelResult, err

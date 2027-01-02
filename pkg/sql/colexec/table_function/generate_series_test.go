@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -329,7 +330,7 @@ func TestGenerateTimestamp(t *testing.T) {
 
 		for {
 			bat.CleanOnlyData()
-			buildNextDatetimeBatch(&gs, bat, 3, proc)
+			require.NoError(t, buildNextDatetimeBatch(&gs, bat, 3, proc))
 			if bat.RowCount() == 0 {
 				break
 			}
@@ -504,27 +505,10 @@ func TestGenerateDatetimeSeriesRejectsFixedUnitStepOverflow(t *testing.T) {
 		{name: "day", tp: types.Day},
 		{name: "week", tp: types.Week},
 	}
-	builders := []struct {
-		name   string
-		newVec func() *vector.Vector
-		build  func(*genDatetimeState, *batch.Batch, int, *process.Process) error
-	}{
-		{
-			name:   "datetime",
-			newVec: func() *vector.Vector { return vector.NewVec(types.T_datetime.ToTypeWithScale(6)) },
-			build:  buildNextDatetimeBatch,
-		},
-		{
-			name:   "varchar",
-			newVec: func() *vector.Vector { return vector.NewVec(types.T_varchar.ToType()) },
-			build:  buildNextDatetimeStringBatch,
-		},
-	}
-
 	for _, unit := range units {
 		for _, step := range []int64{1 << 58, -(1 << 58)} {
-			for _, builder := range builders {
-				name := unit.name + "/" + builder.name
+			for _, typ := range []types.Type{types.T_datetime.ToTypeWithScale(6), types.T_varchar.ToType()} {
+				name := unit.name + "/" + typ.Oid.String()
 				if step < 0 {
 					name += "/negative"
 				} else {
@@ -545,17 +529,63 @@ func TestGenerateDatetimeSeriesRejectsFixedUnitStepOverflow(t *testing.T) {
 						scale: 6,
 					}
 					bat := batch.NewWithSize(1)
-					bat.Vecs[0] = builder.newVec()
+					bat.Vecs[0] = vector.NewVec(typ)
 					owner := &generateSeriesArg{batch: bat}
 					t.Cleanup(func() { owner.free(nil, proc, false, nil) })
 
 					// A single-row call used to return nil with next unchanged,
 					// allowing the caller to request identical batches forever.
-					err := builder.build(state, bat, 1, proc)
+					err := buildNextDatetimeBatch(state, bat, 1, proc)
 					require.Error(t, err)
 					require.Contains(t, err.Error(), "invalid step")
+					require.Equal(t, start, state.next)
+					require.Zero(t, bat.RowCount())
 				})
 			}
 		}
 	}
+}
+
+func TestDatetimeSeriesBatchRetry(t *testing.T) {
+	const budget = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), budget, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	start := types.DatetimeFromClock(2020, 1, 1, 0, 0, 0, 0)
+	for _, oid := range []types.T{types.T_datetime, types.T_varchar} {
+		t.Run(oid.String(), func(t *testing.T) {
+			g := generateSeriesArg{batch: batch.NewWithSize(1)}
+			defer g.free(nil, proc, false, nil)
+			v := vector.NewOffHeapVecWithType(oid.ToType())
+			g.batch.Vecs[0] = v
+			// Let a prefix succeed before the first growth hits the pool limit.
+			require.NoError(t, v.PreExtend(1, mp))
+			n := v.Capacity() + 1
+			require.LessOrEqual(t, n, 8192)
+			end, ok := start.AddInterval(int64(n-1), types.Day, types.DateTimeType)
+			require.True(t, ok)
+			g.dtState = genDatetimeState{start: start, next: start, end: end, step: 1, tp: types.Day, scale: 0}
+			held, err := mp.Alloc(budget-int(mp.CurrNB()), true)
+			require.NoError(t, err)
+			res, err := g.call(nil, proc)
+			mp.Free(held)
+			require.Error(t, err)
+			require.Nil(t, res.Batch)
+			require.Zero(t, g.batch.RowCount())
+			require.Equal(t, start, g.dtState.next)
+			res, err = g.call(nil, proc)
+			require.NoError(t, err)
+			require.Equal(t, n, res.Batch.RowCount())
+			require.Equal(t, n, v.Length())
+			if oid == types.T_datetime {
+				require.Equal(t, start, vector.GetFixedAtWithTypeCheck[types.Datetime](v, 0))
+				require.Equal(t, end, vector.GetFixedAtWithTypeCheck[types.Datetime](v, n-1))
+			} else {
+				require.Equal(t, start.String2(0), v.GetStringAt(0))
+				require.Equal(t, end.String2(0), v.GetStringAt(n-1))
+			}
+		})
+	}
+	require.Zero(t, mp.CurrNB())
 }
