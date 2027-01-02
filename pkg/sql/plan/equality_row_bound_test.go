@@ -30,11 +30,13 @@ type equalityBoundContext struct {
 	rows        uint64
 	total       uint64
 	calls       int
+	probeLimit  uint64
 	frequencies engine.IndexPrefixFrequencies
 }
 
-func (c *equalityBoundContext) BoundEqualityRows(*plan.TableDef, *plan.ColDef, *plan.Expr) (uint64, uint64) {
+func (c *equalityBoundContext) BoundEqualityRows(_ *plan.TableDef, _ *plan.ColDef, _ *plan.Expr, limit uint64) (uint64, uint64) {
 	c.calls++
+	c.probeLimit = limit
 	return c.rows, c.total
 }
 
@@ -107,6 +109,19 @@ func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
 		require.Equal(t, 0.5, builder.tightenIndexedEquality(node, eq(0), 100000))
 	}
 	require.Equal(t, equalityRowBoundAttempts, ctx.calls)
+
+	for _, kind := range []plan.Query_StatementType{plan.Query_SELECT, plan.Query_DELETE, plan.Query_UPDATE} {
+		observer := &equalityBoundContext{}
+		b := &QueryBuilder{compCtx: observer, qry: &plan.Query{StmtType: kind}}
+		b.tightenIndexedEquality(node, eq(0), 100000)
+		require.Equal(t, 1, observer.calls)
+		if kind == plan.Query_SELECT {
+			require.Zero(t, observer.probeLimit)
+		} else {
+			require.Equal(t, uint64(30000), observer.probeLimit)
+		}
+	}
+
 }
 
 func TestIndexedEqualityPrefixFrequencyBounds(t *testing.T) {

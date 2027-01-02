@@ -108,27 +108,35 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 			return nil
 		}
 	}
+	const stateQuery = "select state from mo_catalog.mo_cdc_task where account_id=0 and task_id=?"
 	readState := func() string {
 		var state string
-		require.NoError(t, db.QueryRowContext(ctx, "select state from mo_catalog.mo_cdc_task where account_id=0 and task_id=?", taskID).Scan(&state))
+		require.NoError(t, db.QueryRowContext(ctx, stateQuery, taskID).Scan(&state))
 		return state
 	}
 	// The storage pool can use either CN. A successful transition must be
 	// visible on both before the next independent control is exercised.
-	waitCatalog := func(expected string) {
+	waitCatalogValue := func(query, expected string) {
 		t.Helper()
 		var readErr error
 		require.Eventually(t, func() bool {
 			for _, reader := range []*sql.DB{db, secondDB} {
-				var state string
-				readErr = reader.QueryRowContext(ctx, "select state from mo_catalog.mo_cdc_task where account_id=0 and task_id=?", taskID).Scan(&state)
-				if readErr != nil || state != expected {
+				var value string
+				readErr = reader.QueryRowContext(ctx, query, taskID).Scan(&value)
+				if readErr == sql.ErrNoRows {
+					return false
+				}
+				if readErr != nil || value != expected {
 					return readErr != nil
 				}
 			}
 			return true
-		}, 30*time.Second, 100*time.Millisecond, "committed catalog state must reach both CNs")
+		}, 30*time.Second, 100*time.Millisecond, "both CNs must observe %q for %s", expected, query)
 		require.NoError(t, readErr)
+	}
+	waitCatalog := func(expected string) {
+		t.Helper()
+		waitCatalogValue(stateQuery, expected)
 	}
 	withOptimisticTakeover := func(update func()) {
 		t.Helper()
@@ -319,26 +327,38 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 		"insert into mo_catalog.mo_cdc_watermark values(0, '"+taskID+"', 'db', 't', '0-0', '"+marker+"')", executor.Options{}.WithAccountID(0))
 	require.NoError(t, err)
 	result.Close()
+	const markerQuery = "select err_msg from mo_catalog.mo_cdc_watermark where account_id=0 and task_id=? and db_name='db' and table_name='t'"
+	// Either CN can serve the fenced transaction. Both owners must actually
+	// exercise the clear before the lease guard commits or rolls it back.
+	waitCatalogValue(markerQuery, marker)
 	clearErrors := func(c context.Context, tx taskservice.SqlExecutor) error {
 		if err := setState("restarting")(c, tx); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(c, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, taskID))
-		return err
-	}
-	checkMarker := func(want string) {
-		t.Helper()
-		var got string
-		require.NoError(t, db.QueryRowContext(ctx, "select err_msg from mo_catalog.mo_cdc_watermark where account_id=0 and task_id=? and db_name='db' and table_name='t'", taskID).Scan(&got))
-		require.Equal(t, want, got)
+		res, err := tx.ExecContext(c, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, taskID))
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("clearing CDC diagnostic affected %d rows, expected 1", n)
+		}
+		return nil
 	}
 	stale := owner
 	stale.Runner = first.ServiceID()
 	keepRestart := taskservice.CDCTaskTransition{Status: owner.Status}
 	require.ErrorAs(t, ts.UpdateOwnedCDCTask(ctx, stale, keepRestart, clearErrors), &mismatch)
-	checkMarker(marker)
+	for _, reader := range []*sql.DB{db, secondDB} {
+		var got string
+		require.NoError(t, reader.QueryRowContext(ctx, markerQuery, taskID).Scan(&got))
+		require.Equal(t, marker, got, "stale owner must roll back the clear")
+	}
 	require.NoError(t, ts.UpdateOwnedCDCTask(ctx, owner, keepRestart, clearErrors))
-	checkMarker("")
+	waitCatalogValue(markerQuery, "")
 	started := time.Now().Truncate(time.Second)
 	require.NoError(t, ts.UpdateOwnedCDCTask(ctx, owner,
 		taskservice.CDCTaskTransition{Status: task.TaskStatus_Running, StartedAt: started}, setState("running")))

@@ -379,12 +379,7 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 			// The executor must observe invalid input to emit its warning.
 			return nil, false, nil
 		}
-		return &plan.Expr{
-			Typ: targetType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_EnumVal{EnumVal: uint32(index)},
-			}},
-		}, true, nil
+		return plan.NewLiteralExpr(targetType, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: uint32(index)}}), true, nil
 	}
 
 	if isSetPlanType(&targetType) {
@@ -393,12 +388,7 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 			return nil, true, err
 		}
 		bits := mysqlSetIgnoreLiteralBits(domain, value)
-		return &plan.Expr{
-			Typ: targetType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_U64Val{U64Val: bits},
-			}},
-		}, true, nil
+		return plan.NewLiteralExpr(targetType, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: bits}}), true, nil
 	}
 
 	return nil, false, nil
@@ -860,10 +850,7 @@ func (bc *BindContext) mysqlSpecialNumericTypeForExpr(expr *plan.Expr) *plan.Typ
 			return nil
 		}
 	}
-	return owner.mysqlSpecialOrderTypeForExpr(&plan.Expr{
-		Typ:  expr.Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: corr.RelPos, ColPos: corr.ColPos}},
-	})
+	return owner.mysqlSpecialOrderTypeForExpr(GetColExpr(expr.Typ, corr.RelPos, corr.ColPos))
 }
 
 func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Type {
@@ -947,12 +934,12 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	name string,
 	args []*plan.Expr,
 ) ([]*plan.Expr, error) {
+	if isMembershipList(name, args) {
+		return b.bindNumericMembership(ctx, name, args)
+	}
 	result := useStoredMySQLSpecialTypesForNumericContract(ctx, name, args)
 	if b == nil || b.ctx == nil {
 		return result, nil
-	}
-	if err := b.rejectUnprovenCorrelatedSpecialIn(ctx, name, args); err != nil {
-		return nil, err
 	}
 
 	// A compound display must not turn VARCHAR + VARCHAR into arithmetic.
@@ -1016,21 +1003,6 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	if !hasProvenanceCandidate {
 		return result, nil
 	}
-	if mysqlSpecialNumericInList(name, args) {
-		if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
-			storageType := operandType(args[0])
-			if storageType != nil && mysqlSpecialOrderTypeReversible(storageType) {
-				recovered, err := b.builder.numericOrderOperand(ctx, b.ctx, args[0], storageType)
-				if err != nil {
-					return nil, err
-				}
-				result = append([]*plan.Expr(nil), result...)
-				result[0] = recovered
-				return result, nil
-			}
-		}
-	}
-
 	targets, shouldCast := mysqlSpecialNumericFunctionTargets(ctx, name, args)
 	if !shouldCast {
 		return result, nil
@@ -1065,17 +1037,44 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	return result, nil
 }
 
+// An IN list has no scalar overload for (display, tuple). Only an
+// all-numeric list (ignoring NULLs) selects the stored ordinal or bitmap.
+// Mixed lists resolve each comparison in the IN binder.
+func (b *baseBinder) bindNumericMembership(ctx context.Context, name string, args []*plan.Expr) ([]*plan.Expr, error) {
+	if b != nil && b.ctx != nil {
+		if err := b.rejectUnprovenCorrelatedSpecialIn(ctx, name, args); err != nil {
+			return nil, err
+		}
+	}
+	// Only a display string can need recovery. Avoid scanning a numeric
+	// list again for ordinary integer columns.
+	if !types.T(args[0].Typ.Id).IsMySQLString() || !mysqlSpecialNumericInList(name, args) {
+		return args, nil
+	}
+	if raw, ok := storedMySQLSpecialTypeExpr(args[0]); ok {
+		return []*plan.Expr{raw, args[1]}, nil
+	}
+	if b == nil || b.ctx == nil {
+		return args, nil
+	}
+	typ := b.ctx.mysqlSpecialNumericOperandType(args[0])
+	if typ == nil || !mysqlSpecialOrderTypeReversible(typ) {
+		return args, nil
+	}
+	raw, err := b.builder.numericOrderOperand(ctx, b.ctx, args[0], typ)
+	if err != nil {
+		return nil, err
+	}
+	return []*plan.Expr{raw, args[1]}, nil
+}
+
 // A mixed or dynamic IN list may compare a display value numerically.
 // Only NULL and literal string members are known to need no numeric recovery.
 func mysqlSpecialInListMayNeedNumeric(name string, args []*plan.Expr) bool {
-	if (name != "in" && name != "not_in" && name != "partition_in") || len(args) != 2 {
+	if !isMembershipList(name, args) {
 		return false
 	}
-	list := args[1].GetList()
-	if list == nil {
-		return false
-	}
-	for _, member := range list.List {
+	for _, member := range args[1].GetList().List {
 		if !mysqlSpecialInOperandIsLexical(member) {
 			return true
 		}
@@ -1101,9 +1100,6 @@ func correlatedMySQLSpecialDisplay(bindCtx *BindContext, expr *plan.Expr) bool {
 // IN expands some lists into separate comparisons. Do not let that expansion
 // lose correlated special-type provenance on either side of a numeric test.
 func (b *baseBinder) rejectUnprovenCorrelatedSpecialIn(ctx context.Context, name string, args []*plan.Expr) error {
-	if (name != "in" && name != "not_in" && name != "partition_in") || len(args) != 2 || args[1].GetList() == nil {
-		return nil
-	}
 	if correlatedMySQLSpecialDisplay(b.ctx, args[0]) && mysqlSpecialInListMayNeedNumeric(name, args) {
 		// A direct display wrapper still has the original stored value. The
 		// existing IN owner uses it for an entirely numeric, static list.

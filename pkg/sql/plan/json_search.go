@@ -164,10 +164,7 @@ func pruneJSONSearchConstEscape(ctx context.Context, proc *process.Process, expr
 			if len(args)%2 == 1 {
 				return pruneJSONSearchConstEscape(ctx, proc, args[len(args)-1])
 			}
-			return &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-			}, nil
+			return plan.NewLiteralExpr(expr.Typ, &plan.Literal{Isnull: true}), nil
 
 		case function.IFF:
 			if len(ef.F.Args) == 3 {
@@ -207,10 +204,7 @@ func pruneJSONSearchConstEscape(ctx context.Context, proc *process.Process, expr
 					return argPruned, nil
 				}
 			}
-			return &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-			}, nil
+			return plan.NewLiteralExpr(expr.Typ, &plan.Literal{Isnull: true}), nil
 
 		case function.AND, function.OR:
 			if len(ef.F.Args) == 2 {
@@ -234,10 +228,7 @@ func pruneJSONSearchConstEscape(ctx context.Context, proc *process.Process, expr
 				}
 				var leftExpr *plan.Expr
 				if isNull {
-					leftExpr = &plan.Expr{
-						Typ:  leftPruned.Typ,
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-					}
+					leftExpr = plan.NewLiteralExpr(leftPruned.Typ, &plan.Literal{Isnull: true})
 				} else {
 					leftExpr = makePlan2BoolConstExprWithType(val)
 				}

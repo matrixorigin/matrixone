@@ -345,18 +345,8 @@ func TestAppendIndexPrefixProjection(t *testing.T) {
 		lastNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PROJECT,
 			ProjectList: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{Name: "id", ColPos: 0},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_text), Width: types.MaxVarcharLen},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{Name: "body", ColPos: 1},
-					},
-				},
+				plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "id"),
+				plan.NewColExpr(plan.Type{Id: int32(types.T_text), Width: types.MaxVarcharLen}, 0, 1, "body"),
 			},
 		}, bindCtx)
 		return builder, bindCtx, lastNodeID
@@ -474,24 +464,9 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			NodeType: plan.Node_PROJECT,
 			Stats:    &plan.Stats{Selectivity: 1, Outcnt: 1, Cost: 1, TableCnt: 1},
 			ProjectList: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{Name: "id", ColPos: 0},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_text), Width: types.MaxVarcharLen},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{Name: "body", ColPos: 1},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_varchar), Width: 32},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{Name: "tenant", ColPos: 2},
-					},
-				},
+				plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "id"),
+				plan.NewColExpr(plan.Type{Id: int32(types.T_text), Width: types.MaxVarcharLen}, 0, 1, "body"),
+				plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 32}, 0, 2, "tenant"),
 			},
 		}, bindCtx)
 		return builder, bindCtx, lastNodeID

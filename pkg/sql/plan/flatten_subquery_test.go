@@ -298,10 +298,7 @@ func TestFlattenSubqueryReusesOnlyStableCompatibleScalar(t *testing.T) {
 				}},
 			}
 		}
-		return builder, subCtx, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.AND, 0)},
-			Args: []*plan.Expr{ref(), ref()},
-		}}}
+		return builder, subCtx, plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: function.EncodeOverloadID(function.AND, 0)}, ref(), ref())
 	}
 
 	t.Run("same unconditional scalar is deep-copied", func(t *testing.T) {
@@ -1971,13 +1968,7 @@ func TestPrepareCorrelatedScalarAggregatePostJoinProjection(t *testing.T) {
 			Depth:  1,
 		}},
 	})
-	projection := &plan.Expr{
-		Typ: aggregateType(types.T_int64),
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "case"},
-			Args: projectionArgs,
-		}},
-	}
+	projection := plan.NewFuncExpr(aggregateType(types.T_int64), &plan.ObjectRef{ObjName: "case"}, projectionArgs...)
 	correlationKey := GetColExpr(plan.Type{Id: int32(types.T_int32)}, groupTag, 0)
 
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
@@ -2213,12 +2204,7 @@ func newFlattenSubqueryTestAggregate(name string, typ plan.Type) *plan.Expr {
 		"bit_or":        aggexec.AggIdOfBitOr,
 		"hll_add_agg":   aggexec.AggIdOfHllAdd,
 	}
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name, Obj: ids[name]},
-		}},
-	}
+	return plan.NewFuncExpr(typ, &plan.ObjectRef{ObjName: name, Obj: ids[name]})
 }
 
 func TestNullExtendScalarValuePreservesSetDomain(t *testing.T) {
@@ -2439,18 +2425,7 @@ func TestGenerateRowComparisonRejectsEmptyTuple(t *testing.T) {
 }
 
 func newRowComparisonTestColumn(relPos, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, relPos, colPos)
 }
 
 func hasJoinType(query *plan.Query, joinType plan.Node_JoinType) bool {
@@ -2463,27 +2438,14 @@ func hasJoinType(query *plan.Query, joinType plan.Node_JoinType) bool {
 }
 
 func newFlattenSubqueryTestColExpr(tag int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: tag,
-			},
-		},
-	}
+	return GetColExpr(plan.Type{}, tag, 0)
 }
 
 func newTransparentDerivedEquality(corr *plan.CorrColRef, localTag int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "="},
-				Args: []*plan.Expr{
-					{Expr: &plan.Expr_Corr{Corr: corr}},
-					newFlattenSubqueryTestColExpr(localTag),
-				},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "="},
+		&plan.Expr{Expr: &plan.Expr_Corr{Corr: corr}},
+		newFlattenSubqueryTestColExpr(localTag),
+	)
 }
 
 func TestCorrelatedGroupedExistsPlan(t *testing.T) {

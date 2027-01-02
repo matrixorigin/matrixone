@@ -26,24 +26,12 @@ import (
 )
 
 func approxPercentileValueColumn() *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			ColPos: 0,
-			Name:   "v",
-		}},
-	}
+	return planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "v")
 }
 
 func TestBindApproxPercentileRequiresStableNonNullPercentile(t *testing.T) {
 	ctx := context.Background()
-	percentileColumn := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_float64)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			ColPos: 1,
-			Name:   "p",
-		}},
-	}
+	percentileColumn := planpb.NewColExpr(planpb.Type{Id: int32(types.T_float64)}, 0, 1, "p")
 
 	_, err := BindFuncExprImplByPlanExpr(ctx, "approx_percentile", []*planpb.Expr{
 		approxPercentileValueColumn(),

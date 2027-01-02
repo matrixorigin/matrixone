@@ -66,18 +66,19 @@ func TestCachedInt32BlocksRequiresCompleteMetadata(t *testing.T) {
 	matchSecond := func(pos int, _ BlockObject) (bool, bool, error) {
 		return false, pos == 1, nil
 	}
-	_, observed := CachedMatchingBlockRows(ctx, loc, 0, types.T_int32, 2, 2, matchSecond)
+	_, observed := MatchingBlockRows(ctx, nil, loc, 0, types.T_int32, 2, 2, matchSecond)
 	require.False(t, observed)
-	_, err = FastLoadObjectMeta(ctx, &loc, false, fs)
-	require.NoError(t, err)
-	require.True(t, CachedInt32Blocks(ctx, loc, []uint16{0}, dst[:]))
-	rows, observed := CachedMatchingBlockRows(ctx, loc, 0, types.T_int32, 2, 2, matchSecond)
+	rows, observed := MatchingBlockRows(ctx, fs, loc, 0, types.T_int32, 2, 2, matchSecond)
 	require.True(t, observed)
 	require.Equal(t, uint64(1), rows)
-	rows, observed = CachedMatchingBlockRows(ctx, loc, 1, types.T_int32, 2, 2, matchSecond)
+	require.True(t, CachedInt32Blocks(ctx, loc, []uint16{0}, dst[:]))
+	rows, observed = MatchingBlockRows(ctx, nil, loc, 0, types.T_int32, 2, 2, matchSecond)
+	require.True(t, observed)
+	require.Equal(t, uint64(1), rows)
+	rows, observed = MatchingBlockRows(ctx, nil, loc, 1, types.T_int32, 2, 2, matchSecond)
 	require.True(t, observed)
 	require.Equal(t, uint64(2), rows, "a changed stored type is unknown")
-	_, observed = CachedMatchingBlockRows(ctx, loc, 0, types.T_int32, 2, 3, matchSecond)
+	_, observed = MatchingBlockRows(ctx, nil, loc, 0, types.T_int32, 2, 3, matchSecond)
 	require.False(t, observed, "partial row coverage is not evidence")
 	for i, block := range dst {
 		require.Equal(t, uint32(1), block.Rows)
@@ -98,6 +99,8 @@ func TestCachedInt32BlocksRequiresCompleteMetadata(t *testing.T) {
 	invalid := BuildLocation(BuildObjectNameWithObjectID(&invalidID), loc.Extent(), loc.Rows(), 0)
 	metaCache.Set(encodeCacheKey(*invalid.ShortName(), cacheKeyTypeMeta), bytes.Clone(raw[:IOEntryHeaderSize]), IOEntryHeaderSize)
 	require.False(t, CachedInt32Blocks(ctx, invalid, []uint16{0}, dst[:]), "truncated metadata")
+	_, observed = MatchingBlockRows(ctx, fs, invalid, 0, types.T_int32, 2, 2, matchSecond)
+	require.False(t, observed)
 }
 
 func TestReadCachedInt32RowsRequiresAllColumnsAndReleases(t *testing.T) {

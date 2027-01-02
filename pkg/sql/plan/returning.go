@@ -319,14 +319,7 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 			return moerr.NewInternalErrorf(builder.GetContext(), "DML RETURNING cannot locate final image column %s", col.Name)
 		}
 		visibleCols = append(visibleCols, &planpb.ColDef{Name: col.Name, Typ: col.Typ})
-		scanProjects = append(scanProjects, &planpb.Expr{
-			Typ: col.Typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: sourceSink.BindingTags[0],
-				ColPos: pos,
-				Name:   col.Name,
-			}},
-		})
+		scanProjects = append(scanProjects, planpb.NewColExpr(col.Typ, sourceSink.BindingTags[0], pos, col.Name))
 	}
 	scanID := builder.appendNode(&planpb.Node{
 		NodeType:    planpb.Node_SINK_SCAN,

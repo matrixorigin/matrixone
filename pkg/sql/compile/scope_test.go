@@ -166,9 +166,7 @@ func TestSessionProjectionStaysOnCoordinator(t *testing.T) {
 	c.addr = "coordinator:6001"
 	c.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
 	for _, id := range []int32{function.MO_LOGTAIL_APPLIED_TIME, function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL} {
-		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(id, 0)},
-		}}}
+		expr := plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: function.EncodeOverloadID(id, 0)})
 		node := &plan.Node{ProjectList: []*plan.Expr{expr}}
 		scan := table_scan.NewArgument()
 		worker := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1}, RootOp: scan}
@@ -222,11 +220,7 @@ func TestCompileProjectionFoundRowsRunsOnCoordinator(t *testing.T) {
 	testCompile.addr = "cn1:6001"
 	testCompile.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
 
-	node := &plan.Node{ProjectList: []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.FOUND_ROWS) << 32},
-		}},
-	}}}
+	node := &plan.Node{ProjectList: []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(function.FOUND_ROWS) << 32})}}
 	scanScope := &Scope{
 		Magic:    Remote,
 		Proc:     testCompile.proc,
@@ -327,11 +321,7 @@ func TestCompileProjectionUserLevelLockSingleRemoteScopeMergesToCoordinator(t *t
 	testCompile.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
 
 	node := &plan.Node{
-		ProjectList: []*plan.Expr{{
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: int64(function.RELEASE_ALL_LOCKS) << 32},
-			}},
-		}},
+		ProjectList: []*plan.Expr{plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(function.RELEASE_ALL_LOCKS) << 32})},
 	}
 	scanScope := &Scope{
 		Magic:    Remote,
@@ -355,9 +345,7 @@ func TestIVFCandidateListPrefix(t *testing.T) {
 		col := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{
 			Name: "hidden.entries." + column, TblName: "hidden.entries",
 		}}}
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: name}, Args: []*plan.Expr{col, rhs},
-		}}}
+		return plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: name}, col, rhs)
 	}
 	node := &plan.Node{
 		TableDef:         &plan.TableDef{TableType: catalog.SystemSI_IVFFLAT_TblType_Entries},
@@ -444,26 +432,18 @@ func BenchmarkCompileTableScanOrdinaryFilterInlineOnly(b *testing.B) {
 
 func makeOrdinaryTableScanFilterNode() *plan.Node {
 	return &plan.Node{
-		FilterList: []*plan.Expr{{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{Bval: true},
-		}}}},
+		FilterList:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}})},
 		ProjectList: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
 	}
 }
 
 func makeBuiltinExpr(fid int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(fid) << 32},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "concat"},
-					Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
-				}}},
-				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0}}}},
-			},
-		}},
-	}
+	return plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(fid) << 32},
+		plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "concat"},
+			&plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}},
+		),
+		&plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0}}}},
+	)
 }
 
 func TestScopeSerialization(t *testing.T) {
@@ -3519,11 +3499,10 @@ func TestIntegerAssignment15345ProjectionPlacement(t *testing.T) {
 			if tc.id == function.CAST_IGNORE {
 				name = "cast_ignore"
 			}
-			node := &plan.Node{ProjectList: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_uint8)},
-				Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{
-					Obj: function.EncodeOverloadID(tc.id, 0), ObjName: name,
-				}}},
-			}}}
+			node := &plan.Node{ProjectList: []*plan.Expr{plan.NewFuncExpr(
+				plan.Type{Id: int32(types.T_uint8)},
+				&plan.ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0), ObjName: name},
+			)}}
 			scans := []*Scope{
 				{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "cn2:6001", Mcpu: 1}, RootOp: table_scan.NewArgument()},
 				{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "cn3:6001", Mcpu: 1}, RootOp: table_scan.NewArgument()},

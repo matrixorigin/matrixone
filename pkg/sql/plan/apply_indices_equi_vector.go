@@ -192,8 +192,7 @@ func (builder *QueryBuilder) applyVectorIndexForEquiJoin(nodeID int32) (int32, b
 		Limit:   DeepCopyExpr(vc.limit), RankOption: &plan.RankOption{Mode: "pre"}}, ctx)
 	projection := make([]*plan.Expr, len(a.TableDef.Cols))
 	for i, col := range a.TableDef.Cols {
-		projection[i] = &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: a.BindingTags[0], ColPos: int32(i), Name: col.Name}}}
+		projection[i] = plan.NewColExpr(col.Typ, a.BindingTags[0], int32(i), col.Name)
 	}
 	candidate := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{sortID},
 		ProjectList: projection, BindingTags: []int32{builder.genNewBindTag()}}

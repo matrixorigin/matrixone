@@ -1023,30 +1023,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   col.Name,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(col.Typ, 0, int32(i), col.Name))
 		}
 
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   node.TableDef.Cols[0].Name,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(node.TableDef.Cols[0].Typ, 0, 0, node.TableDef.Cols[0].Name))
 		}
 
 		if len(node.Children) == 0 {
@@ -1252,16 +1234,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[i]],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewColExpr(col.Typ, 0, int32(i), builder.nameByColRef[internalRemapping.localToGlobal[i]]),
+			)
 		}
 
 		if len(node.BindingTags) > 1 {
@@ -1270,31 +1245,17 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			if colRefCnt[[2]int32{orderFuncTag, 0}] > 0 {
 				remapping.addColRef([2]int32{orderFuncTag, 0})
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: node.IndexReaderParam.OrderBy[0].Expr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: int32(len(node.TableDef.Cols)),
-							Name:   "__dist_func__",
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList,
+					plan.NewColExpr(node.IndexReaderParam.OrderBy[0].Expr.Typ, 0, int32(len(node.TableDef.Cols)), "__dist_func__"),
+				)
 			}
 		}
 
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[0]],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewColExpr(node.TableDef.Cols[0].Typ, 0, 0, builder.nameByColRef[internalRemapping.localToGlobal[0]]),
+			)
 		}
 
 		if err := builder.refreshMongoScanPushdown(node); err != nil {
@@ -1561,35 +1522,16 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 			outputType := outputTypeAfterNullExtension(node, 0, childProjList[i].Typ)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if node.JoinType == plan.Node_MARK {
 			globalRef := [2]int32{node.BindingTags[0], 0}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: false,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: false}, -1, 0, builder.nameByColRef[globalRef]),
+			)
 		} else {
 			childProjList = builder.qry.Nodes[rightID].ProjectList
 			for i, globalRef := range rightRemapping.localToGlobal {
@@ -1601,16 +1543,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 				outputType := outputTypeAfterNullExtension(node, 1, childProjList[i].Typ)
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: outputType,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 1,
-							ColPos: int32(i),
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, 1, int32(i), builder.nameByColRef[globalRef]))
 			}
 		}
 
@@ -1618,16 +1551,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			globalRef := leftRemapping.localToGlobal[0]
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: builder.qry.Nodes[leftID].ProjectList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewColExpr(builder.qry.Nodes[leftID].ProjectList[0].Typ, 0, 0, builder.nameByColRef[globalRef]),
+			)
 		}
 
 		builder.projectJSONJoinKeys(node)
@@ -1755,16 +1681,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: int32(idx),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(expr.Typ, -1, int32(idx), builder.nameByColRef[globalRef]))
 		}
 
 		remapInfo.tip = "AggList"
@@ -1792,16 +1709,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			outputType := expr.Typ
 			outputType.NotNullable =
 				exprProvenNotNullableFromInputs(expr, childProjList)
-			node.ProjectList = append(node.ProjectList, &Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -2,
-						ColPos: newAggIdx + groupSize,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -2, newAggIdx+groupSize, builder.nameByColRef[globalRef]))
 		}
 		clear(node.AggList[len(newAggList):])
 		node.AggList = newAggList
@@ -1811,30 +1719,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				globalRef := [2]int32{groupTag, 0}
 				remapping.addColRef(globalRef)
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: node.GroupBy[0].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: -1,
-							ColPos: 0,
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(node.GroupBy[0].Typ, -1, 0, builder.nameByColRef[globalRef]))
 			} else {
 				globalRef := [2]int32{aggregateTag, firstNeededAgg}
 				remapping.addColRef(globalRef)
 
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: node.AggList[0].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: -2,
-							ColPos: 0,
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(node.AggList[0].Typ, -2, 0, builder.nameByColRef[globalRef]))
 			}
 		}
 
@@ -1947,16 +1837,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: int32(len(node.ProjectList)),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(expr.Typ, -1, int32(len(node.ProjectList)), builder.nameByColRef[globalRef]))
 		}
 
 		offsetSize := groupSize
@@ -1985,16 +1866,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			outputType := expr.Typ
 			outputType.NotNullable =
 				exprProvenNotNullableFromInputs(expr, childProjList)
-			node.ProjectList = append(node.ProjectList, &Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -2,
-						ColPos: newSampleIdx + offsetSize,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -2, newSampleIdx+offsetSize, builder.nameByColRef[globalRef]))
 		}
 		clear(node.AggList[len(newAggList):])
 		node.AggList = newAggList
@@ -2007,16 +1879,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjectionList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i) + offsetSize,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewColExpr(childProjectionList[i].Typ, 0, int32(i)+offsetSize, builder.nameByColRef[globalRef]),
+			)
 		}
 
 	case plan.Node_TIME_WINDOW:
@@ -2163,16 +2028,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 					typ.NotNullable =
 						exprProvenNotNullableFromInputs(expr, childProjList)
 				}
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: typ,
-					Expr: &plan.Expr_Col{
-						Col: &ColRef{
-							RelPos: -1,
-							ColPos: slot,
-							Name:   builder.nameByColRef[globalRef],
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(typ, -1, slot, builder.nameByColRef[globalRef]))
 			}
 		}
 
@@ -2195,16 +2051,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				node.TimeWindowPartitionBy[p],
 				childProjList,
 			)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: slot,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -1, slot, builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.FilterList) > 0 {
@@ -2279,26 +2126,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 					continue
 				}
 				remapping.addColRef(globalRef)
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: childProjList[i].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					}},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 			}
 			if len(node.ProjectList) == 0 && len(childRemapping.localToGlobal) > 0 {
 				globalRef := childRemapping.localToGlobal[0]
 				remapping.addColRef(globalRef)
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: childProjList[0].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					}},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[0].Typ, 0, 0, builder.nameByColRef[globalRef]))
 			}
 
 			node.WinSpecList = nil
@@ -2351,16 +2184,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		// remap all window function
@@ -2383,16 +2207,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			outputType := expr.Typ
 			outputType.NotNullable =
 				exprProvenNotNullableFromInputs(expr, childProjList)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: -1,
-						ColPos: int32(l),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(outputType, -1, int32(l), builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_FILL:
@@ -2501,16 +2316,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		//for _, expr := range node.AggList {
@@ -2549,32 +2355,14 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 && len(childRemapping.localToGlobal) > 0 {
 			globalRef := childRemapping.localToGlobal[0]
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[0].Typ, 0, 0, builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_FILTER:
@@ -2609,16 +2397,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 {
@@ -2626,15 +2405,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(childRemapping.localToGlobal[0])
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(childProjList[0].Typ, 0, 0))
 		}
 
 	case plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
@@ -2662,15 +2433,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				outputType.NotNullable =
 					builder.sinkScanOutputEffectivelyNotNullableBeforeRemap(node, i)
 			}
-			newProjList = append(newProjList, &plan.Expr{
-				Typ: outputType,
-				Expr: &plan.Expr_Col{
-					Col: &ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					},
-				},
-			})
+			newProjList = append(newProjList, GetColExpr(outputType, 0, int32(i)))
 			remapping.addColRef(globalRef)
 			for _, sourceStep := range node.SourceStep {
 				if sourceStep >= step {
@@ -2683,13 +2446,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		if len(newProjList) == 0 && len(node.ProjectList) > 0 {
 			for i, expr := range node.ProjectList {
 				globalRef := [2]int32{tag, int32(i)}
-				newProjList = append(newProjList, &plan.Expr{
-					Typ: expr.Typ,
-					Expr: &plan.Expr_Col{Col: &ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					}},
-				})
+				newProjList = append(newProjList, GetColExpr(expr.Typ, 0, int32(i)))
 				remapping.addColRef(globalRef)
 			}
 		}
@@ -2895,10 +2652,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		node.NotCacheable = true
 		// VALUE_SCAN always have one column now
 		if node.TableDef == nil { // like select 1,2
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}),
+			)
 		} else {
 			tag := node.BindingTags[0]
 			newCols := make([]*plan.ColDef, 0, len(node.TableDef.Cols))
@@ -2914,16 +2670,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 				newCols = append(newCols, node.TableDef.Cols[i])
 				newData = append(newData, node.RowsetData.Cols[i])
-				node.ProjectList = append(node.ProjectList, &plan.Expr{
-					Typ: col.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: 0,
-							ColPos: int32(len(node.ProjectList)),
-							Name:   col.Name,
-						},
-					},
-				})
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(col.Typ, 0, int32(len(node.ProjectList)), col.Name))
 			}
 
 			node.TableDef.Cols = newCols
@@ -3007,16 +2754,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: preNode.ProjectList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(preNode.ProjectList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 	case plan.Node_APPLY:
@@ -3046,16 +2784,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 
 			remapping.addColRef(globalRef)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		for i, col := range right.TableDef.Cols {
@@ -3065,16 +2794,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 
 			remapping.addColRef(globalRef)
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: outputTypeAfterNullExtension(node, 1, col.Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList,
+				plan.NewColExpr(outputTypeAfterNullExtension(node, 1, col.Typ), 1, int32(i), builder.nameByColRef[globalRef]),
+			)
 		}
 
 		for idx, expr := range right.TblFuncExprList {
@@ -3105,16 +2827,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 {
@@ -3122,15 +2835,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(childRemapping.localToGlobal[0])
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(childProjList[0].Typ, 0, 0))
 		}
 
 	case plan.Node_MULTI_UPDATE:
@@ -3189,16 +2894,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if len(node.ProjectList) == 0 {
@@ -3206,15 +2902,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(childRemapping.localToGlobal[0])
 			}
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(childProjList[0].Typ, 0, 0))
 		}
 
 	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
@@ -3266,44 +2954,19 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: childProjList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[globalRef],
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[i].Typ, 0, int32(i), builder.nameByColRef[globalRef]))
 		}
 
 		if node.PreInsertCtx.CompPkeyExpr != nil {
 			globalRef := [2]int32{node.BindingTags[0], 0}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.PreInsertCtx.CompPkeyExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(node.PreInsertCtx.CompPkeyExpr.Typ, -1, 0))
 		} else if node.PreInsertCtx.ClusterByExpr != nil {
 			globalRef := [2]int32{node.BindingTags[0], 0}
 			remapping.addColRef(globalRef)
 
-			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.PreInsertCtx.ClusterByExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: 0,
-					},
-				},
-			})
+			node.ProjectList = append(node.ProjectList, GetColExpr(node.PreInsertCtx.ClusterByExpr.Typ, -1, 0))
 		}
 
 	default:
@@ -3358,35 +3021,15 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 
 						var exprs []*plan.Expr
 						str := child.ObjRef.SchemaName + "." + child.TableDef.Name
-						exprs = append(exprs, &plan.Expr{
-							Typ: Type{
-								Id:          int32(types.T_varchar),
-								NotNullable: true,
-								Width:       int32(len(str)),
-							},
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{
-									Value: &plan.Literal_Sval{
-										Sval: str,
-									},
-								},
-							},
-						})
+						exprs = append(exprs, plan.NewLiteralExpr(
+							Type{Id: int32(types.T_varchar), NotNullable: true, Width: int32(len(str))},
+							&plan.Literal{Value: &plan.Literal_Sval{Sval: str}},
+						))
 						str = child.TableDef.Cols[0].Name
-						exprs = append(exprs, &plan.Expr{
-							Typ: Type{
-								Id:          int32(types.T_varchar),
-								NotNullable: true,
-								Width:       int32(len(str)),
-							},
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{
-									Value: &plan.Literal_Sval{
-										Sval: str,
-									},
-								},
-							},
-						})
+						exprs = append(exprs, plan.NewLiteralExpr(
+							Type{Id: int32(types.T_varchar), NotNullable: true, Width: int32(len(str))},
+							&plan.Literal{Value: &plan.Literal_Sval{Sval: str}},
+						))
 						scanNode := &plan.Node{
 							NodeType: plan.Node_VALUE_SCAN,
 						}
@@ -4012,15 +3655,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		rightProjectList := builder.qry.Nodes[rightNodeID].ProjectList
 		projectList := make([]*plan.Expr, len(leftProjectList))
 		for i, expr := range leftProjectList {
-			projectList[i] = &plan.Expr{
-				Typ: setOperationOutputType(nodeType, expr.Typ, rightProjectList[i].Typ),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tag,
-						ColPos: int32(i),
-					},
-				},
-			}
+			projectList[i] = GetColExpr(setOperationOutputType(nodeType, expr.Typ, rightProjectList[i].Typ), tag, int32(i))
 			if i < len(ctx.headings) {
 				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 			}
@@ -4294,15 +3929,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if colPos < 0 || colPos >= len(ctx.projects) {
 					return 0, moerr.NewInternalError(builder.GetContext(), "hidden grouping order column out of range")
 				}
-				expr = &plan.Expr{
-					Typ: ctx.projects[colPos].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: ctx.projectTag,
-							ColPos: int32(colPos),
-						},
-					},
-				}
+				expr = GetColExpr(ctx.projects[colPos].Typ, ctx.projectTag, int32(colPos))
 			case groupingOrderResolve != nil && oi < len(groupingOrderResolve.bindVisible) && groupingOrderResolve.bindVisible[oi]:
 				// Rebind an expression that exactly matches a visible select item
 				// against the first grouping-set branch. The branch retains source
@@ -4543,15 +4170,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// Use resultLen to exclude ORDER BY expressions from the final output
 	if builder.qry.Nodes[lastNodeID].NodeType != plan.Node_PROJECT {
 		for i := 0; i < resultLen; i++ {
-			ctx.results = append(ctx.results, &plan.Expr{
-				Typ: *projectedColumnType(ctx.projects[i]),
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: resultSourceTag,
-						ColPos: int32(i),
-					},
-				},
-			})
+			ctx.results = append(ctx.results, GetColExpr(*projectedColumnType(ctx.projects[i]), resultSourceTag, int32(i)))
 		}
 		ctx.resultTag = builder.genNewBindTag()
 
@@ -8269,15 +7888,7 @@ func (builder *QueryBuilder) bindGroupBy(
 		}
 
 		colPos := groupBinder.ctx.groupByAst[semanticAstKey(helpFunc.truncate)]
-		boundTimeWindowGroupBy = &plan.Expr{
-			Typ: groupBinder.ctx.groups[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: groupBinder.ctx.groupTag,
-					ColPos: colPos,
-				},
-			},
-		}
+		boundTimeWindowGroupBy = GetColExpr(groupBinder.ctx.groups[colPos].Typ, groupBinder.ctx.groupTag, colPos)
 	}
 	return
 }
@@ -8707,12 +8318,7 @@ func normalizeGroupingSetDistinctProjects(
 		}
 		nullType := project.Typ
 		nullType.NotNullable = false
-		nullExpr := &plan.Expr{
-			Typ: nullType,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		}
+		nullExpr := plan.NewLiteralExpr(nullType, &plan.Literal{Isnull: true})
 		normalized[i], err = BindFuncExprImplByPlanExpr(
 			ctx,
 			"if",
@@ -10402,15 +10008,7 @@ func (builder *QueryBuilder) appendTimeWindowNode(
 			if int32(i) == tsCol.ColPos {
 				continue
 			}
-			partitionCol := &plan.Expr{
-				Typ: ctx.groups[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: ctx.groupTag,
-						ColPos: int32(i),
-					},
-				},
-			}
+			partitionCol := GetColExpr(ctx.groups[i].Typ, ctx.groupTag, int32(i))
 			partitionBy = append(partitionBy, partitionCol)
 			partitionOrderBy = append(partitionOrderBy, &plan.OrderBySpec{
 				Expr: DeepCopyExpr(partitionCol),

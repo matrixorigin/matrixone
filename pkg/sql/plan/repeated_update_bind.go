@@ -286,9 +286,7 @@ func (role *repeatedUpdateRole) capture(rel, col int32, typ planpb.Type) (int32,
 	sourcePos, ok := role.source.columns[key]
 	if !ok {
 		sourcePos = len(role.source.project.ProjectList)
-		role.source.project.ProjectList = append(role.source.project.ProjectList, &planpb.Expr{
-			Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, ColPos: col}},
-		})
+		role.source.project.ProjectList = append(role.source.project.ProjectList, GetColExpr(typ, rel, col))
 		role.source.columns[key] = sourcePos
 	}
 	pos := int32(role.oldWidth + len(role.inputs))

@@ -54,33 +54,22 @@ func kafkaControlNode(autocommit bool, filters ...*plan.Expr) *plan.Node {
 }
 
 func kafkaCtrlEq(colPos int32, colName string, val int64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos, Name: colName}}},
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}}},
-			},
-		}},
-	}
+	return plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, colPos, colName),
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}}},
+	)
 }
 
 func kafkaRowFilter() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: ">", Obj: int64(function.GREAT_THAN) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "a"}}},
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}}},
-			},
-		}},
-	}
+	return plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{ObjName: ">", Obj: int64(function.GREAT_THAN) << 32},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "a"),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}),
+	)
 }
 
 func TestDeriveKafkaReadControl(t *testing.T) {
@@ -105,18 +94,12 @@ func TestDeriveKafkaReadControl(t *testing.T) {
 	require.Equal(t, ">", node.FilterList[0].GetF().Func.GetObjName())
 
 	// reversed operand order works too
-	node = kafkaControlNode(true, &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 3}}}},
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.KafkaReadStartID}}},
-			},
-		}},
-	})
+	node = kafkaControlNode(true, plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 3}}),
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 1, catalog.KafkaReadStartID),
+	))
 	require.NoError(t, DeriveKafkaReadControl(ctx, node, proc))
 	require.True(t, node.ExternScan.KafkaScan.HasStartId)
 	require.Equal(t, int64(3), node.ExternScan.KafkaScan.StartId)
@@ -173,17 +156,12 @@ func TestDeriveKafkaControlBoundsAndTypes(t *testing.T) {
 	ctx := proc.Ctx
 
 	typedEq := func(colPos int32, colName string, typ types.T, lit *plan.Literal) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
-				Args: []*plan.Expr{
-					{Typ: plan.Type{Id: int32(types.T_int64)},
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos, Name: colName}}},
-					{Typ: plan.Type{Id: int32(typ)}, Expr: &plan.Expr_Lit{Lit: lit}},
-				},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, colPos, colName),
+			&plan.Expr{Typ: plan.Type{Id: int32(typ)}, Expr: &plan.Expr_Lit{Lit: lit}},
+		)
 	}
 
 	// every integer literal type resolves
@@ -232,26 +210,19 @@ func TestDeriveKafkaControlFromLastMessageID(t *testing.T) {
 	ctx := proc.Ctx
 
 	lastIDCall := func() *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "last_kafka_message_id",
-					Obj: int64(function.LAST_KAFKA_MESSAGE_ID) << 32},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_int64)},
+			&plan.ObjectRef{ObjName: "last_kafka_message_id",
+				Obj: int64(function.LAST_KAFKA_MESSAGE_ID) << 32},
+		)
 	}
 	ctrlEqExpr := func(rhs *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
-				Args: []*plan.Expr{
-					{Typ: plan.Type{Id: int32(types.T_int64)},
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.KafkaReadStartID}}},
-					rhs,
-				},
-			}},
-		}
+		return plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 1, catalog.KafkaReadStartID),
+			rhs,
+		)
 	}
 
 	// a session with a recorded last id: the builtin resolves to it

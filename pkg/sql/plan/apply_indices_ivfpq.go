@@ -191,18 +191,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpq(nodeID int32, vecCtx 
 	// JOIN between source table and ivfpq_search table function
 	tableFuncTag := builder.genNewBindTag()
 	tableFuncExprs := []*plan.Expr{
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_varchar),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{
-						Sval: tblCfgStr,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar)},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: tblCfgStr}},
+		),
 		DeepCopyExpr(ivfpqCtx.vecLitArg),
 	}
 	if predsJSON != "" {
@@ -268,17 +260,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpq(nodeID int32, vecCtx 
 			originalLimit := limitConst.GetU64Val()
 			overFetchFactor := calculatePostFilterOverFetchFactor(originalLimit)
 			newLimit := calculateOverFetchLimit(originalLimit, overFetchFactor)
-			tableFuncNode.Limit = &Expr{
-				Typ: limit.Typ,
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_U64Val{
-							U64Val: newLimit,
-						},
-					},
-				},
-			}
+			tableFuncNode.Limit = plan.NewLiteralExpr(limit.Typ, &plan.Literal{Isnull: false, Value: &plan.Literal_U64Val{U64Val: newLimit}})
 		} else {
 			tableFuncNode.Limit = DeepCopyExpr(limit)
 		}
@@ -288,24 +270,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpq(nodeID int32, vecCtx 
 
 	// oncond
 	wherePkEqPk, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-		{
-			Typ: ivfpqCtx.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: scanNode.BindingTags[0],
-					ColPos: ivfpqCtx.pkPos,
-				},
-			},
-		},
-		{
-			Typ: ivfpqCtx.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tableFuncTag,
-					ColPos: 0,
-				},
-			},
-		},
+		GetColExpr(ivfpqCtx.pkType, scanNode.BindingTags[0], ivfpqCtx.pkPos),
+		GetColExpr(ivfpqCtx.pkType, tableFuncTag, 0),
 	})
 
 	joinNodeID := builder.appendNode(&plan.Node{
@@ -321,15 +287,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpq(nodeID int32, vecCtx 
 	// Create SortBy with distance column from table function
 	orderByScore := []*OrderBySpec{
 		{
-			Expr: &Expr{
-				Typ: tableFuncNode.TableDef.Cols[1].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 1,
-					},
-				},
-			},
+			Expr: GetColExpr(tableFuncNode.TableDef.Cols[1].Typ, tableFuncTag, 1),
 			Flag: vecCtx.sortDirection,
 		},
 	}
