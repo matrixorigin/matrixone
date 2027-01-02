@@ -178,6 +178,8 @@ func (st *parseJsonlState) start(tf *TableFunction, proc *process.Process, nthRo
 
 	if st.opts.Format == plan.ParseJsonlFormatLine {
 		st.scanner = bufio.NewScanner(st.reader)
+		// Allow a full payload followed by CRLF. Scanner grows on demand.
+		st.scanner.Buffer(nil, types.MaxBlobLen+2)
 	} else {
 		st.dec = json.NewDecoder(st.reader)
 	}
@@ -227,13 +229,23 @@ func (st *parseJsonlState) call(tf *TableFunction, proc *process.Process) (vm.Ca
 
 	switch st.opts.Format {
 	case plan.ParseJsonlFormatLine:
-		for st.scanner.Scan() {
-			line := st.scanner.Text()
-			vector.AppendBytes(st.batch.Vecs[0], []byte(line), false, proc.Mp())
-			cnt++
-			if cnt >= 8192 {
-				break
+		vec, mp := st.batch.Vecs[0], proc.Mp()
+		// Stop at a record boundary so a batch of wide lines is bounded
+		// by one payload budget plus at most one more record.
+		size := 0
+		for cnt < colexec.DefaultBatchSize && size < types.MaxBlobLen && st.scanner.Scan() {
+			line := st.scanner.Bytes()
+			if len(line) > types.MaxBlobLen {
+				return vm.CallResult{}, moerr.NewInvalidInputf(proc.Ctx, "jsonl line exceeds %d bytes", types.MaxBlobLen)
 			}
+			if err := vector.AppendBytes(vec, line, false, mp); err != nil {
+				return vm.CallResult{}, err
+			}
+			size += len(line)
+			cnt++
+		}
+		if err := st.scanner.Err(); err != nil {
+			return vm.CallResult{}, err
 		}
 	case plan.ParseJsonlFormatArray, plan.ParseJsonlFormatObject:
 		for cnt < 8192 {

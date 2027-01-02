@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -329,7 +330,7 @@ func TestGenerateTimestamp(t *testing.T) {
 
 		for {
 			bat.CleanOnlyData()
-			buildNextDatetimeBatch(&gs, bat, 3, proc)
+			require.NoError(t, buildNextDatetimeBatch(&gs, bat, 3, proc))
 			if bat.RowCount() == 0 {
 				break
 			}
@@ -452,6 +453,7 @@ func TestGenerateDatetimeSeriesRejectsInvalidNextStep(t *testing.T) {
 			err := test.build(state, bat, 1, proc)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "invalid step")
+			require.Equal(t, state.start, state.next)
 
 			owner.reset(nil, proc)
 			require.Zero(t, owner.batch.RowCount())
@@ -521,6 +523,7 @@ func TestGenerateDatetimeSeriesRejectsFixedUnitStepOverflow(t *testing.T) {
 					err := builder.build(state, bat, 1, proc)
 					require.Error(t, err)
 					require.Contains(t, err.Error(), "invalid step")
+					require.Equal(t, state.start, state.next)
 				})
 			}
 		}
@@ -602,4 +605,39 @@ func getScale(s string) int32 {
 		scale = int32(len(ss[1]))
 	}
 	return scale
+}
+
+func TestGenerateDatetimeSeriesAllocationFailure(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	start := types.DatetimeFromClock(2020, 1, 1, 0, 0, 0, 0)
+	end := types.DatetimeFromClock(2020, 1, 3, 0, 0, 0, 0)
+	for _, oid := range []types.T{types.T_datetime, types.T_varchar} {
+		t.Run(oid.String(), func(t *testing.T) {
+			g := generateSeriesArg{dtState: genDatetimeState{start: start, next: start, end: end, step: 1, tp: types.Day, scale: 6}}
+			g.batch = batch.NewWithTypes([]types.Type{oid.ToType()}, mp)
+			defer g.free(nil, proc, false, nil)
+			held, err := mp.Alloc(1<<20-int(mp.CurrNB()), true)
+			require.NoError(t, err)
+			res, err := g.call(nil, proc)
+			mp.Free(held)
+			require.Zero(t, g.batch.RowCount())
+			require.Error(t, err)
+			require.Nil(t, res.Batch)
+			require.Equal(t, start, g.dtState.next)
+			res, err = g.call(nil, proc)
+			require.NoError(t, err)
+			require.Equal(t, 3, res.Batch.RowCount())
+			vec := res.Batch.Vecs[0]
+			require.Equal(t, 3, vec.Length())
+			if oid == types.T_datetime {
+				require.Equal(t, start, vector.GetFixedAtWithTypeCheck[types.Datetime](vec, 0))
+				require.Equal(t, end, vector.GetFixedAtWithTypeCheck[types.Datetime](vec, 2))
+			} else {
+				require.Equal(t, start.String2(6), string(vec.GetBytesAt(0)))
+				require.Equal(t, end.String2(6), string(vec.GetBytesAt(2)))
+			}
+		})
+	}
 }
