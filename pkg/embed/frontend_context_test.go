@@ -98,30 +98,33 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		const timeout = time.Minute
+		setup, cancel := context.WithTimeout(t.Context(), timeout)
 		defer cancel()
-		conn, err := db.Conn(ctx)
+		conn, err := db.Conn(setup)
 		require.NoError(t, err)
 		defer conn.Close()
-		exec := func(t *testing.T, statement string) {
-			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
-		}
-		exec(t, "create database session_bound_plans")
+		mustExecAll(t, setup, conn, "create database session_bound_plans")
 		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			cleanup, stop := context.WithTimeout(t.Context(), timeout)
 			defer stop()
 			_, err := db.ExecContext(cleanup, "drop database if exists session_bound_plans")
 			require.NoError(t, err)
 		}()
-		exec(t, "use session_bound_plans")
-		exec(t, "create table src(id int)")
-		exec(t, "insert into src values (7)")
+		mustExecAll(t, setup, conn, "use session_bound_plans")
+		mustExecAll(t, setup, conn, "create table src(id int)")
+		mustExecAll(t, setup, conn, "insert into src values (7)")
 
 		// Separate text requests with identical SQL exercise the plan cache.
 		// A tableless SELECT or INSERT VALUES would bypass it via VALUE_SCAN.
-		t.Run("precision", func(t *testing.T) {
+		run := func(name string, check func(*testing.T, context.Context)) {
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				check(t, ctx)
+			})
+		}
+		run("precision", func(t *testing.T, ctx context.Context) {
 			for _, tc := range []struct {
 				scale int
 				want  string
@@ -131,7 +134,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				{19, "0.3333333333333333333"},
 				{30, "0.333333333333333333333333333333"},
 			} {
-				exec(t, fmt.Sprintf("set session div_precision_increment=%d", tc.scale))
+				mustExecAll(t, ctx, conn, fmt.Sprintf("set session div_precision_increment=%d", tc.scale))
 				var id int
 				var quotient string
 				require.NoError(t, conn.QueryRowContext(ctx, "select id, 1/3 from src").Scan(&id, &quotient))
@@ -142,8 +145,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.Equal(t, "-"+tc.want, negative)
 			}
 		})
-		t.Run("signed division", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("signed division", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var positive, negative, divisor, outer string
 			var canceled, equivalent int
 			row := conn.QueryRowContext(ctx, "select +2/3, -2/3, 2/(-3), -(2/3), 2/3 + (-2)/3 = 0, 2/3 + (-(2/3)) = 0")
@@ -155,8 +158,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 1, canceled)
 			require.Equal(t, 1, equivalent)
 		})
-		t.Run("decimal cast precision", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("decimal cast precision", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var standalone, rounded, exact, padded string
 			row := conn.QueryRowContext(ctx, "select -1/32, cast(-1/32 as decimal(24,6)), cast(-1/16 as decimal(24,6)), cast(2/3 as decimal(24,12))")
 			require.NoError(t, row.Scan(&standalone, &rounded, &exact, &padded))
@@ -170,8 +173,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, pos, twice)
 			require.Equal(t, "0.666666666000", padded)
 		})
-		t.Run("division comparison precision", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("division comparison precision", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var equal, control, rounded int
 			var absolute, display string
 			row := conn.QueryRowContext(ctx, "select 1/32=cast(1/32 as decimal(24,6)), 1/16=cast(1/16 as decimal(24,6)), 1/3=cast(1/3 as decimal(24,6)), cast(abs(-1/32) as decimal(24,6)), 1/32")
@@ -207,8 +210,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "1.0000", chained)
 			require.Equal(t, "0.0313", standalone)
 		})
-		t.Run("conditional comparison precision", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("conditional comparison precision", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var signed, exact, fallback, selected, branch, text int
 			row := conn.QueryRowContext(ctx, `select coalesce(-1/32,-1/32)=-1/32,
  coalesce(-1/16,-1/16)=-1/16, ifnull(null,-1/32)=-1/32,
@@ -217,8 +220,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, row.Scan(&signed, &exact, &fallback, &selected, &branch, &text))
 			require.Equal(t, []int{1, 1, 1, 1, 1, 1}, []int{signed, exact, fallback, selected, branch, text})
 		})
-		t.Run("text scale in predicates", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("text scale in predicates", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var text string
 			var size, same, explicit, equal, inRange, sum int
 			row := conn.QueryRowContext(ctx, `select concat('',1/3), length(concat('',1/3)),
@@ -228,8 +231,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "0.3333", text)
 			require.Equal(t, []int{6, 1, 1, 0, 0, 1}, []int{size, same, explicit, equal, inRange, sum})
 		})
-		t.Run("rounding consumes working precision", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("rounding consumes working precision", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var floor, same, control, ceil, converted int
 			row := conn.QueryRowContext(ctx, "select floor(32767/32768), floor(32767/32768)=0, floor(32766/32768), ceil(-32767/32768), floor(cast(32767/32768 as decimal(24,4)))")
 			require.NoError(t, row.Scan(&floor, &same, &control, &ceil, &converted))
@@ -251,8 +254,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, row.Scan(&signDirect, &signConditional, &signNegative, &signControl, &signEqual))
 			require.Equal(t, []int{1, 1, -1, 1, 1}, []int{signDirect, signConditional, signNegative, signControl, signEqual})
 		})
-		t.Run("decimal truth operands", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("decimal truth operands", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var selected, compared, control, zero, negated, branch int
 			var unknown sql.NullBool
 			row := conn.QueryRowContext(ctx, `select if(1/32768,10,20), if(1/32768,10,20)=10,
@@ -270,8 +273,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, row.Scan(&isZero))
 			require.True(t, isZero)
 		})
-		t.Run("floating inputs preserve working precision", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("floating inputs preserve working precision", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var id, negative, positive int
 			var displayed string
 			var sameCell bool
@@ -284,8 +287,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, []int{7, -1, 1}, []int{id, negative, positive})
 			require.Equal(t, "0.0000", displayed)
 		})
-		t.Run("integer consumers round only at the destination", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("integer consumers round only at the destination", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			// The displayed operands are 0.5000 and 1.0000. Using either
 			// displayed value in the filter would incorrectly lose this row.
 			row := conn.QueryRowContext(ctx, `select id, cast(-16383/32768 as signed),
@@ -299,8 +302,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, []int{7, 0, 0, 1, 1, 0, 1}, []int{id, neg, unsigned, above, explicit, denominator, tiny})
 			require.Equal(t, "0.5000", text)
 		})
-		t.Run("division across query boundaries", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("division across query boundaries", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			// The same aggregate is both displayed and consumed at working
 			// precision. The registered aggregate itself must remain callable.
 			var display string
@@ -324,10 +327,15 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.Equal(t, "0.5000", display)
 			}
 		})
-		exec(t, "set session div_precision_increment=4")
-		exec(t, "create table members(id int primary key, v int)")
-		exec(t, "insert into members values (1,1),(2,0),(3,null)")
-		t.Run("conditional decimal text and ordering", func(t *testing.T) {
+		members, stop := context.WithTimeout(t.Context(), timeout)
+		defer stop()
+		mustExecAll(t, members, conn,
+			"set session div_precision_increment=4",
+			"create table members(id int primary key, v int)",
+			"insert into members values (1,1),(2,0),(3,null)",
+		)
+
+		run("conditional decimal text and ordering", func(t *testing.T, ctx context.Context) {
 			// The first arm displays as 0.5000 but sorts below 0.499980.
 			stmt, err := conn.PrepareContext(ctx, `select id, if(id=1,16383/32768,0.499980) p,
  cast(case when id=1 then 16383/32768 else 0.499980 end as char),
@@ -366,7 +374,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "2,3", ids)
 			require.Equal(t, "0.000025,0.123456", text)
 		})
-		t.Run("aggregate keys and window inputs", func(t *testing.T) {
+		run("aggregate keys and window inputs", func(t *testing.T, ctx context.Context) {
 			var distinct, ordinary, materialized int
 			var text string
 			require.NoError(t, conn.QueryRowContext(ctx, `select count(distinct if(id=1,1/40000,0/40000)),
@@ -379,10 +387,10 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
  count(*), cast(max(19999/40000) over () as signed) from members`).Scan(&first, &n, &last))
 			require.Equal(t, []int{0, 3, 0}, []int{first, n, last})
 		})
-		t.Run("DISTINCT determines keys before assignment", func(t *testing.T) {
-			exec(t, "create table keys_out(x decimal(12,9))")
+		run("DISTINCT determines keys before assignment", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "create table keys_out(x decimal(12,9))")
 			const keys = "select distinct if(id=1,1/40000,1/50000) from members"
-			exec(t, "insert into keys_out "+keys)
+			mustExecAll(t, ctx, conn, "insert into keys_out "+keys)
 			var count, positive int
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),max(x)>0 from keys_out").Scan(&count, &positive))
 			require.Equal(t, []int{1, 0}, []int{count, positive})
@@ -399,7 +407,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 1, id)
 			require.Equal(t, "0.0000", display)
 		})
-		t.Run("pagination survives HAVING pushdown", func(t *testing.T) {
+		run("pagination survives HAVING pushdown", func(t *testing.T, ctx context.Context) {
 			for _, tc := range []struct {
 				query string
 				want  int
@@ -413,9 +421,9 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.Equal(t, tc.want, n, tc.query)
 			}
 		})
-		t.Run("membership must not change the write set", func(t *testing.T) {
-			exec(t, "update members set v=99 where 0 in (select 1/40000)")
-			exec(t, "delete from members where 1/40000 not in (select 1/40000)")
+		run("membership must not change the write set", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "update members set v=99 where 0 in (select 1/40000)")
+			mustExecAll(t, ctx, conn, "delete from members where 1/40000 not in (select 1/40000)")
 			var ids, values string
 			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id),
  group_concat(coalesce(v,-1) order by id) from members`).Scan(&ids, &values))
@@ -433,8 +441,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.True(t, match)
 			require.False(t, unknown.Valid)
 		})
-		t.Run("numeric consumers and materialized columns", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
+		run("numeric consumers and materialized columns", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			var id, rounded int
 			var display string
 			row := conn.QueryRowContext(ctx, `with d as (select id, 19999/40000 x from src)
@@ -449,23 +457,23 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select 1/40000 as p having p").Scan(&display))
 			require.Equal(t, "0.0000", display)
 		})
-		t.Run("assignment preserves the quotient", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
-			exec(t, "create table quotients(i bigint, f double, d decimal(12,9), s varchar(32))")
-			exec(t, "insert into quotients values (16383/32768, 1/32768, 16383/32768, 1/32)")
-			exec(t, "insert into quotients select -16383/32768, 1/32768, 16383/32768, 1/32 from src")
+		run("assignment preserves the quotient", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
+			mustExecAll(t, ctx, conn, "create table quotients(i bigint, f double, d decimal(12,9), s varchar(32))")
+			mustExecAll(t, ctx, conn, "insert into quotients values (16383/32768, 1/32768, 16383/32768, 1/32)")
+			mustExecAll(t, ctx, conn, "insert into quotients select -16383/32768, 1/32768, 16383/32768, 1/32 from src")
 			var count int
 			require.NoError(t, conn.QueryRowContext(ctx, `select count(*) from quotients
  where i=0 and f>0 and d=0.499969482 and s='0.031250000'`).Scan(&count))
 			require.Equal(t, 2, count)
-			exec(t, "update quotients set i=if(f>0,16383/32768,1), f=-1/32768, s=cast(1/32 as char) where d<0.5")
+			mustExecAll(t, ctx, conn, "update quotients set i=if(f>0,16383/32768,1), f=-1/32768, s=cast(1/32 as char) where d<0.5")
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from quotients where i=0 and f<0 and s='0.0313'").Scan(&count))
 			require.Equal(t, 2, count)
 		})
-		t.Run("arithmetic preserves quotient precision", func(t *testing.T) {
+		run("arithmetic preserves quotient precision", func(t *testing.T, ctx context.Context) {
 			// A complete group of nine has no hidden digits. The integer
 			// coefficient still needs room to grow when the scales align.
-			exec(t, "set session div_precision_increment=9")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=9")
 			var aligned string
 			const whole = "999999999999999999999999999999"
 			require.NoError(t, conn.QueryRowContext(ctx,
@@ -473,7 +481,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, whole+".500000000", aligned)
 
 			for _, scale := range []int{27, 28, 30} {
-				exec(t, fmt.Sprintf("set session div_precision_increment=%d", scale))
+				mustExecAll(t, ctx, conn, fmt.Sprintf("set session div_precision_increment=%d", scale))
 				var sum, reverseSum, diff, reverseDiff, small string
 				row := conn.QueryRowContext(ctx, "select 200 + 1/2, 1/2 + 200, 200 - 1/2, 1/2 - 200, 20 + 1/2")
 				require.NoError(t, row.Scan(&sum, &reverseSum, &diff, &reverseDiff, &small))
@@ -533,10 +541,10 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "170.500000000000000000000000000000", carry)
 			require.Equal(t, rounded, chained)
 		})
-		t.Run("quotient intermediates and aggregate inputs", func(t *testing.T) {
-			exec(t, "create table amounts (d decimal(38,0), v int)")
-			exec(t, "insert into amounts values (1,0),(3,0)")
-			exec(t, "set session div_precision_increment=4")
+		run("quotient intermediates and aggregate inputs", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "create table amounts (d decimal(38,0), v int)")
+			mustExecAll(t, ctx, conn, "insert into amounts values (1,0),(3,0)")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			// Both coefficients end in a negative low limb. Neither fits in
 			// int64, even when the low limb alone would also fit in int32.
 			var small, large string
@@ -554,21 +562,21 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 1.0, deviation)
 			require.Equal(t, 2.5, median)
 
-			exec(t, "set session div_precision_increment=18")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=18")
 			var product string
 			require.NoError(t, conn.QueryRowContext(ctx, "select (18446744073709551615/1)*10").Scan(&product))
 			require.Equal(t, "184467440737095516150.000000000000000000", product)
 
-			exec(t, "set session div_precision_increment=30")
-			exec(t, "update amounts set v=179/2+181/2 where (1/2)*360=180 and d=1")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=30")
+			mustExecAll(t, ctx, conn, "update amounts set v=179/2+181/2 where (1/2)*360=180 and d=1")
 			var changed int
 			require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from amounts").Scan(&changed))
 			require.Equal(t, 180, changed)
 		})
-		t.Run("nested division preserves predicate and write sets", func(t *testing.T) {
-			exec(t, "create table quotient_batch (id int primary key, n bigint, d decimal(28,0), hits int default 0)")
-			exec(t, "insert into quotient_batch(id,n,d) values (1,0,1000000000000)")
-			exec(t, "set session div_precision_increment=4")
+		run("nested division preserves predicate and write sets", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "create table quotient_batch (id int primary key, n bigint, d decimal(28,0), hits int default 0)")
+			mustExecAll(t, ctx, conn, "insert into quotient_batch(id,n,d) values (1,0,1000000000000)")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			// The display is zero, but the exact result 2.5e-13 is positive.
 			var value string
 			var positive, negative, rounded int
@@ -577,8 +585,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				Scan(&value, &positive, &negative, &rounded))
 			require.Equal(t, "0.00000000", value)
 			require.Equal(t, []int{1, 1, 1}, []int{positive, negative, rounded})
-			exec(t, "update quotient_batch set hits=hits+1 where (n+1/4)/d>0")
-			exec(t, "delete from quotient_batch where (n+1/4)/d=0")
+			mustExecAll(t, ctx, conn, "update quotient_batch set hits=hits+1 where (n+1/4)/d>0")
+			mustExecAll(t, ctx, conn, "delete from quotient_batch where (n+1/4)/d=0")
 			var hits int
 			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
 			require.Equal(t, 1, hits)
@@ -591,14 +599,14 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
  from (select d,10000.0/d v from quotient_batch) s`).
 				Scan(&inline, &alias, &product, &scalar, &converted))
 			require.Equal(t, []int{1, 1, 1, 1, 0}, []int{inline, alias, product, scalar, converted})
-			exec(t, "delete from quotient_batch where 10000.0/d in (0,1)")
+			mustExecAll(t, ctx, conn, "delete from quotient_batch where 10000.0/d in (0,1)")
 			require.NoError(t, conn.QueryRowContext(ctx, "select id from quotient_batch").Scan(&hits))
 			require.Equal(t, 1, hits)
 
 			// At a group boundary the first division's working and visible
 			// scales coincide. A second division still adds precision.
-			exec(t, "set session div_precision_increment=27")
-			exec(t, "update quotient_batch set d='1000000000000000000000000000'")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=27")
+			mustExecAll(t, ctx, conn, "update quotient_batch set d='1000000000000000000000000000'")
 			check := func() {
 				t.Helper()
 				var id int
@@ -607,20 +615,20 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.Equal(t, 1, id)
 				require.Equal(t, "0."+strings.Repeat("0", 27)+"750", value)
 				require.Equal(t, 1, positive)
-				exec(t, "update quotient_batch set hits=hits+1 where (n+3/4)/d > 0")
+				mustExecAll(t, ctx, conn, "update quotient_batch set hits=hits+1 where (n+3/4)/d > 0")
 			}
 			check()
-			exec(t, "insert into quotient_batch(id,n,d) values (2, 1000000000000, '1000000000000000000000000000')")
+			mustExecAll(t, ctx, conn, "insert into quotient_batch(id,n,d) values (2, 1000000000000, '1000000000000000000000000000')")
 			check()
 			require.NoError(t, conn.QueryRowContext(ctx, "select hits from quotient_batch where id=1").Scan(&hits))
 			require.Equal(t, 3, hits)
 
-			exec(t, "set session div_precision_increment=30")
-			exec(t, "create table wide_divisor(n bigint, d decimal(65,0))")
-			exec(t, "insert into wide_divisor values (0,'1"+strings.Repeat("0", 64)+"')")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=30")
+			mustExecAll(t, ctx, conn, "create table wide_divisor(n bigint, d decimal(65,0))")
+			mustExecAll(t, ctx, conn, "insert into wide_divisor values (0,'1"+strings.Repeat("0", 64)+"')")
 			require.NoError(t, conn.QueryRowContext(ctx, "select (n+1/4)/d>0 from wide_divisor").Scan(&positive))
 			require.Equal(t, 1, positive)
-			exec(t, "insert into wide_divisor values (0,'"+strings.Repeat("9", 65)+"')")
+			mustExecAll(t, ctx, conn, "insert into wide_divisor values (0,'"+strings.Repeat("9", 65)+"')")
 			_, err := conn.ExecContext(ctx, "delete from wide_divisor where (n+1/4)/d=0")
 			var rangeErr *mysql.MySQLError
 			require.ErrorAs(t, err, &rangeErr)
@@ -629,10 +637,10 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from wide_divisor").Scan(&remaining))
 			require.Equal(t, 2, remaining)
 		})
-		t.Run("division uses the selected arm before coercion", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=4")
-			exec(t, "create table denominators(id int primary key, n int, d int)")
-			exec(t, "insert into denominators values (1,1,3),(2,1,3),(3,0,3),(4,0,-3)")
+		run("division uses the selected arm before coercion", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
+			mustExecAll(t, ctx, conn, "create table denominators(id int primary key, n int, d int)")
+			mustExecAll(t, ctx, conn, "insert into denominators values (1,1,3),(2,1,3),(3,0,3),(4,0,-3)")
 			const different = "(n+1/4)/d <> (n+1/4)/(case when id=2 then 1/2 else d end)"
 			stmt, err := conn.PrepareContext(ctx, "select "+different+" from denominators where id=?")
 			require.NoError(t, err)
@@ -660,9 +668,9 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 
 			// Read the affected keys inside the transaction. Counts alone
 			// cannot tell whether the condition selected the right row.
-			exec(t, "begin")
-			exec(t, "delete from denominators where 1.0/cast(d as decimal(12,1)) <> 1.0/cast(d as decimal(12,5))")
-			exec(t, "delete from denominators where (n+1/4)/abs(d) <> (n+1/4)/(select if(false,1/2,3))")
+			mustExecAll(t, ctx, conn, "begin")
+			mustExecAll(t, ctx, conn, "delete from denominators where 1.0/cast(d as decimal(12,1)) <> 1.0/cast(d as decimal(12,5))")
+			mustExecAll(t, ctx, conn, "delete from denominators where (n+1/4)/abs(d) <> (n+1/4)/(select if(false,1/2,3))")
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,2,3,4", ids)
 			for _, divisor := range []string{
@@ -671,11 +679,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				"(select if(x.id=2,1/2,abs(x.d)) from denominators x where x.id=t.id)",
 				"(select max(if(x.id=2,1/2,abs(x.d))) from denominators x where x.id=t.id)",
 			} {
-				exec(t, "update denominators t set n=n+10 where (n+1/4)/abs(d) <> (n+1/4)/"+divisor)
+				mustExecAll(t, ctx, conn, "update denominators t set n=n+10 where (n+1/4)/abs(d) <> (n+1/4)/"+divisor)
 			}
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(n order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,41,0,0", ids)
-			exec(t, "rollback")
+			mustExecAll(t, ctx, conn, "rollback")
 			// A derived filter must not delete equal integer arms because
 			// another arm adds fractional digits to the storage type.
 			const arm = "select id,n,d,if(id=2,0.250000,d) as v from denominators"
@@ -684,11 +692,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				arm + " where id<3 union all " + arm + " where id>=3",
 				arm + " where id<3 union all select id,n,d,cast(d as decimal(12,4)) from denominators where id>=3",
 			} {
-				exec(t, "begin")
-				exec(t, "delete from denominators where id in (select id from ("+source+") q where (n+1/4)/d <> (n+1/4)/v)")
+				mustExecAll(t, ctx, conn, "begin")
+				mustExecAll(t, ctx, conn, "delete from denominators where id in (select id from ("+source+") q where (n+1/4)/d <> (n+1/4)/v)")
 				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
 				require.Equal(t, "1,3,4", ids, source)
-				exec(t, "rollback")
+				mustExecAll(t, ctx, conn, "rollback")
 			}
 			// A predicate using both inputs cannot run inside just one of
 			// them. It observes the declared scale of the stored value.
@@ -764,11 +772,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "0.357142857142857142857142857143", product)
 			// The storage width of an arithmetic wrapper must not change
 			// precision when the quotient reaches the coefficient limit.
-			exec(t, "set session div_precision_increment=30")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=30")
 			require.NoError(t, conn.QueryRowContext(ctx, `select group_concat(id order by id)
  from denominators where (n+1/4)/d <> (n+1/4)/((if(id=2,1/2,d)+0)*1)`).Scan(&ids))
 			require.Equal(t, "2", ids)
-			exec(t, "set session div_precision_increment=4")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=4")
 			_, err = conn.ExecContext(ctx, "delete from denominators where (n+1/4)/if(rand()>0.5,1/2,d)>0")
 			require.ErrorContains(t, err, "volatile condition")
 			// The same selector is safe when only the numeric value is used.
@@ -777,15 +785,15 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 1, changed)
 			err = conn.QueryRowContext(ctx, "select (1+1/4)/"+volatileMax).Scan(&empty)
 			require.ErrorContains(t, err, "volatile condition")
-			exec(t, "delete from denominators where "+different)
+			mustExecAll(t, ctx, conn, "delete from denominators where "+different)
 			require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(id order by id) from denominators").Scan(&ids))
 			require.Equal(t, "1,3,4", ids)
 
 			// At increment 1 a DECIMAL sub-division contributes a full group
 			// of nine digits, even when selected inside another expression.
-			exec(t, "set session div_precision_increment=1")
-			exec(t, "alter table denominators modify d decimal(20,0)")
-			exec(t, "update denominators set d='1000000000000000000' where id=3")
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=1")
+			mustExecAll(t, ctx, conn, "alter table denominators modify d decimal(20,0)")
+			mustExecAll(t, ctx, conn, "update denominators set d='1000000000000000000' where id=3")
 			var direct, mixed, uniform int
 			require.NoError(t, conn.QueryRowContext(ctx, `select (n+1/4)/(d/2)>0,
  (n+1/4)/if(id=1,1/2,d/2)>0, (n+1/4)/if(id=1,d/3,d/2)>0
@@ -799,8 +807,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
  from denominators where id=3`).Scan(&direct))
 			require.Equal(t, 1, direct)
 		})
-		t.Run("precision limits", func(t *testing.T) {
-			exec(t, "set session div_precision_increment=30")
+		run("precision limits", func(t *testing.T, ctx context.Context) {
+			mustExecAll(t, ctx, conn, "set session div_precision_increment=30")
 			// 100.5 fits at scale 30 but not at the full working scale of 36.
 			// A floating fallback would round the tie to the even integer.
 			var direct, nested, negative, match, approximate int64
@@ -829,7 +837,7 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, -7.0/3, ordinary)
 			require.False(t, zeroDivisor.Valid)
 		})
-		t.Run("dropped and explicit NULL defaults", func(t *testing.T) {
+		run("dropped and explicit NULL defaults", func(t *testing.T, ctx context.Context) {
 			noDefault := func(err error) {
 				t.Helper()
 				var mysqlErr *mysql.MySQLError
@@ -837,20 +845,20 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.Equal(t, uint16(1364), mysqlErr.Number)
 				require.Equal(t, "HY000", string(mysqlErr.SQLState[:]))
 			}
-			exec(t, "create table dst(id int primary key, v int default 7)")
-			exec(t, "insert into dst(id) values (1)")
+			mustExecAll(t, ctx, conn, "create table dst(id int primary key, v int default 7)")
+			mustExecAll(t, ctx, conn, "insert into dst(id) values (1)")
 			stmt, err := conn.PrepareContext(ctx, "select default(v) from dst where id=?")
 			require.NoError(t, err)
 			defer stmt.Close()
 			var v sql.NullInt64
 			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
 			require.Equal(t, sql.NullInt64{Int64: 7, Valid: true}, v)
-			exec(t, "alter table dst alter column v drop default")
-			exec(t, "set session sql_mode=''")
+			mustExecAll(t, ctx, conn, "alter table dst alter column v drop default")
+			mustExecAll(t, ctx, conn, "set session sql_mode=''")
 			noDefault(stmt.QueryRowContext(ctx, 1).Scan(&v))
 			const insert = "insert into dst(id) select id from src"
-			exec(t, insert)
-			exec(t, "delete from dst where id=7 and v is null")
+			mustExecAll(t, ctx, conn, insert)
+			mustExecAll(t, ctx, conn, "delete from dst where id=7 and v is null")
 			update, err := conn.PrepareContext(ctx, "update dst set v=default where id=?")
 			require.NoError(t, err)
 			defer update.Close()
@@ -858,8 +866,8 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
 			require.Equal(t, sql.NullInt64{Valid: true}, v)
-			exec(t, "update dst set v=7 where id=1")
-			exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
+			mustExecAll(t, ctx, conn, "update dst set v=7 where id=1")
+			mustExecAll(t, ctx, conn, "set session sql_mode='STRICT_TRANS_TABLES'")
 			_, err = update.ExecContext(ctx, 1)
 			noDefault(err)
 			for _, query := range []string{insert, "insert into dst select 2, default(v) from dst where id=1",
@@ -868,27 +876,27 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				_, err = conn.ExecContext(ctx, query)
 				noDefault(err)
 			}
-			exec(t, "update dst set v=default where id=-1")
-			exec(t, "insert into dst(id) select id from src where id=-1")
-			exec(t, "set session sql_mode='TRADITIONAL'")
+			mustExecAll(t, ctx, conn, "update dst set v=default where id=-1")
+			mustExecAll(t, ctx, conn, "insert into dst(id) select id from src where id=-1")
+			mustExecAll(t, ctx, conn, "set session sql_mode='TRADITIONAL'")
 			_, err = conn.ExecContext(ctx, "insert into dst values(2,default)")
 			noDefault(err)
-			exec(t, "insert into dst values(2,NULL)")
-			exec(t, "insert ignore into dst(id) values (3)")
+			mustExecAll(t, ctx, conn, "insert into dst values(2,NULL)")
+			mustExecAll(t, ctx, conn, "insert ignore into dst(id) values (3)")
 			var count, sum int
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(v) from dst").Scan(&count, &sum))
 			require.Equal(t, 3, count)
 			require.Equal(t, 7, sum)
-			exec(t, "update ignore dst set v=default order by id limit 1")
+			mustExecAll(t, ctx, conn, "update ignore dst set v=default order by id limit 1")
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from dst where id=1").Scan(&v))
 			require.Equal(t, sql.NullInt64{Valid: true}, v)
-			exec(t, "alter table dst alter column v set default NULL")
+			mustExecAll(t, ctx, conn, "alter table dst alter column v set default NULL")
 			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
 			require.False(t, v.Valid)
-			exec(t, "alter table dst alter column v set default 74")
+			mustExecAll(t, ctx, conn, "alter table dst alter column v set default 74")
 			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&v))
 			require.Equal(t, sql.NullInt64{Int64: 74, Valid: true}, v)
-			exec(t, "insert into dst values (1,-1),(4,default(dst.v)) on duplicate key update v=default(dst.v)")
+			mustExecAll(t, ctx, conn, "insert into dst values (1,-1),(4,default(dst.v)) on duplicate key update v=default(dst.v)")
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst where v=74").Scan(&count))
 			require.Equal(t, 2, count)
 			_, err = conn.ExecContext(ctx, "insert into dst values (5,default(other.v))")
@@ -896,20 +904,20 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 
 			// Named lookup returns labels. After DROP, ENUM still supports
 			// implicit assignment while a named lookup requires a default.
-			exec(t, "create table choices(id int primary key, e enum('a','b') default 'b', s set('x','y') default 'x,y', j json default null)")
-			exec(t, "insert into choices(id,j) values(1,'{}')")
+			mustExecAll(t, ctx, conn, "create table choices(id int primary key, e enum('a','b') default 'b', s set('x','y') default 'x,y', j json default null)")
+			mustExecAll(t, ctx, conn, "insert into choices(id,j) values(1,'{}')")
 			var label, members string
 			require.NoError(t, conn.QueryRowContext(ctx, "select default(e),default(s) from choices").Scan(&label, &members))
 			require.Equal(t, "b", label)
 			require.Equal(t, "x,y", members)
-			exec(t, "alter table choices alter e drop default")
+			mustExecAll(t, ctx, conn, "alter table choices alter e drop default")
 			noDefault(conn.QueryRowContext(ctx, "select default(e) from choices").Scan(&label))
-			exec(t, "update choices set e=default")
-			exec(t, "insert into choices(id) values(2)")
+			mustExecAll(t, ctx, conn, "update choices set e=default")
+			mustExecAll(t, ctx, conn, "insert into choices(id) values(2)")
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from choices where e is null").Scan(&count))
 			require.Equal(t, 2, count)
-			exec(t, "alter table choices alter j drop default")
-			exec(t, "update ignore choices set j=default where id=1")
+			mustExecAll(t, ctx, conn, "alter table choices alter j drop default")
+			mustExecAll(t, ctx, conn, "update ignore choices set j=default where id=1")
 			var jsonValue string
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(j as char) from choices where id=1").Scan(&jsonValue))
 			require.Equal(t, "null", jsonValue)

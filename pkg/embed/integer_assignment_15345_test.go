@@ -1098,12 +1098,7 @@ func TestIntegerAssignment15345CR2FloatSourceWire(t *testing.T) {
 }
 
 func TestIntegerAssignment15345GeneratedExplicitWire(t *testing.T) {
-	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
-		exec := func(t *testing.T, query string) {
-			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
-		}
+	withCastWarningConn(t, func(_ context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
 		for _, storage := range []string{"STORED", "VIRTUAL"} {
 			for _, tc := range []struct {
 				source, target, expression, input, want string
@@ -1125,8 +1120,10 @@ func TestIntegerAssignment15345GeneratedExplicitWire(t *testing.T) {
 				{"DOUBLE", "BIGINT", "CAST(x AS BIGINT)", "-1", "-1"},
 			} {
 				t.Run(storage+"/"+tc.source+"/"+tc.expression, func(t *testing.T) {
-					exec(t, "CREATE TABLE generated_cast (id INT PRIMARY KEY, x "+tc.source+", g "+tc.target+" AS ("+tc.expression+") "+storage+")")
-					defer exec(t, "DROP TABLE generated_cast")
+					ctx, cancel := context.WithTimeout(t.Context(), castWarningTimeout)
+					defer cancel()
+					mustExecAll(t, ctx, conn, "CREATE TABLE generated_cast (id INT PRIMARY KEY, x "+tc.source+", g "+tc.target+" AS ("+tc.expression+") "+storage+")")
+					defer mustExecAll(t, ctx, conn, "DROP TABLE generated_cast")
 					for _, query := range []string{
 						"INSERT INTO generated_cast(id,x) VALUES (1," + tc.input + ")",
 						"INSERT IGNORE INTO generated_cast(id,x) VALUES (1," + tc.input + ")",
@@ -1135,11 +1132,11 @@ func TestIntegerAssignment15345GeneratedExplicitWire(t *testing.T) {
 						"REPLACE INTO generated_cast(id,x) VALUES (1," + tc.input + ")",
 					} {
 						t.Run(query, func(t *testing.T) {
-							exec(t, "DELETE FROM generated_cast")
+							mustExecAll(t, ctx, conn, "DELETE FROM generated_cast")
 							if strings.HasPrefix(query, "UPDATE") || strings.HasPrefix(query, "REPLACE") {
-								exec(t, "INSERT INTO generated_cast(id,x) VALUES (1,0)")
+								mustExecAll(t, ctx, conn, "INSERT INTO generated_cast(id,x) VALUES (1,0)")
 							}
-							exec(t, query)
+							mustExecAll(t, ctx, conn, query)
 							require.Zero(t, wire.LastWarningCount(t))
 							require.Empty(t, readShowWarnings(t, ctx, conn))
 							var got string
@@ -1188,23 +1185,19 @@ func TestIntegerAssignment15345GeneratedImplicitWire(t *testing.T) {
 }
 
 func TestIntegerAssignment15345GeneratedWidthCastWire(t *testing.T) {
-	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, _ *castWarningWireConn) {
-		exec := func(t *testing.T, query string) {
-			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
-		}
-		exec(t, "CREATE TABLE width_source(x BIGINT)")
-		exec(t, "INSERT INTO width_source VALUES (300)")
+	withCastWarningConn(t, func(setup context.Context, _ ServiceOperator, _ string, conn *sql.Conn, _ *castWarningWireConn) {
+		mustExecAll(t, setup, conn, "CREATE TABLE width_source(x BIGINT)", "INSERT INTO width_source VALUES (300)")
 		for _, storage := range []string{"STORED", "VIRTUAL"} {
 			for _, expression := range []string{"CAST(x AS TINYINT)", "x::tinyint"} {
 				t.Run(storage+"/"+expression, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), castWarningTimeout)
+					defer cancel()
 					var got string
 					err := conn.QueryRowContext(ctx, "SELECT "+expression+" FROM width_source").Scan(&got)
 					var ordinary *mysql.MySQLError
 					require.ErrorAs(t, err, &ordinary)
-					exec(t, "CREATE TABLE width_cast(id INT PRIMARY KEY, x BIGINT, g TINYINT AS ("+expression+") "+storage+")")
-					defer exec(t, "DROP TABLE width_cast")
+					mustExecAll(t, ctx, conn, "CREATE TABLE width_cast(id INT PRIMARY KEY, x BIGINT, g TINYINT AS ("+expression+") "+storage+")")
+					defer mustExecAll(t, ctx, conn, "DROP TABLE width_cast")
 					for _, query := range []string{
 						"INSERT INTO width_cast(id,x) VALUES (1,300)",
 						"INSERT IGNORE INTO width_cast(id,x) VALUES (1,300)",
@@ -1213,10 +1206,10 @@ func TestIntegerAssignment15345GeneratedWidthCastWire(t *testing.T) {
 						"REPLACE INTO width_cast(id,x) VALUES (1,300)",
 					} {
 						t.Run(query, func(t *testing.T) {
-							exec(t, "DELETE FROM width_cast")
+							mustExecAll(t, ctx, conn, "DELETE FROM width_cast")
 							want := 0
 							if strings.HasPrefix(query, "UPDATE") || strings.HasPrefix(query, "REPLACE") {
-								exec(t, "INSERT INTO width_cast(id,x) VALUES (1,1)")
+								mustExecAll(t, ctx, conn, "INSERT INTO width_cast(id,x) VALUES (1,1)")
 								want = 1
 							}
 							_, err := conn.ExecContext(ctx, query)
