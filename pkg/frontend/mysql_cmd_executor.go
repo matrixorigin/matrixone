@@ -15,7 +15,6 @@
 package frontend
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -4388,77 +4387,30 @@ func parseExplainBool(value string) (bool, bool) {
 	}
 }
 
-func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explain.ExplainDataBuffer, session *Session, fill outputCallBackFunc) error {
-	bat := batch.NewWithSize(1)
-	rs := buffer.Lines
-	vs := make([][]byte, len(rs))
-
-	count := 0
-	for _, r := range rs {
-		str := []byte(r)
-		vs[count] = str
-		count++
-	}
-	vs = vs[:count]
-	vec := vector.NewVec(types.T_varchar.ToType(), session.GetMemPool())
-	defer vec.Free(session.GetMemPool())
-	vector.AppendBytesList(vec, vs, nil, session.GetMemPool())
-	bat.Vecs[0] = vec
-	bat.SetRowCount(count)
-
-	err := fill(session, execCtx, bat, nil)
-	if err != nil {
+func emitExplainRows(execCtx *ExecCtx, session *Session, fill outputCallBackFunc, lines []string) error {
+	mp := session.GetMemPool()
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer vec.Free(mp)
+	if err := vector.AppendStringList(vec, lines, nil, mp); err != nil {
 		return err
 	}
-	// to trigger save result meta
-	err = fill(session, execCtx, nil, nil)
-	return err
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(vec.Length())
+	if err := fill(session, execCtx, bat, nil); err != nil {
+		return err
+	}
+	// Save result metadata only after the data has been delivered.
+	return fill(session, execCtx, nil, nil)
 }
 
-func buildMoExplainPhyPlan(
-	execCtx *ExecCtx,
-	explainColName string,
-	reader *bufio.Reader,
-	session *Session,
-	fill outputCallBackFunc,
-	trace schedule.Trace,
-) error {
-	bat := batch.NewWithSize(1)
-	vs := make([][]byte, 0)
-	count := 0
-	for {
-		line, err := reader.ReadString('\n')
-		if err == io.EOF && len(line) > 0 {
-			vs = append(vs, []byte(strings.TrimSuffix(line, "\n")))
-			count++
-			break
-		}
-		if err != nil {
-			return moerr.NewInvalidInputf(execCtx.reqCtx, "Error when read explain phyplan buffer: %s", err.Error())
-		}
-
-		vs = append(vs, []byte(strings.TrimSuffix(line, "\n")))
-		count++
+func buildMoExplainPhyPlan(execCtx *ExecCtx, planText string, session *Session, fill outputCallBackFunc, trace schedule.Trace) error {
+	if planText == "" {
+		return moerr.NewInvalidInput(execCtx.reqCtx, "empty explain phyplan buffer")
 	}
-	for _, line := range schedule.ExplainLines(trace) {
-		vs = append(vs, []byte(line))
-		count++
-	}
-
-	vs = vs[:count]
-	vec := vector.NewVec(types.T_varchar.ToType(), session.GetMemPool())
-	defer vec.Free(session.GetMemPool())
-	vector.AppendBytesList(vec, vs, nil, session.GetMemPool())
-	bat.Vecs[0] = vec
-	bat.SetRowCount(count)
-
-	err := fill(session, execCtx, bat, nil)
-	if err != nil {
-		return err
-	}
-	// to trigger save result meta
-	err = fill(session, execCtx, nil, nil)
-	return err
+	// A final newline terminates the last row. Other blank lines are significant.
+	lines := strings.Split(strings.TrimSuffix(planText, "\n"), "\n")
+	return emitExplainRows(execCtx, session, fill, append(lines, schedule.ExplainLines(trace)...))
 }
 
 func buildPlan(
@@ -6951,7 +6903,6 @@ func protectedPhyPlanBuffer(ctx context.Context, stmt *tree.ExplainPhyPlan, phy 
 	if phy != nil {
 		fmt.Fprintln(buf, models.ExplainPhyPlan(phy, nil, models.NormalOption))
 	}
-	// The PHYPLAN reader expects a final nonempty line without a trailing newline.
 	buf.WriteString("Execution details hidden by role policy")
 	if opts, err := getExplainOption(ctx, stmt.Options); err == nil && opts.Analyze && resultRowsLine != "" {
 		buf.WriteByte('\n')

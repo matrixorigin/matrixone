@@ -15,7 +15,6 @@
 package frontend
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -10397,8 +10396,7 @@ func TestBuildMoExplainPhyPlanAppendsActualSchedulingTrace(t *testing.T) {
 
 	err := buildMoExplainPhyPlan(
 		&ExecCtx{reqCtx: context.Background()},
-		"QUERY PLAN",
-		bufio.NewReader(strings.NewReader("Physical plan")),
+		"Physical plan",
 		ses,
 		fill,
 		recorder.Snapshot(),
@@ -14344,4 +14342,50 @@ func TestNativeTruncateCommitBoundary(t *testing.T) {
 	require.False(t, ses.requiresClientDDLCommit(&tree.TruncateTable{}))
 	require.True(t, ses.requiresClientDDLCommit(&tree.RenameTable{}))
 	require.False(t, ses.requiresClientDDLCommit(&tree.AlterTable{}))
+}
+
+func TestExplainPhysicalRows(t *testing.T) {
+	ses := newTestSession(t)
+	ctx := &ExecCtx{reqCtx: t.Context()}
+	for _, input := range []string{"first\n\nsecond", "first\n\nsecond\n"} {
+		var rows []string
+		var ends int
+		fill := func(_ FeSession, _ *ExecCtx, b *batch.Batch, _ *perfcounter.CounterSet) error {
+			if b == nil {
+				ends++
+				return nil
+			}
+			for i := 0; i < b.RowCount(); i++ {
+				rows = append(rows, b.Vecs[0].GetStringAt(i))
+			}
+			return nil
+		}
+		require.NoError(t, buildMoExplainPhyPlan(ctx, input, ses, fill, schedule.Trace{}))
+		require.Equal(t, []string{"first", "", "second"}, rows)
+		require.Equal(t, 1, ends)
+	}
+	require.Error(t, buildMoExplainPhyPlan(ctx, "", ses, nil, schedule.Trace{}))
+}
+
+func TestExplainOutputFailure(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	ses := new(Session)
+	ses.SetMemPool(mp)
+	ctx := &ExecCtx{reqCtx: t.Context()}
+	calls := 0
+	fill := func(_ FeSession, _ *ExecCtx, b *batch.Batch, _ *perfcounter.CounterSet) error {
+		calls++
+		return io.ErrClosedPipe
+	}
+	held, err := mp.Alloc(1<<20, true)
+	require.NoError(t, err)
+	err = emitExplainRows(ctx, ses, fill, []string{"plan"})
+	mp.Free(held)
+	require.Error(t, err)
+	require.Zero(t, calls)
+	require.ErrorIs(t, emitExplainRows(ctx, ses, fill, []string{"plan"}), io.ErrClosedPipe)
+	require.Equal(t, 1, calls)
+	require.Zero(t, mp.CurrNB())
 }
