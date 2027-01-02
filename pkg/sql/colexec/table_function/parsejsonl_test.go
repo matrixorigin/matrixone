@@ -15,6 +15,7 @@
 package table_function
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"math/rand"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -455,4 +457,49 @@ func runParseJsonlBench(proc *process.Process, arg *TableFunction) (int, error) 
 		}
 		n += res.Batch.RowCount()
 	}
+}
+
+func TestParseJsonlLineBoundaries(t *testing.T) {
+	proc := newJsonlProc(t)
+	long := strings.Repeat("x", 80<<10)
+	data := strings.Repeat("a\r\n", 8191) + long + "\n\nlast"
+	rows, err := runParseJsonl(t, proc, parseJsonlArg(t, plan2.ParseJsonlFormatLine, []string{"a:string"}, nil, data))
+	require.NoError(t, err)
+	require.Len(t, rows, 8194)
+	require.Equal(t, [][]string{{"a"}, {long}, {""}, {"last"}}, rows[8190:])
+}
+
+func TestParseJsonlLineReadFailure(t *testing.T) {
+	proc := newJsonlProc(t)
+	reader := &jsonlTrackedReader{Reader: io.MultiReader(strings.NewReader("valid\npartial"), iotest.ErrReader(io.ErrUnexpectedEOF))}
+	st := parseJsonlState{
+		reader:  reader,
+		scanner: bufio.NewScanner(reader),
+		batch:   batch.NewWithTypes([]types.Type{types.T_varchar.ToType()}, proc.Mp()),
+	}
+	st.opts.Format = plan2.ParseJsonlFormatLine
+	defer st.free(nil, proc, false, nil)
+	res, err := st.call(nil, proc)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Nil(t, res.Batch)
+}
+
+func TestParseJsonlLineAllocationFailure(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	reader := io.NopCloser(strings.NewReader("line\n"))
+	st := parseJsonlState{
+		reader:  reader,
+		scanner: bufio.NewScanner(reader),
+		batch:   batch.NewWithTypes([]types.Type{types.T_varchar.ToType()}, mp),
+	}
+	st.opts.Format = plan2.ParseJsonlFormatLine
+	defer st.free(nil, proc, false, nil)
+	held, err := mp.Alloc(1<<20-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	defer mp.Free(held)
+	result, err := st.call(nil, proc)
+	require.Error(t, err)
+	require.Nil(t, result.Batch)
 }
