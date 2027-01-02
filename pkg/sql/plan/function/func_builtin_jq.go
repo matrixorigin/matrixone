@@ -54,10 +54,7 @@ type opBuiltInJq struct {
 }
 
 func newOpBuiltInJq() *opBuiltInJq {
-	var op opBuiltInJq
-	op.jqCache = make(map[string]*gojq.Code)
-	op.enc.intialize(false, 0)
-	return &op
+	return &opBuiltInJq{jqCache: make(map[string]*gojq.Code), enc: JqEncoder{w: new(bytes.Buffer)}}
 }
 
 func (op *opBuiltInJq) jq(params []*vector.Vector, result vector.FunctionResultWrapper,
@@ -77,140 +74,71 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p1 := vector.GenerateFunctionStrParameter(params[0])
-	p2 := vector.GenerateFunctionStrParameter(params[1])
 	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	// special case
-	if selectList.IgnoreAllRow() {
-		rs.AddNullRange(0, uint64(length))
+	if selectList.IgnoreAllRow() || params[0].IsConstNull() || params[1].IsConstNull() {
+		rs.SetNullResult(uint64(length))
 		return nil
 	}
 
-	c1, c2 := params[0].IsConst(), params[1].IsConst()
-	// if both parameters are constant, just eval
-	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		if null1 || null2 {
-			rs.AddNullRange(0, uint64(length))
-		} else {
-			code, err := op.getJqCode(string(v2))
-			if err == nil {
-				err = op.jqImpl(ctx, v1, code)
+	docs := vector.GenerateFunctionStrParameter(params[0])
+	queries := vector.GenerateFunctionStrParameter(params[1])
+	var constCode *gojq.Code
+	if params[1].IsConst() {
+		query, _ := queries.GetStrValue(0)
+		var err error
+		constCode, err = op.getJqCode(string(query))
+		if err == nil && params[0].IsConst() {
+			doc, _ := docs.GetStrValue(0)
+			err = op.jqImpl(ctx, doc, constCode)
+		}
+		if err != nil {
+			if !isTry || ctx.Err() != nil {
+				return err
 			}
-			if err != nil {
-				if isTry && ctx.Err() == nil {
-					rs.AddNullRange(0, uint64(length))
-					return nil
-				} else {
+			rs.SetNullResult(uint64(length))
+			return nil
+		}
+		if params[0].IsConst() {
+			for i := uint64(0); i < uint64(length); i++ {
+				if err := rs.AppendBytes(op.enc.w.Bytes(), selectList.Contains(i)); err != nil {
 					return err
 				}
 			}
-			rs.AppendBytes(op.enc.bytes(), false)
-			op.enc.done()
-		}
-		return nil
-	} else if c1 {
-		// this is the strange version, we eval many jq again one piece
-		// of json string.
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			rs.AddNullRange(0, uint64(length))
 			return nil
-		} else {
-			for i := uint64(0); i < uint64(length); i++ {
-				v2, null2 := p2.GetStrValue(i)
-				if null2 || selectList.Contains(i) {
-					rs.AppendBytes(nil, true)
-				} else {
-					code, err := op.getJqCode(string(v2))
-					if err == nil {
-						err = op.jqImpl(ctx, v1, code)
-					}
-					if err != nil {
-						if isTry && ctx.Err() == nil {
-							rs.AppendBytes(nil, true)
-						} else {
-							return err
-						}
-					} else {
-						rs.AppendBytes(op.enc.bytes(), false)
-						op.enc.done()
-					}
-				}
+		}
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		doc, isNull := docs.GetStrValue(i)
+		isNull = isNull || selectList.Contains(i)
+		code := constCode
+		var err error
+		if !isNull && code == nil {
+			var query []byte
+			query, isNull = queries.GetStrValue(i)
+			if !isNull {
+				code, err = op.getJqCode(string(query))
 			}
 		}
-		return nil
-	} else if c2 {
-		// this is the common case that need to be optimized.
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			rs.AddNullRange(0, uint64(length))
-			return nil
+		if !isNull && err == nil {
+			err = op.jqImpl(ctx, doc, code)
 		}
-		code, err := op.getJqCode(string(v2))
 		if err != nil {
-			if isTry && ctx.Err() == nil {
-				rs.AddNullRange(0, uint64(length))
-				return nil
-			} else {
+			if !isTry || ctx.Err() != nil {
 				return err
 			}
+			isNull = true
 		}
-
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			if null1 || selectList.Contains(i) {
-				rs.AppendBytes(nil, true)
-			} else {
-				err = op.jqImpl(ctx, v1, code)
-				if err != nil {
-					if isTry && ctx.Err() == nil {
-						rs.AppendBytes(nil, true)
-					} else {
-						return err
-					}
-				} else {
-					rs.AppendBytes(op.enc.bytes(), false)
-					op.enc.done()
-				}
-			}
-		}
-	} else {
-		// both are not constant, this is the less likely case in real life.
-		for i := uint64(0); i < uint64(length); i++ {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetStrValue(i)
-			if null1 || null2 || selectList.Contains(i) {
-				rs.AppendBytes(nil, true)
-			} else {
-				code, err := op.getJqCode(string(v2))
-				if err == nil {
-					err = op.jqImpl(ctx, v1, code)
-				}
-
-				if err != nil {
-					if isTry && ctx.Err() == nil {
-						rs.AppendBytes(nil, true)
-						// continue
-					} else {
-						return err
-					}
-				} else {
-					rs.AppendBytes(op.enc.bytes(), false)
-					op.enc.done()
-				}
-			}
+		// TRY_JQ only suppresses evaluation errors. A failed write loses a row.
+		if err := rs.AppendBytes(op.enc.w.Bytes(), isNull); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// run jq.  The result is stored in the encoder bytes().  If succeeded, caller
-// must call .done() to reset the encoder.
 func (op *opBuiltInJq) jqImpl(ctx context.Context, jsonStr []byte, code *gojq.Code) error {
-	// first, turn jsonstr to any
+	op.enc.w.Reset()
 	var jv any
 	err := json.Unmarshal(jsonStr, &jv)
 	if err != nil {
@@ -224,12 +152,10 @@ func (op *opBuiltInJq) jqImpl(ctx context.Context, jsonStr []byte, code *gojq.Co
 			break
 		}
 		if verr, ok := v.(error); ok {
-			op.enc.done()
 			return verr
 		}
 
 		if err := op.enc.encode(v); err != nil {
-			op.enc.done()
 			return err
 		}
 	}
@@ -254,43 +180,17 @@ func (op *opBuiltInJq) getJqCode(jq string) (*gojq.Code, error) {
 
 	// if we have cached too many, we need to remove some
 	if len(op.jqCache) == jqMapSizeLimit {
-		for key := range op.jqCache {
-			delete(op.jqCache, key)
-			// regexp folks has a interesting way of doing this,
-			// they break here, just remove one element.   It
-			// depends on go map implementation to remove the right
-			// element.   Not convinced it is the right thing to do.
-			// Here, we remove all elements.
-		}
+		clear(op.jqCache)
 	}
 	op.jqCache[jq] = code
 	return code, nil
 }
 
-// This is a simplified version of the encoder in gojq/cli/encode.go.
-// It is used to encode the result of jq functions.
-// We removed all the terminal color related code and we write to buffer w
-// and do not flush until the encoding is done.
+// JqEncoder writes compact JSON using the escaping and number formatting
+// rules of gojq/cli/encode.go.
 type JqEncoder struct {
-	w      *bytes.Buffer
-	tab    bool
-	indent int
-	depth  int
-	buf    [64]byte
-}
-
-func (e *JqEncoder) intialize(tab bool, indent int) {
-	e.w = new(bytes.Buffer)
-	e.tab = tab
-	e.indent = indent
-}
-
-func (e *JqEncoder) bytes() []byte {
-	return e.w.Bytes()
-}
-func (e *JqEncoder) done() {
-	e.w.Reset()
-	e.depth = 0
+	w   *bytes.Buffer
+	buf [64]byte
 }
 
 func (e *JqEncoder) encode(v any) error {
@@ -409,21 +309,13 @@ func (e *JqEncoder) encodeString(s string) {
 
 func (e *JqEncoder) encodeArray(vs []any) error {
 	e.w.WriteByte('[')
-	e.depth += e.indent
 	for i, v := range vs {
 		if i > 0 {
 			e.w.WriteByte(',')
 		}
-		if e.indent != 0 {
-			e.writeIndent()
-		}
 		if err := e.encode(v); err != nil {
 			return err
 		}
-	}
-	e.depth -= e.indent
-	if len(vs) > 0 && e.indent != 0 {
-		e.writeIndent()
 	}
 	e.w.WriteByte(']')
 	return nil
@@ -431,7 +323,6 @@ func (e *JqEncoder) encodeArray(vs []any) error {
 
 func (e *JqEncoder) encodeObject(vs map[string]any) error {
 	e.w.WriteByte('{')
-	e.depth += e.indent
 	type keyVal struct {
 		key string
 		val any
@@ -449,49 +340,14 @@ func (e *JqEncoder) encodeObject(vs map[string]any) error {
 		if i > 0 {
 			e.w.WriteByte(',')
 		}
-		if e.indent != 0 {
-			e.writeIndent()
-		}
 		e.encodeString(kv.key)
 		e.w.WriteByte(':')
-		if e.indent != 0 {
-			e.w.WriteByte(' ')
-		}
 		if err := e.encode(kv.val); err != nil {
 			return err
 		}
 	}
-	e.depth -= e.indent
-	if len(vs) > 0 && e.indent != 0 {
-		e.writeIndent()
-	}
 	e.w.WriteByte('}')
 	return nil
-}
-
-func (e *JqEncoder) writeIndent() {
-	e.w.WriteByte('\n')
-	if n := e.depth; n > 0 {
-		if e.tab {
-			e.writeIndentInternal(n, "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t")
-		} else {
-			e.writeIndentInternal(n, "                                ")
-		}
-	}
-}
-
-func (e *JqEncoder) writeIndentInternal(n int, spaces string) {
-	if l := len(spaces); n <= l {
-		e.w.WriteString(spaces[:n])
-	} else {
-		e.w.WriteString(spaces)
-		for n -= l; n > 0; n, l = n-l, l*2 {
-			if n < l {
-				l = n
-			}
-			e.w.Write(e.w.Bytes()[e.w.Len()-l:])
-		}
-	}
 }
 
 type opBuiltInJsonRow struct {
@@ -499,31 +355,26 @@ type opBuiltInJsonRow struct {
 }
 
 func newOpBuiltInJsonRow() *opBuiltInJsonRow {
-	var op opBuiltInJsonRow
-	return &op
-}
-
-func (op *opBuiltInJsonRow) grow(length int) {
-	if len(op.enc) == 0 {
-		op.enc = make([]JqEncoder, length)
-		for i := 0; i < length; i++ {
-			op.enc[i].intialize(false, 0)
-		}
-	} else if length > len(op.enc) {
-		for i := len(op.enc); i < length; i++ {
-			op.enc = append(op.enc, JqEncoder{})
-			op.enc[i].intialize(false, 0)
-		}
-	}
+	return &opBuiltInJsonRow{}
 }
 
 func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, selectList *FunctionSelectList) error {
-	op.grow(length)
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	ulen := uint64(length)
+	if selectList.IgnoreAllRow() {
+		rs.SetNullResult(ulen)
+		return nil
+	}
+	if length > len(op.enc) {
+		op.enc = slices.Grow(op.enc, length-len(op.enc))
+		for len(op.enc) < length {
+			op.enc = append(op.enc, JqEncoder{w: new(bytes.Buffer)})
+		}
+	}
 
 	for j := 0; j < length; j++ {
+		op.enc[j].w.Reset()
 		op.enc[j].w.WriteByte('[')
 	}
 
@@ -535,7 +386,6 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 			}
 		}
 
-		// oh the dreaded type switch
 		fromType := params[i].GetType()
 		switch fromType.Oid {
 		case types.T_any: // scalar null
@@ -611,12 +461,9 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 
 	for j := 0; j < length; j++ {
 		op.enc[j].w.WriteByte(']')
-		if selectList.Contains(uint64(j)) {
-			rs.AppendBytes(nil, true)
-		} else {
-			rs.AppendBytes(op.enc[j].bytes(), false)
+		if err := rs.AppendBytes(op.enc[j].w.Bytes(), selectList.Contains(uint64(j))); err != nil {
+			return err
 		}
-		op.enc[j].done()
 	}
 	return nil
 }
