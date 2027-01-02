@@ -15,6 +15,7 @@
 package table_function
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/lni/goutils/leaktest"
@@ -23,6 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
 
@@ -222,4 +226,63 @@ func createStringVector(t *testing.T, mp *mpool.MPool, values []string) *vector.
 		require.NoError(t, err)
 	}
 	return vec
+}
+
+func TestMetadataBatchAllocationFailure(t *testing.T) {
+	const budget = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), budget, mpool.NoFixed)
+	require.NoError(t, err)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	tf := &TableFunction{Attrs: []string{"ROWS_CNT", "OBJECT_NAME"}}
+	tf.ctr.retSchema = []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
+	bat := tf.createResultBatch(mp)
+	defer bat.Clean(mp)
+	infos := []*plan.MetadataScanInfo{{RowCnt: 42, ObjectName: "inline"}, {RowCnt: 17, ObjectName: strings.Repeat("x", 80)}}
+
+	// Leave room for both vector headers, but no area for the second name.
+	for _, v := range bat.Vecs {
+		require.NoError(t, v.PreExtend(len(infos), mp))
+	}
+	func() {
+		held, err := mp.Alloc(budget-int(mp.CurrNB()), true)
+		require.NoError(t, err)
+		defer mp.Free(held)
+		require.Error(t, fillMetadataBatch(bat, proc, tf.Attrs, infos))
+		require.Zero(t, bat.RowCount())
+		for _, v := range bat.Vecs {
+			require.Zero(t, v.Length())
+		}
+	}()
+	require.NoError(t, fillMetadataBatch(bat, proc, tf.Attrs, infos))
+	require.Equal(t, len(infos), bat.RowCount())
+	require.Equal(t, []int64{42, 17}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+	for i, info := range infos {
+		require.Equal(t, info.ObjectName, bat.Vecs[1].GetStringAt(i))
+	}
+}
+
+func TestMetadataBatchProjection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	tf := &TableFunction{Attrs: []string{"MIN", "DELETE_TS"}}
+	tf.ctr.retSchema = []types.Type{types.T_varchar.ToType(), types.T_TS.ToType()}
+	bat := tf.createResultBatch(proc.Mp())
+	defer bat.Clean(proc.Mp())
+	require.NoError(t, fillMetadataBatch(bat, proc, tf.Attrs, nil))
+	require.Zero(t, bat.RowCount())
+
+	zm := index.NewZM(types.T_int64, 0)
+	index.UpdateZMAny(zm, int64(7))
+	ts := types.BuildTS(19, 3)
+	infos := []*plan.MetadataScanInfo{{DeleteTs: ts[:]}, {ZoneMap: zm}}
+	require.Error(t, fillMetadataBatch(bat, proc, tf.Attrs, infos))
+	require.Zero(t, bat.Vecs[0].Length())
+	require.Zero(t, bat.Vecs[1].Length())
+	infos[1].DeleteTs = ts[:]
+	require.NoError(t, fillMetadataBatch(bat, proc, tf.Attrs, infos))
+	require.Equal(t, len(infos), bat.RowCount())
+	require.True(t, bat.Vecs[0].IsNull(0))
+	require.False(t, bat.Vecs[0].IsNull(1))
+	require.Equal(t, zm.GetMinBuf(), bat.Vecs[0].GetBytesAt(1))
+	require.Equal(t, []types.TS{ts, ts}, vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[1]))
 }
