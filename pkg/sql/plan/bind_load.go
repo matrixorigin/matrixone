@@ -117,16 +117,7 @@ func (builder *QueryBuilder) bindExternalScan(
 					if tableDef.Cols[tbColIdx].GeneratedCol != nil {
 						return -1, nil, moerr.NewGeneratedColumnValue(ctx.GetContext(), colName, tableDef.Name)
 					}
-					colExpr := &plan.Expr{
-						Typ: tableDef.Cols[tbColIdx].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: externalScanTag,
-								ColPos: int32(colPos),
-								Name:   tableDef.Name + "." + colName,
-							},
-						},
-					}
+					colExpr := plan.NewColExpr(tableDef.Cols[tbColIdx].Typ, externalScanTag, int32(colPos), tableDef.Name+"."+colName)
 					insertColToExpr[colName] = colExpr
 					colToIndex[colName] = int32(colPos)
 					colPos++
@@ -151,15 +142,7 @@ func (builder *QueryBuilder) bindExternalScan(
 			if !col.Hidden && col.GeneratedCol == nil {
 				tbColToDataCol[col.Name] = int32(len(insertColToExpr))
 
-				insertColToExpr[col.Name] = &plan.Expr{
-					Typ: col.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: externalScanTag,
-							ColPos: int32(idx),
-						},
-					},
-				}
+				insertColToExpr[col.Name] = GetColExpr(col.Typ, externalScanTag, int32(idx))
 				idx++
 			}
 		}

@@ -732,14 +732,7 @@ func (builder *QueryBuilder) resolveProjectedVectorSortTiebreak(projectNode *pla
 		if col == nil || builder.getColName(col) != pkName {
 			continue
 		}
-		return &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: projectNode.BindingTags[0],
-				ColPos: int32(idx),
-				Name:   pkName,
-			}},
-		}
+		return plan.NewColExpr(pkType, projectNode.BindingTags[0], int32(idx), pkName)
 	}
 
 	pkExpr := builder.buildPkExprFromNode(projectNode.Children[0], pkType, pkName)
@@ -749,14 +742,7 @@ func (builder *QueryBuilder) resolveProjectedVectorSortTiebreak(projectNode *pla
 
 	colPos := int32(len(projectNode.ProjectList))
 	projectNode.ProjectList = append(projectNode.ProjectList, pkExpr)
-	return &plan.Expr{
-		Typ: pkType,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: projectNode.BindingTags[0],
-			ColPos: colPos,
-			Name:   pkName,
-		}},
-	}
+	return plan.NewColExpr(pkType, projectNode.BindingTags[0], colPos, pkName)
 }
 
 // getDistRangeFromFilters peels filters of the shape `distfn(col, lit) <op> K`
@@ -857,12 +843,7 @@ func (builder *QueryBuilder) peelAndRewriteDistFnFilters(
 	tableFuncTag int32, scoreColType plan.Type,
 ) (remaining, peeled []*plan.Expr) {
 	makeScoreCol := func() *plan.Expr {
-		return &plan.Expr{
-			Typ: scoreColType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: tableFuncTag, ColPos: 1, Name: "score"},
-			},
-		}
+		return plan.NewColExpr(scoreColType, tableFuncTag, 1, "score")
 	}
 
 	currIdx := 0
@@ -955,12 +936,7 @@ func replaceDistFnInExpr(
 			if col != nil && col.ColPos == partPos && col.RelPos == scanBindingTag &&
 				lit != nil && vecLitArg.GetLit() != nil &&
 				lit.GetVecVal() != "" && lit.GetVecVal() == vecLitArg.GetLit().GetVecVal() {
-				return &plan.Expr{
-					Typ: scoreColType,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{RelPos: tableFuncTag, ColPos: 1, Name: "score"},
-					},
-				}
+				return plan.NewColExpr(scoreColType, tableFuncTag, 1, "score")
 			}
 		}
 		for i, arg := range f.Args {

@@ -34,22 +34,9 @@ import (
 func TestForceSingleScanDistinctAgg(t *testing.T) {
 	node := &plan.Node{
 		AggList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							ObjName: "sum",
-						},
-						Args: []*plan.Expr{
-							{
-								Expr: &plan.Expr_Lit{
-									Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}},
-								},
-							},
-						},
-					},
-				},
-			},
+			plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "sum"},
+				plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+			),
 		},
 	}
 	node.AggList[0].Expr.(*plan.Expr_F).F.Func.Obj = -9223372036854775808
@@ -459,11 +446,7 @@ func TestGenerateNodesUsesMultiCNForSmallIvfEntriesInternalScan(t *testing.T) {
 		IndexReaderParam: &plan.IndexReaderParam{
 			OrderBy:      []*plan.OrderBySpec{{Expr: &plan.Expr{}}},
 			OrigFuncName: "l2_distance",
-			Limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}},
-				},
-			},
+			Limit:        plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 		},
 	}
 
@@ -502,11 +485,7 @@ func TestGenerateNodesUsesMultiCNForSmallIvfSearchFunctionScan(t *testing.T) {
 		},
 		IndexReaderParam: &plan.IndexReaderParam{
 			OrigFuncName: "l2_distance",
-			Limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}},
-				},
-			},
+			Limit:        plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 		},
 	}
 
@@ -543,11 +522,7 @@ func TestGenerateNodesPreservesPartitionedIvfEntriesPhysicalOwnership(t *testing
 			Dop:      1,
 		},
 		IndexReaderParam: &plan.IndexReaderParam{
-			Limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}},
-				},
-			},
+			Limit:          plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 			OrigFuncName:   "l2_distance",
 			PartitionCnCnt: 2,
 			PartitionCnIdx: 1,
@@ -591,11 +566,7 @@ func TestCompileTableFunctionDispatchesIvfSearchToAllCNs(t *testing.T) {
 		Stats: &plan.Stats{BlockNum: 1, Dop: 1},
 		IndexReaderParam: &plan.IndexReaderParam{
 			OrigFuncName: "l2_distance",
-			Limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}},
-				},
-			},
+			Limit:        plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 		},
 	}
 
@@ -751,11 +722,7 @@ func TestGenerateNodesKeepsForceOneCNIvfEntriesInternalScanOnCurrentCN(t *testin
 		},
 		IndexReaderParam: &plan.IndexReaderParam{
 			OrderBy: []*plan.OrderBySpec{{Expr: &plan.Expr{}}},
-			Limit: &plan.Expr{
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}},
-				},
-			},
+			Limit:   plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 10}}),
 		},
 	}
 

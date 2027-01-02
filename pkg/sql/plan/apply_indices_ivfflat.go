@@ -234,18 +234,10 @@ func buildIvfSearchColDefs(includeColumns []string, originalTableDef *plan.Table
 
 func buildIvfTableFuncArgs(tblCfgStr string, vecLitArg *plan.Expr, pushdownFilterSQL string, searchRoundLimit uint64, bucketExpandStep uint64) []*plan.Expr {
 	args := []*plan.Expr{
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_varchar),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{
-						Sval: tblCfgStr,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar)},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: tblCfgStr}},
+		),
 		DeepCopyExpr(vecLitArg),
 	}
 
@@ -995,16 +987,7 @@ func buildIvfScanToTableFuncMap(tableFuncTag int32, tableFuncIncludeColumns []st
 	projMap := make(map[[2]int32]*plan.Expr, len(tableFuncIncludeColumns)+1)
 	if scanNode.TableDef.Pkey != nil && len(scanNode.TableDef.Pkey.Names) == 1 {
 		pkPos := scanNode.TableDef.Name2ColIndex[scanNode.TableDef.Pkey.PkeyColName]
-		projMap[[2]int32{scanTag, pkPos}] = &plan.Expr{
-			Typ: scanNode.TableDef.Cols[pkPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tableFuncTag,
-					ColPos: 0,
-					Name:   "pkid",
-				},
-			},
-		}
+		projMap[[2]int32{scanTag, pkPos}] = plan.NewColExpr(scanNode.TableDef.Cols[pkPos].Typ, tableFuncTag, 0, "pkid")
 	}
 
 	for i, colName := range tableFuncIncludeColumns {
@@ -1012,16 +995,12 @@ func buildIvfScanToTableFuncMap(tableFuncTag int32, tableFuncIncludeColumns []st
 		if !ok {
 			continue
 		}
-		projMap[[2]int32{scanTag, colPos}] = &plan.Expr{
-			Typ: scanNode.TableDef.Cols[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tableFuncTag,
-					ColPos: int32(2 + i),
-					Name:   catalog.SystemSI_IVFFLAT_IncludeColPrefix + colName,
-				},
-			},
-		}
+		projMap[[2]int32{scanTag, colPos}] = plan.NewColExpr(
+			scanNode.TableDef.Cols[colPos].Typ,
+			tableFuncTag,
+			int32(2+i),
+			catalog.SystemSI_IVFFLAT_IncludeColPrefix+colName,
+		)
 	}
 	return projMap
 }
@@ -1855,17 +1834,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 				)
 			}
 
-			limitExpr = &Expr{
-				Typ: limit.Typ,
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_U64Val{
-							U64Val: newLimit,
-						},
-					},
-				},
-			}
+			limitExpr = plan.NewLiteralExpr(limit.Typ, &plan.Literal{Isnull: false, Value: &plan.Literal_U64Val{U64Val: newLimit}})
 		}
 	}
 
@@ -2032,15 +2001,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		rfTag := builder.genNewMsgTag()
 
 		// build side: primary key from secondScanNode (consistent with BloomFilter build column)
-		buildExpr := &plan.Expr{
-			Typ: ivfCtx.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: secondProjectTag,
-					ColPos: 0,
-				},
-			},
-		}
+		buildExpr := GetColExpr(ivfCtx.pkType, secondProjectTag, 0)
 		buildSpec := MakeRuntimeFilter(rfTag, false, 0, buildExpr, false)
 		buildSpec.UseMembershipFilter = true
 		buildSpec.MustApply = true
@@ -2048,15 +2009,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
 		// probe side: pkid column from table function
-		probeExpr := &plan.Expr{
-			Typ: ivfCtx.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tableFuncTag,
-					ColPos: 0,
-				},
-			},
-		}
+		probeExpr := GetColExpr(ivfCtx.pkType, tableFuncTag, 0)
 		probeSpec := MakeRuntimeFilter(rfTag, false, 0, probeExpr, false)
 		probeSpec.UseMembershipFilter = true
 		probeSpec.MustApply = true
@@ -2120,15 +2073,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		outerProbeNodeID := builder.findScanNodeByTag(outerScanNodeID, outerPkExpr.GetCol().RelPos)
 
 		// build: placeholder column, HashBuild will generate IN-list based on build side join key's UniqueJoinKeys[0]
-		buildExpr2 := &plan.Expr{
-			Typ: ivfCtx.pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: -1,
-					ColPos: 0,
-				},
-			},
-		}
+		buildExpr2 := GetColExpr(ivfCtx.pkType, -1, 0)
 
 		// Set inLimit to "unlimited" to ensure this runtime filter won't be disabled due to upper limit.
 		// Use int32 max value directly here.
@@ -2546,16 +2491,7 @@ func (builder *QueryBuilder) buildPkExprFromNode(nodeID int32, pkType plan.Type,
 				colIdx = node.TableDef.Name2ColIndex[node.TableDef.Pkey.PkeyColName]
 			}
 		}
-		return &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: node.BindingTags[0],
-					ColPos: colIdx,
-					Name:   pkName,
-				},
-			},
-		}
+		return plan.NewColExpr(pkType, node.BindingTags[0], colIdx, pkName)
 	case plan.Node_PROJECT:
 		for _, expr := range node.ProjectList {
 			if col := expr.GetCol(); col != nil {

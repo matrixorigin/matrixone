@@ -29,38 +29,34 @@ import (
 
 func MakePlan2Decimal64ExprWithType(v types.Decimal64, typ *Type) *plan.Expr {
 	rawA := int64(v)
-	return &plan.Expr{
-		Typ: *typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Isnull: false,
-				Value: &plan.Literal_Decimal64Val{
-					Decimal64Val: &plan.Decimal64{
-						A: rawA,
-					},
+	return plan.NewLiteralExpr(
+		*typ,
+		&Const{
+			Isnull: false,
+			Value: &plan.Literal_Decimal64Val{
+				Decimal64Val: &plan.Decimal64{
+					A: rawA,
 				},
 			},
 		},
-	}
+	)
 }
 
 func MakePlan2Decimal128ExprWithType(v types.Decimal128, typ *Type) *plan.Expr {
 	rawA := v.B0_63
 	rawB := v.B64_127
-	return &plan.Expr{
-		Typ: *typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Isnull: false,
-				Value: &plan.Literal_Decimal128Val{
-					Decimal128Val: &plan.Decimal128{
-						A: int64(rawA),
-						B: int64(rawB),
-					},
+	return plan.NewLiteralExpr(
+		*typ,
+		&Const{
+			Isnull: false,
+			Value: &plan.Literal_Decimal128Val{
+				Decimal128Val: &plan.Decimal128{
+					A: int64(rawA),
+					B: int64(rawB),
 				},
 			},
 		},
-	}
+	)
 }
 
 func makePlan2DecimalExprWithType(ctx context.Context, v string, isBin ...bool) (*plan.Expr, error) {
@@ -114,56 +110,23 @@ func makePlan2DateConstNullExpr(t types.T) *plan.Expr {
 }
 
 func makePlan2DateConstNullExprWithScale(t types.T, scale int32) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(t),
-			Scale:       scale,
-			NotNullable: false,
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(t), Scale: scale, NotNullable: false}, &Const{Isnull: true})
 }
 
 func makePlan2Decimal128ConstNullExpr() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal128),
-			Width:       38,
-			Scale:       0,
-			NotNullable: false,
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 0, NotNullable: false},
+		&Const{Isnull: true},
+	)
 }
 
 func makeTypedNull(typ plan.Type) *plan.Expr {
 	typ.NotNullable = false
-	return &plan.Expr{
-		Typ:  typ,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
-	}
+	return plan.NewLiteralExpr(typ, &plan.Literal{Isnull: true})
 }
 
 func makePlan2NullConstExprWithType() *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Isnull: true,
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_any),
-			NotNullable: false,
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any), NotNullable: false}, &Const{Isnull: true})
 }
 
 func makePlan2BoolConstExpr(v bool) *plan.Expr_Lit {
@@ -766,15 +729,7 @@ func makePlan2CastExprWithName(ctx context.Context, expr *Expr, targetType Type,
 			T: &plan.TargetType{},
 		},
 	}
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{Obj: fGet.GetEncodedOverloadID(), ObjName: funcName},
-				Args: []*Expr{expr, t},
-			},
-		},
-		Typ: targetType,
-	}, nil
+	return plan.NewFuncExpr(targetType, &ObjectRef{Obj: fGet.GetEncodedOverloadID(), ObjName: funcName}, expr, t), nil
 }
 
 func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {

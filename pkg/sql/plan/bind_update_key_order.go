@@ -151,14 +151,7 @@ func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, top *pla
 	}, bindCtx)
 	top.Children[0] = windowID
 	orderPos := int32(len(top.ProjectList))
-	top.ProjectList = append(top.ProjectList, &plan.Expr{
-		Typ: rowNumber.Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: windowTag,
-			ColPos: 0,
-			Name:   "__mo_update_key_order",
-		}},
-	})
+	top.ProjectList = append(top.ProjectList, plan.NewColExpr(rowNumber.Typ, windowTag, 0, "__mo_update_key_order"))
 	return orderPos, nil
 }
 

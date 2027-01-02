@@ -436,9 +436,7 @@ func (builder *QueryBuilder) leadingCompositeRangeBlockFilter(filter *plan.Expr,
 		return isRuntimeConstExpr(bound) && bound.Typ.Id == col.Typ.Id &&
 			(!types.T(col.Typ.Id).IsDecimal() || bound.Typ.Scale == col.Typ.Scale)
 	}
-	key := &plan.Expr{Typ: tableDef.Cols[compoundPos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-		RelPos: tag, ColPos: compoundPos, Name: tableDef.Cols[compoundPos].Name,
-	}}}
+	key := plan.NewColExpr(tableDef.Cols[compoundPos].Typ, tag, compoundPos, tableDef.Cols[compoundPos].Name)
 	serial := func(bound *plan.Expr) *plan.Expr {
 		ret, ok := builder.bindCompositeKeySerial([]*plan.Expr{bound})
 		if !ok {
@@ -700,10 +698,7 @@ func inRHSValues(expr *plan.Expr, expectedType plan.Type) (values []*plan.Expr, 
 		}
 		literalTyp := typ
 		literalTyp.NotNullable = !lit.Isnull
-		values[i] = &plan.Expr{
-			Typ:  literalTyp,
-			Expr: &plan.Expr_Lit{Lit: lit},
-		}
+		values[i] = plan.NewLiteralExpr(literalTyp, lit)
 	}
 	return values, true
 }
@@ -2651,15 +2646,7 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 	}
 
 	var compositePKFilter *plan.Expr
-	pkExpr := &plan.Expr{
-		Typ: tableDef.Cols[sortkeyIdx].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: tableTag,
-				ColPos: sortkeyIdx,
-			},
-		},
-	}
+	pkExpr := GetColExpr(tableDef.Cols[sortkeyIdx].Typ, tableTag, sortkeyIdx)
 
 	compositePKFilterSel := 1.0
 	for i := range filterIdx {

@@ -29,28 +29,16 @@ import (
 // schemas, or databases) must hash and compare as distinct; otherwise
 // applyDistributivity can factor them as a common subexpression.
 func TestExprStructuralHashDistinguishesObjectRef(t *testing.T) {
-	colExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	colExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 	litExpr := MakePlan2Int64ConstExprWithType(1)
 
 	mkFn := func(schema string, obj int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{
-						ObjName:    "foo",
-						SchemaName: schema,
-						Obj:        obj,
-					},
-					Args: []*planpb.Expr{DeepCopyExpr(colExpr), DeepCopyExpr(litExpr)},
-				},
-			},
-		}
+		return planpb.NewFuncExpr(
+			planpb.Type{Id: int32(types.T_bool)},
+			&planpb.ObjectRef{ObjName: "foo", SchemaName: schema, Obj: obj},
+			DeepCopyExpr(colExpr),
+			DeepCopyExpr(litExpr),
+		)
 	}
 
 	a := mkFn("db_a", 100)
@@ -68,46 +56,35 @@ func TestExprStructuralHashDistinguishesObjectRef(t *testing.T) {
 }
 
 func int64Lit(v int64) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_int64)},
+		&planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}},
+	)
 }
 
 func uint64Lit(v uint64) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_uint64)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_uint64)},
+		&planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: v}},
+	)
 }
 
 func strLit(v string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 64},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_varchar), Width: 64},
+		&planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}},
+	)
 }
 
 func boolLit(v bool) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Bval{Bval: v}},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_bool)},
+		&planpb.Literal{Value: &planpb.Literal_Bval{Bval: v}},
+	)
 }
 
 func nullLit() *planpb.Expr {
-	return &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_int64)}, &planpb.Literal{Isnull: true})
 }
 
 // TestExprStructuralHashLiteralVariants walks every literal variant the hash
@@ -154,12 +131,10 @@ func TestExprStructuralHashLiteralVariants(t *testing.T) {
 }
 
 func binStrLit(v string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 64},
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}, IsBin: true},
-		},
-	}
+	return planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_varchar), Width: 64},
+		&planpb.Literal{Value: &planpb.Literal_Sval{Sval: v}, IsBin: true},
+	)
 }
 
 func TestExprStructuralHashDistinguishesIsBin(t *testing.T) {
@@ -187,22 +162,12 @@ func TestExprStructuralEqualNullAndTypeMismatch(t *testing.T) {
 	require.False(t, exprStructuralEqual(n1, int64Lit(0)),
 		"null literal must not equal a non-null literal of the same type")
 
-	col := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	col := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 	require.False(t, exprStructuralEqual(col, int64Lit(0)),
 		"column and literal must not compare equal")
 
 	// Same Col shape but different RelPos/ColPos must differ.
-	col2 := &planpb.Expr{
-		Typ: col.Typ,
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 1, ColPos: 0, Name: "a"},
-		},
-	}
+	col2 := planpb.NewColExpr(col.Typ, 1, 0, "a")
 	require.False(t, exprStructuralEqual(col, col2))
 	require.NotEqual(t, exprStructuralHash(col), exprStructuralHash(col2))
 
@@ -227,12 +192,7 @@ func TestExprStructuralEqualNullAndTypeMismatch(t *testing.T) {
 // TestExprStructuralFunctionAndList covers Expr_F arg recursion (differences
 // only in deep child nodes must propagate) and Expr_List ordering.
 func TestExprStructuralFunctionAndList(t *testing.T) {
-	col := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	col := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 	mkIn := func(values ...int64) *planpb.Expr {
 		vs := make([]*planpb.Expr, 0, len(values))
 		for _, v := range values {
@@ -242,15 +202,10 @@ func TestExprStructuralFunctionAndList(t *testing.T) {
 			Typ:  col.Typ,
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: vs}},
 		}
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "in"},
-					Args: []*planpb.Expr{DeepCopyExpr(col), list},
-				},
-			},
-		}
+		return planpb.NewFuncExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "in"},
+			DeepCopyExpr(col),
+			list,
+		)
 	}
 	a := mkIn(1, 2, 3)
 	b := mkIn(1, 2, 4)
@@ -345,10 +300,7 @@ func TestExprStructuralLiteralAllVariants(t *testing.T) {
 			default:
 				panic("unexpected literal variant in test helper")
 			}
-			return &planpb.Expr{
-				Typ:  planpb.Type{Id: typID},
-				Expr: &planpb.Expr_Lit{Lit: lit},
-			}
+			return planpb.NewLiteralExpr(planpb.Type{Id: typID}, lit)
 		}
 		return mkOne(va), mkOne(vb)
 	}
@@ -434,38 +386,21 @@ func TestObjectRefEqualNil(t *testing.T) {
 func TestApplyDistributivityIsBinNotFactored(t *testing.T) {
 	ctx := context.Background()
 
-	col := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_int64)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "a"},
-		},
-	}
+	col := planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0, "a")
 
 	mkEq := func(isBin bool) *planpb.Expr {
-		lit := &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_varchar), Width: 1},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: isBin},
-			},
-		}
+		lit := planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_varchar), Width: 1},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}, IsBin: isBin},
+		)
 		eq, _ := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{
 			DeepCopyExpr(col), lit,
 		})
 		return eq
 	}
 
-	p := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 1, ColPos: 0, Name: "p"},
-		},
-	}
-	q := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{RelPos: 1, ColPos: 1, Name: "q"},
-		},
-	}
+	p := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 0, "p")
+	q := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 1, "q")
 
 	// (eq_binary AND p) OR (eq_text AND q)
 	left, _ := BindFuncExprImplByPlanExpr(ctx, "and", []*planpb.Expr{mkEq(true), p})

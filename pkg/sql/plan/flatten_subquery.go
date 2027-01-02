@@ -29,33 +29,15 @@ import (
 )
 
 var (
-	constTrue = &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{
-					Bval: true,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: true,
-		},
-	}
+	constTrue = plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: true},
+		&plan.Literal{Value: &plan.Literal_Bval{Bval: true}},
+	)
 
-	constFalse = &plan.Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{
-					Bval: false,
-				},
-			},
-		},
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: true,
-		},
-	}
+	constFalse = plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: true},
+		&plan.Literal{Value: &plan.Literal_Bval{Bval: false}},
+	)
 )
 
 type flattenedScalarSubquery struct {
@@ -1259,15 +1241,7 @@ func (builder *QueryBuilder) flattenSubquery(
 		if finalizeProjection {
 			retExpr = postJoinProjection
 		} else if retExpr == nil {
-			retExpr = &plan.Expr{
-				Typ: subCtx.results[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: subCtx.topTag(),
-						ColPos: 0,
-					},
-				},
-			}
+			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 		}
 		if scalarOuterResult != nil {
 			retExpr, err = builder.guardScalarValue(retExpr, scalarOuterResult)
@@ -1904,18 +1878,7 @@ func (builder *QueryBuilder) insertMarkJoinWithNullablePredicates(
 		SpillMem:    builder.joinSpillMem,
 	}, ctx)
 
-	markExpr = &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: notNull,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: markTag,
-				ColPos: 0,
-			},
-		},
-	}
+	markExpr = GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: notNull}, markTag, 0)
 
 	if negate {
 		markExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{markExpr})
@@ -2570,13 +2533,7 @@ func (builder *QueryBuilder) pushdownScalarAggregateKeys(subID int32, preds []*p
 	joinPreds := make([]*plan.Expr, len(pairs))
 	for i, pair := range pairs {
 		innerKey := DeepCopyExpr(aggNode.GroupBy[pair.groupPos])
-		domainKey := &plan.Expr{
-			Typ: *outerBinding.types[pair.outerPos],
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: domainTag,
-				ColPos: pair.outerPos,
-			}},
-		}
+		domainKey := GetColExpr(*outerBinding.types[pair.outerPos], domainTag, pair.outerPos)
 		cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{innerKey, domainKey})
 		if err != nil {
 			return
@@ -2950,10 +2907,7 @@ func (builder *QueryBuilder) findRowIDColRef(nodeID int32) *plan.Expr {
 			col := node.TableDef.Cols[idx]
 			typ := col.Typ
 			typ.NotNullable = true
-			return &plan.Expr{
-				Typ:  typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: node.BindingTags[0], ColPos: idx}},
-			}
+			return GetColExpr(typ, node.BindingTags[0], idx)
 		}
 		if len(node.Children) != 1 {
 			return nil
@@ -3445,15 +3399,7 @@ func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node,
 			builder.nameByColRef[newMapId] = builder.nameByColRef[oldMapId]
 		}
 
-		return &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: colPos,
-				},
-			},
-		}
+		return GetColExpr(expr.Typ, tag, colPos)
 	}
 
 	children := scalarExprChildren(expr)
@@ -3496,15 +3442,7 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 			builder.nameByColRef[newMapId] = builder.nameByColRef[oldMapId]
 		}
 
-		return &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: colPos,
-				},
-			},
-		}
+		return GetColExpr(expr.Typ, tag, colPos)
 	}
 
 	id, _ := function.DecodeOverloadID(expr.GetF().GetFunc().GetObj())

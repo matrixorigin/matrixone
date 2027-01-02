@@ -2038,12 +2038,7 @@ func newShuffleGroupInputScope(t *testing.T, mcpu int) *Scope {
 }
 
 func newShuffleGroupTestNodes(dop int32) (*plan.Node, []*plan.Node) {
-	col := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0},
-		},
-	}
+	col := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	child := &plan.Node{
 		NodeId:   3,
 		NodeType: plan.Node_SORT,
@@ -2186,20 +2181,8 @@ func newShuffleJoinTestScope(t *testing.T, node engine.Node, mcpu int) *Scope {
 }
 
 func newShuffleJoinTestNode(dop int32) *plan.Node {
-	leftCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}
-	rightCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 0,
-		}},
-	}
+	leftCol := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
+	rightCol := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0, "")
 	eq, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{leftCol, rightCol})
 	if err != nil {
 		panic(err)
@@ -2558,10 +2541,11 @@ func TestGroupConcatRemoteShuffleFinalizer(t *testing.T) {
 	}
 	c.proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(4), nil })
 	agg, nodes := newShuffleGroupTestNodes(1)
-	agg.AggList = []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat, Obj: aggexec.AggIdOfGroupConcat},
-		Args: []*plan.Expr{plan2.GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0)},
-	}}}}
+	agg.AggList = []*plan.Expr{plan.NewFuncExpr(
+		plan.Type{},
+		&plan.ObjectRef{ObjName: plan2.NameGroupConcat, Obj: aggexec.AggIdOfGroupConcat},
+		plan2.GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0),
+	)}
 	input := newShuffleGroupInputScope(t, 1)
 	input.NodeInfo = c.cnList[0]
 	require.True(t, hasGroupConcat([]*plan.Node{agg}))

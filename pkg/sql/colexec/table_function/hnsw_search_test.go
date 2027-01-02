@@ -261,19 +261,10 @@ func makeConstInputExprsHnswSearch() []*plan.Expr {
 
 	tblcfg := `{"db":"db", "src":"src", "metadata":"__metadata", "index":"__index"}`
 	ret := []*plan.Expr{
-		{
-			Typ: plan.Type{
-				Id:    int32(types.T_varchar),
-				Width: 512,
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_Sval{
-						Sval: tblcfg,
-					},
-				},
-			},
-		},
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_varchar), Width: 512},
+			&plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}},
+		),
 
 		plan2.MakePlan2Vecf32ConstExprWithType("[0,1,2]", 3),
 	}
@@ -305,19 +296,10 @@ func makeBatchHnswSearchFail(proc *process.Process) []failBatch {
 	{
 		tblcfg := ``
 		ret := []*plan.Expr{
-			{
-				Typ: plan.Type{
-					Id:    int32(types.T_varchar),
-					Width: 512,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_Sval{
-							Sval: tblcfg,
-						},
-					},
-				},
-			},
+			plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_varchar), Width: 512},
+				&plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}},
+			),
 
 			plan2.MakePlan2Vecf32ConstExprWithType("[0,1,2]", 3),
 		}
@@ -340,19 +322,7 @@ func makeBatchHnswSearchFail(proc *process.Process) []failBatch {
 	{
 		//tblcfg := `{"db":"db", "src":"src", "metadata":"__metadata", "index":"__index"}`
 		ret := []*plan.Expr{
-			{
-
-				Typ: plan.Type{
-					Id: int32(types.T_int64),
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_I64Val{
-							I64Val: 1,
-						},
-					},
-				},
-			},
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 
 			plan2.MakePlan2Vecf32ConstExprWithType("[0,1,2]", 3),
 		}
@@ -375,32 +345,11 @@ func makeBatchHnswSearchFail(proc *process.Process) []failBatch {
 	{
 		tblcfg := `{"db":"db", "src":"src", "metadata":"__metadata", "index":"__index"}`
 		ret := []*plan.Expr{
-			{
-				Typ: plan.Type{
-					Id:    int32(types.T_varchar),
-					Width: 512,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_Sval{
-							Sval: tblcfg,
-						},
-					},
-				},
-			},
-			{
-
-				Typ: plan.Type{
-					Id: int32(types.T_int64),
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_I64Val{
-							I64Val: 1,
-						},
-					},
-				},
-			},
+			plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_varchar), Width: 512},
+				&plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}},
+			),
+			plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
 		}
 
 		bat := batch.NewWithSize(2)
@@ -421,19 +370,10 @@ func makeBatchHnswSearchFail(proc *process.Process) []failBatch {
 
 		tblcfg := `{"db":"db", "src":"src", "metadata":"__metadata", "index":"__index"}`
 		ret := []*plan.Expr{
-			{
-
-				Typ: plan.Type{
-					Id: int32(types.T_int64),
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_Sval{
-							Sval: tblcfg,
-						},
-					},
-				},
-			},
+			plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_int64)},
+				&plan.Literal{Value: &plan.Literal_Sval{Sval: tblcfg}},
+			),
 
 			plan2.MakePlan2Vecf32ConstExprWithType("[0,1]", 3),
 		}
