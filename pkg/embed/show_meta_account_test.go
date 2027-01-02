@@ -34,8 +34,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
-func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testing.T, string) *sql.Conn, port int64, internal executor.SQLExecutor) {
-	login := func(t *testing.T, name, password, denial string) {
+func testShowMetaAccount(t *testing.T, connect func(*testing.T, context.Context, string) *sql.Conn, port int64, internal executor.SQLExecutor) {
+	login := func(t *testing.T, ctx context.Context, name, password, denial string) {
 		t.Helper()
 		cfg := mysql.NewConfig()
 		cfg.User, cfg.Passwd = name, password
@@ -54,7 +54,7 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 			assert.Contains(t, e.Message, denial)
 		}
 	}
-	check := func(t *testing.T, conn *sql.Conn, name, host, status string) {
+	check := func(t *testing.T, ctx context.Context, conn *sql.Conn, name, host, status string) {
 		t.Helper()
 		var storedHost, storedStatus string
 		require.NoError(t, conn.QueryRowContext(ctx,
@@ -64,9 +64,9 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 	}
 	// Verify the client-visible spelling, parsed identity and persisted bytes
 	// independently. Keep the fresh credential out of assertion messages.
-	replay := func(t *testing.T, conn *sql.Conn, name, host, status, target, mode string) string {
+	replay := func(t *testing.T, ctx context.Context, conn *sql.Conn, name, host, status, target, mode string) string {
 		t.Helper()
-		check(t, conn, name, host, status)
+		check(t, ctx, conn, name, host, status)
 		rows, err := conn.QueryContext(ctx, "show create user "+target)
 		require.NoError(t, err)
 		defer rows.Close()
@@ -95,55 +95,55 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		if err != nil {
 			t.Fatalf("SHOW CREATE USER replay failed (letter percentage rejected: %t)", strings.Contains(err.Error(), "changed characters"))
 		}
-		check(t, conn, name, host, status)
+		check(t, ctx, conn, name, host, status)
 		return user.AuthOption.Str.(*tree.NumVal).String()
 	}
 
-	t.Run("temporary_lock_replay", func(t *testing.T) {
-		admin := connect(t, "dump:111")
+	runShowMetaCase(t, "temporary_lock_replay", func(t *testing.T, ctx context.Context) {
+		admin := connect(t, ctx, "dump:111")
 		// The default zero delay expires a temporary lock immediately.
 		// Permanent locks require an explicit administrative unlock.
 		mustExecAll(t, ctx, admin, "create user meta_tmp identified by 'before' lock")
-		tmp := replay(t, admin, "meta_tmp", "localhost", "lock", "meta_tmp", "")
-		login(t, "sys#meta_tmp#public", tmp, "")
+		tmp := replay(t, ctx, admin, "meta_tmp", "localhost", "lock", "meta_tmp", "")
+		login(t, ctx, "sys#meta_tmp#public", tmp, "")
 	})
-	t.Run("permanent_lock_replay", func(t *testing.T) {
-		admin := connect(t, "dump:111")
+	runShowMetaCase(t, "permanent_lock_replay", func(t *testing.T, ctx context.Context) {
+		admin := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, admin, "create user meta_perm identified by 'before'", "alter user meta_perm lock")
-		perm := replay(t, admin, "meta_perm", "localhost", "forbid", "meta_perm", "")
-		login(t, "sys#meta_perm#public", perm, "user is locked")
+		perm := replay(t, ctx, admin, "meta_perm", "localhost", "forbid", "meta_perm", "")
+		login(t, ctx, "sys#meta_perm#public", perm, "user is locked")
 		mustExecAll(t, ctx, admin, "alter user meta_perm unlock")
-		login(t, "sys#meta_perm#public", perm, "")
+		login(t, ctx, "sys#meta_perm#public", perm, "")
 	})
 
-	t.Run("rotate_and_unlock", func(t *testing.T) {
-		admin := connect(t, "dump:111")
+	runShowMetaCase(t, "rotate_and_unlock", func(t *testing.T, ctx context.Context) {
+		admin := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, admin, "create user meta_rotate identified by 'first'", "alter user meta_rotate lock")
 		const name = "sys#meta_rotate#public"
-		login(t, name, "first", "user is locked")
+		login(t, ctx, name, "first", "user is locked")
 		t.Run("wrong_host", func(t *testing.T) {
 			mustExecAll(t, ctx, admin, "create user meta_wrong identified by 'before'", "alter user meta_wrong lock")
 			_, err := admin.ExecContext(ctx, "alter user meta_wrong@other identified by 'after' account unlock")
 			assert.Error(t, err)
-			check(t, admin, "meta_wrong", "localhost", "forbid")
+			check(t, ctx, admin, "meta_wrong", "localhost", "forbid")
 		})
 		mustExecAll(t, ctx, admin, "alter user meta_rotate@LOCALHOST identified by 'second' account unlock")
-		check(t, admin, "meta_rotate", "localhost", "unlock")
-		login(t, name, "first", "check password failed")
-		login(t, name, "second", "")
+		check(t, ctx, admin, "meta_rotate", "localhost", "unlock")
+		login(t, ctx, name, "first", "check password failed")
+		login(t, ctx, name, "second", "")
 		mustExecAll(t, ctx, admin, "alter user meta_rotate lock", "alter user meta_rotate identified by 'third' unlock")
-		login(t, name, "second", "check password failed")
-		login(t, name, "third", "")
+		login(t, ctx, name, "second", "check password failed")
+		login(t, ctx, name, "third", "")
 	})
 
-	t.Run("alter_auth_options", func(t *testing.T) {
-		admin := connect(t, "dump:111")
+	runShowMetaCase(t, "alter_auth_options", func(t *testing.T, ctx context.Context) {
+		admin := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, admin,
 			"create user meta_auth_opt identified by 'before'",
 			"alter user meta_auth_opt lock",
 		)
-		check(t, admin, "meta_auth_opt", "localhost", "forbid")
-		login(t, "sys#meta_auth_opt#public", "before", "user is locked")
+		check(t, ctx, admin, "meta_auth_opt", "localhost", "forbid")
+		login(t, ctx, "sys#meta_auth_opt#public", "before", "user is locked")
 		for _, tc := range []struct {
 			name, sql, wantErr string
 		}{
@@ -157,12 +157,12 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := admin.ExecContext(ctx, tc.sql)
 				require.ErrorContains(t, err, tc.wantErr)
-				check(t, admin, "meta_auth_opt", "localhost", "forbid")
+				check(t, ctx, admin, "meta_auth_opt", "localhost", "forbid")
 			})
 		}
 		mustExecAll(t, ctx, admin, "alter user meta_auth_opt unlock")
-		check(t, admin, "meta_auth_opt", "localhost", "unlock")
-		login(t, "sys#meta_auth_opt#public", "before", "")
+		check(t, ctx, admin, "meta_auth_opt", "localhost", "unlock")
+		login(t, ctx, "sys#meta_auth_opt#public", "before", "")
 	})
 
 	for _, tc := range []struct {
@@ -174,17 +174,17 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		{"default", "'%'", "''", "localhost"},
 		{"quoted", "'a''b`c'", "'a''b`c'", "a'b`c"},
 	} {
-		t.Run("host_"+tc.name, func(t *testing.T) {
-			admin := connect(t, "dump:111")
+		runShowMetaCase(t, "host_"+tc.name, func(t *testing.T, ctx context.Context) {
+			admin := connect(t, ctx, "dump:111")
 			name := "meta_host_" + tc.name
 			mustExecAll(t, ctx, admin, "create user "+name+"@"+tc.literal+" identified by 'original'")
-			replay(t, admin, name, tc.stored, "unlock", name+"@"+tc.lookup, "")
+			replay(t, ctx, admin, name, tc.stored, "unlock", name+"@"+tc.lookup, "")
 		})
 	}
 
 	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
-		t.Run("host_backslash"+strings.ToLower(mode), func(t *testing.T) {
-			admin := connect(t, "dump:111")
+		runShowMetaCase(t, "host_backslash"+strings.ToLower(mode), func(t *testing.T, ctx context.Context) {
+			admin := connect(t, ctx, "dump:111")
 			name := "meta_slash"
 			if mode != "" {
 				name += "_raw"
@@ -197,19 +197,19 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 			require.NoError(t, admin.QueryRowContext(ctx, "select user_host from mo_catalog.mo_user where user_name = ?", name).Scan(&host))
 			assert.Equal(t, `lab\\node`, host)
 			mustExecAll(t, ctx, admin, "set sql_mode = '"+mode+"'")
-			replay(t, admin, name, host, "unlock", name+"@"+sqlquote.StringWithMode(host, mode != ""), mode)
+			replay(t, ctx, admin, name, host, "unlock", name+"@"+sqlquote.StringWithMode(host, mode != ""), mode)
 		})
 	}
-	t.Run("username_backslash", func(t *testing.T) {
-		admin := connect(t, "dump:111")
+	runShowMetaCase(t, "username_backslash", func(t *testing.T, ctx context.Context) {
+		admin := connect(t, ctx, "dump:111")
 		const name = `meta\name`
 		mustExecAll(t, ctx, admin, "set sql_mode = ''", `create user 'meta\\name' identified by 'before'`)
-		pwd := replay(t, admin, name, "localhost", "unlock", `'meta\\name'`, "")
-		login(t, "sys#"+name+"#public", pwd, "")
+		pwd := replay(t, ctx, admin, name, "localhost", "unlock", `'meta\\name'`, "")
+		login(t, ctx, "sys#"+name+"#public", pwd, "")
 	})
 
-	t.Run("tenant_admin_identity", func(t *testing.T) {
-		sys := connect(t, "dump:111")
+	runShowMetaCase(t, "tenant_admin_identity", func(t *testing.T, ctx context.Context) {
+		sys := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, sys, `create account meta_spelling admin_name 'ad\\name' identified by '111'`)
 		t.Cleanup(func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -220,14 +220,14 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		require.NoError(t, sys.QueryRowContext(ctx,
 			"select admin_name from mo_catalog.mo_account where account_name='meta_spelling'").Scan(&admin))
 		assert.Equal(t, `ad\name`, admin)
-		conn := connect(t, `meta_spelling#ad\name#accountadmin:111`)
+		conn := connect(t, ctx, `meta_spelling#ad\name#accountadmin:111`)
 		var ddl string
 		require.NoError(t, conn.QueryRowContext(ctx, "show create user current_user()").Scan(&ddl))
 		assert.True(t, strings.Contains(ddl, `'ad\\name'`))
 
 		mustExecAll(t, ctx, sys, `alter account meta_spelling admin_name 'ad\\name' identified by '222'`)
-		login(t, `meta_spelling#ad\name#accountadmin`, "111", "check password failed")
-		conn2 := connect(t, `meta_spelling#ad\name#accountadmin:222`)
+		login(t, ctx, `meta_spelling#ad\name#accountadmin`, "111", "check password failed")
+		conn2 := connect(t, ctx, `meta_spelling#ad\name#accountadmin:222`)
 		var ddl2 string
 		require.NoError(t, conn2.QueryRowContext(ctx, "show create user current_user()").Scan(&ddl2))
 		assert.True(t, strings.Contains(ddl2, `'ad\\name'`))
@@ -235,8 +235,8 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		require.Error(t, err)
 	})
 
-	t.Run("literal_grantee", func(t *testing.T) {
-		admin := connect(t, "dump:111")
+	runShowMetaCase(t, "literal_grantee", func(t *testing.T, ctx context.Context) {
+		admin := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, admin, "create role meta_alex", "create role meta_granted",
 			`create user 'meta_a\\lex' identified by 'pwd'`, `grant meta_granted to 'meta_a\\lex'`)
 		checkGrants := func(want int) {
@@ -256,28 +256,28 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		checkGrants(0)
 	})
 
-	t.Run("password_policy", func(t *testing.T) {
+	runShowMetaCase(t, "password_policy", func(t *testing.T, ctx context.Context) {
 		// validate_password variables are global within the account.
-		sys := connect(t, "dump:111")
+		sys := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, sys, "create account meta_policy admin_name 'admin' identified by '111'")
 		t.Cleanup(func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			mustExecAll(t, cleanup, sys, "drop account meta_policy")
 		})
-		admin := connect(t, "meta_policy#admin#accountadmin:111")
+		admin := connect(t, ctx, "meta_policy#admin#accountadmin:111")
 		mustExecAll(t, ctx, admin, "set global validate_password='ON'",
 			"set global validate_password.policy=0",
 			"set global validate_password.changed_characters_percentage=100",
 			"create user meta_alpha identified by 'alphabeta'",
 			"create user meta_guard identified by 'wordonly'", "alter user meta_guard lock")
-		pwd := replay(t, admin, "meta_alpha", "localhost", "unlock", "meta_alpha", "")
-		login(t, "meta_policy#meta_alpha#public", pwd, "")
+		pwd := replay(t, ctx, admin, "meta_alpha", "localhost", "unlock", "meta_alpha", "")
+		login(t, ctx, "meta_policy#meta_alpha#public", pwd, "")
 		_, err := admin.ExecContext(ctx, "alter user meta_guard identified by 'badvalue1' account unlock")
 		require.ErrorContains(t, err, "changed characters")
-		check(t, admin, "meta_guard", "localhost", "forbid")
+		check(t, ctx, admin, "meta_guard", "localhost", "forbid")
 		mustExecAll(t, ctx, admin, "alter user meta_guard unlock")
-		login(t, "meta_policy#meta_guard#public", "wordonly", "")
+		login(t, ctx, "meta_policy#meta_guard#public", "wordonly", "")
 
 		mustExecAll(t, ctx, admin, "set global validate_password.policy=1")
 		_, err = admin.ExecContext(ctx, "show create user meta_guard")
@@ -285,19 +285,19 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		mustExecAll(t, ctx, admin, "set global validate_password.changed_characters_percentage=90",
 			"set global validate_password.length=48", "set global validate_password.mixed_case_count=4",
 			"set global validate_password.number_count=4", "set global validate_password.special_char_count=2")
-		pwd = replay(t, admin, "meta_guard", "localhost", "unlock", "meta_guard", "")
-		login(t, "meta_policy#meta_guard#public", pwd, "")
+		pwd = replay(t, ctx, admin, "meta_guard", "localhost", "unlock", "meta_guard", "")
+		login(t, ctx, "meta_policy#meta_guard#public", pwd, "")
 	})
 
-	t.Run("literal_role_catalog", func(t *testing.T) {
-		sys := connect(t, "dump:111")
+	runShowMetaCase(t, "literal_role_catalog", func(t *testing.T, ctx context.Context) {
+		sys := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, sys, "create account meta_role_iso admin_name 'admin' identified by '111'")
 		t.Cleanup(func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			mustExecAll(t, cleanup, sys, "drop account meta_role_iso")
 		})
-		admin := connect(t, "meta_role_iso#admin#accountadmin:111")
+		admin := connect(t, ctx, "meta_role_iso#admin#accountadmin:111")
 		mustExecAll(t, ctx, admin,
 			"set sql_mode = ''",
 			"create user qa_alex identified by 'fixture'",
@@ -367,20 +367,20 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		assert.Zero(t, privCount)
 
 		mustExecAll(t, ctx, admin, `grant 'qa_a\\lex' to qa_alex`)
-		alexConn := connect(t, "meta_role_iso#qa_alex#public:fixture")
+		alexConn := connect(t, ctx, "meta_role_iso#qa_alex#public:fixture")
 		mustExecAll(t, ctx, alexConn, `set role 'qa_a\\lex'`)
-		login(t, `meta_role_iso#qa_alex#qa_a\lex`, "fixture", "")
+		login(t, ctx, `meta_role_iso#qa_alex#qa_a\lex`, "fixture", "")
 
 		mustExecAll(t, ctx, admin, "create user qa_def identified by 'fixture' default role `qa_a\\lex`")
 		var defDDL string
 		require.NoError(t, admin.QueryRowContext(ctx, "show create user qa_def").Scan(&defDDL))
 		assert.Contains(t, defDDL, "DEFAULT ROLE `qa_a\\lex`")
-		defPwd := replay(t, admin, "qa_def", "localhost", "unlock", "qa_def", "")
+		defPwd := replay(t, ctx, admin, "qa_def", "localhost", "unlock", "qa_def", "")
 		var storedDefaultRole int64
 		require.NoError(t, admin.QueryRowContext(ctx,
 			"select default_role from mo_catalog.mo_user where user_name = 'qa_def'").Scan(&storedDefaultRole))
 		assert.Equal(t, roleID, storedDefaultRole)
-		login(t, `meta_role_iso#qa_def#qa_a\lex`, defPwd, "")
+		login(t, ctx, `meta_role_iso#qa_def#qa_a\lex`, defPwd, "")
 
 		mustExecAll(t, ctx, admin, `alter role 'qa_a\\lex' rename to qa_role_tmp`)
 		var renamedName string
@@ -413,8 +413,8 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		}
 	})
 
-	t.Run("tenant_admin_quotes", func(t *testing.T) {
-		sys := connect(t, "dump:111")
+	runShowMetaCase(t, "tenant_admin_quotes", func(t *testing.T, ctx context.Context) {
+		sys := connect(t, ctx, "dump:111")
 		t.Run("single_quote", func(t *testing.T) {
 			mustExecAll(t, ctx, sys, "create account meta_quote admin_name 'o''brien' identified by '111'")
 			t.Cleanup(func() {
@@ -457,8 +457,8 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 		})
 	})
 
-	t.Run("suspended_reopened_account_admin", func(t *testing.T) {
-		sys := connect(t, "dump:111")
+	runShowMetaCase(t, "suspended_reopened_account_admin", func(t *testing.T, ctx context.Context) {
+		sys := connect(t, ctx, "dump:111")
 		mustExecAll(t, ctx, sys,
 			"create account meta_susp admin_name 'admin' identified by '111' suspend",
 			"alter account meta_susp open",
@@ -468,8 +468,8 @@ func testShowMetaAccount(t *testing.T, ctx context.Context, connect func(*testin
 			defer cancel()
 			mustExecAll(t, cleanup, sys, "drop account meta_susp")
 		})
-		conn := connect(t, "meta_susp#admin#accountadmin:111")
-		check(t, conn, "admin", "localhost", "suspend")
+		conn := connect(t, ctx, "meta_susp#admin#accountadmin:111")
+		check(t, ctx, conn, "admin", "localhost", "suspend")
 		rows, err := conn.QueryContext(ctx, "show create user current_user()")
 		require.NoError(t, err)
 		defer rows.Close()
