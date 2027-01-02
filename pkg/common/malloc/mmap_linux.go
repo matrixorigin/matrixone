@@ -15,6 +15,7 @@
 package malloc
 
 import (
+	"os"
 	"sync"
 	"unsafe"
 
@@ -42,20 +43,58 @@ func (s *mmapMappingShard) register(addr unsafe.Pointer, size int) {
 	s.Unlock()
 }
 
-func rawAnonMmap(size int) ([]byte, error) {
+func mapAnonymous(size int) (unsafe.Pointer, error) {
 	if size <= 0 {
 		return nil, unix.EINVAL
 	}
-	addr, err := unix.MmapPtr(
+	return unix.MmapPtr(
 		-1, 0, nil, uintptr(size),
 		unix.PROT_READ|unix.PROT_WRITE,
 		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
 	)
+}
+
+func rawAnonMmap(size int) ([]byte, error) {
+	addr, err := mapAnonymous(size)
 	if err != nil {
 		return nil, err
 	}
 	mmapMappings[hashPointer(uintptr(addr))].register(addr, size)
 	return unsafe.Slice((*byte)(addr), size), nil
+}
+
+// newMapping amortizes cold cache fills over a bounded run of untouched
+// pages. Linux can unmap page-aligned subranges independently. Register
+// each block, never the parent range, before exposing it to another caller.
+func (f *fixedSizeMmapAllocator) newMapping(hints Hints) ([]byte, error) {
+	const maxBatch = 64 << 10
+	size := int(f.size)
+	if hints&(compactCacheBacking|DoNotReuse) != compactCacheBacking ||
+		f.size > maxBatch/2 || size%os.Getpagesize() != 0 {
+		return mmapMemory(size)
+	}
+	if mmapReclaimer.blocked.Load() {
+		return nil, unix.ENOMEM
+	}
+	n := min(16, maxBatch/size)
+	base, err := mapAnonymous(n * size)
+	if err != nil {
+		return mmapMemory(size)
+	}
+	for i := 0; i < n; i++ {
+		addr := unsafe.Add(base, i*size)
+		mmapMappings[hashPointer(uintptr(addr))].register(addr, size)
+		if i == 0 {
+			continue
+		}
+		select {
+		case f.buffer2 <- addr:
+		default:
+			// A concurrent release may have filled the cold pool.
+			unmapMemory(unsafe.Slice((*byte)(addr), size))
+		}
+	}
+	return unsafe.Slice((*byte)(base), size), nil
 }
 
 func rawMunmap(data []byte) error {

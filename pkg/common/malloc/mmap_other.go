@@ -25,3 +25,7 @@ func rawAnonMmap(size int) ([]byte, error) {
 func rawMunmap(data []byte) error {
 	return unix.Munmap(data)
 }
+
+func (f *fixedSizeMmapAllocator) newMapping(_ Hints) ([]byte, error) {
+	return mmapMemory(int(f.size))
+}
