@@ -1864,6 +1864,7 @@ func TestBitResultRowEncoding(t *testing.T) {
 	conn := &prepareResponseCaptureConn{}
 	proto := newProtocolWithSessionForTest(t, conn)
 	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 	rs := &MysqlResultSet{}
 	fields := []struct {
 		width uint32
