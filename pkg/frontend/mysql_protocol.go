@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -33,7 +34,6 @@ import (
 	"unicode/utf8"
 
 	"go.uber.org/zap"
-	"golang.org/x/exp/slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	util2 "github.com/matrixorigin/matrixone/pkg/common/util"
@@ -2458,306 +2458,304 @@ func (mp *MysqlProtocolImpl) sendColumns(ctx context.Context, mrs *MysqlResultSe
 	}
 	return nil
 }
-func (mp *MysqlProtocolImpl) appendNullBitMap(mrs *MysqlResultSet, columnsLength, rowIdx uint64) error {
-	buffer := mp.binaryNullBuffer[:0]
 
-	numBytes4Null := (columnsLength + 7 + 2) / 8
-	for i := uint64(0); i < numBytes4Null; i++ {
-		buffer = append(buffer, 0)
+// Binary rows reserve the low two bits of the first NULL bitmap byte.
+// Reuse the same bitmap when skipping the corresponding payload fields.
+func (mp *MysqlProtocolImpl) beginBinaryRow(mrs *MysqlResultSet, columns *ColumnSlices, row uint64) ([]byte, error) {
+	if err := mp.beginPacket(); err != nil {
+		return nil, err
 	}
-	for i := uint64(0); i < columnsLength; i++ {
-		if isNil, err := mrs.ColumnIsNull(mp.ctx, rowIdx, i); err != nil {
-			return err
-		} else if isNil {
-			bytePos := (i + 2) / 8
-			bitPos := byte((i + 2) % 8)
-			idx := int(bytePos)
-			buffer[idx] |= 1 << bitPos
-			continue
+	n := mrs.GetColumnCount()
+	// The status byte and bitmap are adjacent on the wire.
+	size := 1 + (n+2+7)/8
+	header := mp.binaryNullBuffer
+	if size > uint64(cap(header)) {
+		header = make([]byte, size)
+	} else {
+		header = header[:size]
+		clear(header)
+	}
+	header[0] = defines.OKHeader
+	bitmap := header[1:]
+	if columns == nil && n != 0 {
+		values, err := mrs.GetRow(mp.ctx, row)
+		if err != nil {
+			return nil, err
+		}
+		if uint64(len(values)) < n {
+			return nil, moerr.NewInternalError(mp.ctx, "result row has fewer values than columns")
+		}
+		for i, v := range values[:n] {
+			if v == nil {
+				bitmap[(i+2)/8] |= 1 << ((i + 2) % 8)
+			}
+		}
+	} else {
+		for i := range n {
+			if columns.IsNull(int(row), int(i)) {
+				bitmap[(i+2)/8] |= 1 << ((i + 2) % 8)
+			}
 		}
 	}
-	err := mp.append(buffer...)
-	if err != nil {
-		return err
-	}
-	return nil
+	return bitmap, mp.append(header...)
 }
 
-func (mp *MysqlProtocolImpl) appendNullBitMap2(mrs *MysqlResultSet, colSlices *ColumnSlices, columnsLength, rowIdx uint64) error {
-	buffer := mp.binaryNullBuffer[:0]
-
-	numBytes4Null := (columnsLength + 7 + 2) / 8
-	for i := uint64(0); i < numBytes4Null; i++ {
-		buffer = append(buffer, 0)
+// BIT uses a length-encoded big-endian byte string in both protocols.
+// Its declared width determines the number of bytes, including leading zeros.
+func (mp *MysqlProtocolImpl) appendBit(value uint64, width uint32) error {
+	if width > 64 {
+		return moerr.NewInternalErrorf(mp.ctx, "invalid BIT width %d", width)
 	}
-	for i := uint64(0); i < columnsLength; i++ {
-		if colSlices.IsNull(int(rowIdx), int(i)) {
-			bytePos := (i + 2) / 8
-			bitPos := byte((i + 2) % 8)
-			idx := int(bytePos)
-			buffer[idx] |= 1 << bitPos
-			continue
-		}
-	}
-	err := mp.append(buffer...)
-	if err != nil {
-		return err
-	}
-	return nil
+	buf := mp.strconvBuffer[:8]
+	binary.BigEndian.PutUint64(buf, value)
+	return AppendCountOfBytesLenEnc(mp, buf[8-(width+7)/8:])
 }
 
-// the server convert every row of the result set into the format that mysql protocol needs
-func (mp *MysqlProtocolImpl) appendResultSetBinaryRow(mrs *MysqlResultSet, rowIdx uint64) error {
-	err := mp.beginPacket()
-	if err != nil {
-		return err
+func (mp *MysqlProtocolImpl) appendBinaryTime(value string, typ defines.MysqlType) error {
+	var scale int32
+	if i := strings.IndexByte(value, '.'); i >= 0 {
+		scale = int32(len(value) - i - 1)
 	}
-	err = mp.append(defines.OKHeader) // append OkHeader
-	if err != nil {
-		return err
-	}
-	columnsLength := mrs.GetColumnCount()
-	// get null buffer
-	err = mp.appendNullBitMap(mrs, columnsLength, rowIdx)
-	if err != nil {
-		return err
-	}
-
-	for i := uint64(0); i < columnsLength; i++ {
-		if isNil, err := mrs.ColumnIsNull(mp.ctx, rowIdx, i); err != nil {
-			return err
-		} else if isNil {
-			continue
-		}
-
-		column, err := mrs.GetColumn(mp.ctx, uint64(i))
+	if typ == defines.MYSQL_TYPE_TIME {
+		tm, err := types.ParseTime(value, scale)
 		if err != nil {
 			return err
 		}
-		mysqlColumn, ok := column.(*MysqlColumn)
+		return mp.appendTime(tm)
+	}
+	dt, err := types.ParseDatetime(value, scale)
+	if err != nil {
+		return err
+	}
+	return mp.appendDatetime(dt)
+}
+
+func (mp *MysqlProtocolImpl) appendRowString(mrs *MysqlResultSet, row, i uint64) error {
+	switch x := mrs.Data[row][i].(type) {
+	case []byte:
+		return AppendCountOfBytesLenEnc(mp, x)
+	case string:
+		return AppendStringLenEnc(mp, x)
+	}
+	s, err := mrs.GetString(mp.ctx, row, i)
+	if err != nil {
+		return err
+	}
+	return AppendStringLenEnc(mp, s)
+}
+
+func (mp *MysqlProtocolImpl) appendTextNull() error {
+	buf := mp.lenEncBuffer[:1]
+	buf[0] = 0xfb
+	return mp.append(buf...)
+}
+
+func (mp *MysqlProtocolImpl) appendVarString(c *ColumnSlices, row, i uint64) error {
+	var value string
+	var err error
+	switch c.GetType(i).Oid {
+	case types.T_datetime:
+		value, err = GetDatetime(c, row, i)
+	case types.T_uuid:
+		value, err = GetUUID(c, row, i)
+	default:
+		return mp.appendColumnBytes(c, row, i)
+	}
+	if err != nil {
+		return err
+	}
+	return AppendStringLenEnc(mp, value)
+}
+
+// These column types carry the same length-encoded payload in text and binary rows.
+func (mp *MysqlProtocolImpl) appendColumnString(c *ColumnSlices, row, i uint64, typ defines.MysqlType) error {
+	var value string
+	var err error
+	switch typ {
+	case defines.MYSQL_TYPE_VARCHAR:
+		switch c.GetType(i).Oid {
+		case types.T_binary, types.T_varbinary:
+			return mp.appendColumnBytes(c, row, i)
+		default:
+			value, err = GetStringBased(c, row, i)
+		}
+	case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY:
+		return mp.appendColumnBytes(c, row, i)
+	case defines.MYSQL_TYPE_ENUM, defines.MYSQL_TYPE_JSON:
+		value, err = GetStringBased(c, row, i)
+	case defines.MYSQL_TYPE_DECIMAL:
+		value, err = GetDecimal(c, row, i)
+	case defines.MYSQL_TYPE_UUID:
+		value, err = GetUUID(c, row, i)
+	default:
+		return moerr.NewInternalErrorf(mp.ctx, "unsupported column type %d ", typ)
+	}
+	if err != nil {
+		return err
+	}
+	return AppendStringLenEnc(mp, value)
+}
+
+func (mp *MysqlProtocolImpl) appendColumnBytes(c *ColumnSlices, row, i uint64) error {
+	b, err := GetBytesBased(c, row, i)
+	if err != nil {
+		return err
+	}
+	return AppendCountOfBytesLenEnc(mp, b)
+}
+
+func (mp *MysqlProtocolImpl) appendRowTime(mrs *MysqlResultSet, row, i uint64, col *MysqlColumn) error {
+	v, err := mrs.GetValue(mp.ctx, row, i)
+	if err != nil {
+		return err
+	}
+	scale := int32(col.Decimal())
+	switch x := v.(type) {
+	case types.Datetime:
+		if col.ColumnType() == defines.MYSQL_TYPE_DATETIME || col.ColumnType() == defines.MYSQL_TYPE_TIMESTAMP {
+			return AppendStringLenEnc(mp, x.String2(scale))
+		}
+	case types.Timestamp:
+		if col.ColumnType() == defines.MYSQL_TYPE_TIMESTAMP {
+			return AppendStringLenEnc(mp, x.String2(mp.ses.GetTimeZone(), scale))
+		}
+	case types.Time:
+		if col.ColumnType() == defines.MYSQL_TYPE_TIME {
+			return AppendStringLenEnc(mp, x.String2(scale))
+		}
+	}
+	str, err := mrs.GetString(mp.ctx, row, i)
+	if err != nil {
+		return err
+	}
+	return AppendStringLenEnc(mp, str)
+}
+
+func (mp *MysqlProtocolImpl) appendResultSetBinaryRow(mrs *MysqlResultSet, rowIdx uint64) error {
+	bitmap, err := mp.beginBinaryRow(mrs, nil, rowIdx)
+	if err != nil {
+		return err
+	}
+	for i := range mrs.GetColumnCount() {
+		if bitmap[(i+2)/8]&(1<<((i+2)%8)) != 0 {
+			continue
+		}
+		col, ok := mrs.Columns[i].(*MysqlColumn)
 		if !ok {
 			return moerr.NewInternalError(mp.ctx, "sendColumn need MysqlColumn")
 		}
-
-		switch mysqlColumn.ColumnType() {
-		case defines.MYSQL_TYPE_BOOL:
-			if value, err := mrs.GetInt64(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				err = mp.appendUint8(uint8(value))
-				if err != nil {
-					return err
+		typ := col.ColumnType()
+		switch typ {
+		case defines.MYSQL_TYPE_BOOL, defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_YEAR, defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG:
+			var value int64
+			value, err = mrs.GetInt64(mp.ctx, rowIdx, i)
+			if err == nil {
+				err = mp.appendBinaryInteger(typ, value)
+			}
+		case defines.MYSQL_TYPE_BIT, defines.MYSQL_TYPE_LONGLONG:
+			var value uint64
+			value, err = mrs.GetUint64(mp.ctx, rowIdx, i)
+			if err == nil {
+				if typ == defines.MYSQL_TYPE_BIT {
+					err = mp.appendBit(value, col.Length())
+				} else {
+					err = mp.appendUint64(value)
 				}
 			}
-		case defines.MYSQL_TYPE_TINY:
-			if value, err := mrs.GetInt64(mp.ctx, rowIdx, i); err != nil {
+		case defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE:
+			var value any
+			value, err = mrs.GetValue(mp.ctx, rowIdx, i)
+			if err != nil {
 				return err
-			} else {
-				err = mp.appendUint8(uint8(value))
-				if err != nil {
-					return err
-				}
 			}
-		case defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_YEAR:
-			if value, err := mrs.GetInt64(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				err = mp.appendUint16(uint16(value))
-				if err != nil {
-					return err
+			switch x := value.(type) {
+			case float32:
+				if typ == defines.MYSQL_TYPE_FLOAT {
+					err = mp.appendUint32(math.Float32bits(x))
+				} else {
+					err = mp.appendUint64(math.Float64bits(float64(x)))
 				}
-			}
-		case defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG:
-			if value, err := mrs.GetInt64(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				err = mp.appendUint32(uint32(value))
-				if err != nil {
-					return err
+			case float64:
+				if typ == defines.MYSQL_TYPE_FLOAT {
+					err = mp.appendUint32(math.Float32bits(float32(x)))
+				} else {
+					err = mp.appendUint64(math.Float64bits(x))
 				}
+			default:
+				return moerr.NewInternalErrorf(mp.ctx, "unsupported type %T for binary float", value)
 			}
-		case defines.MYSQL_TYPE_LONGLONG:
-			if value, err := mrs.GetUint64(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				err = mp.appendUint64(value)
-				if err != nil {
-					return err
-				}
-			}
-		case defines.MYSQL_TYPE_FLOAT:
-			if value, err := mrs.GetValue(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				switch v := value.(type) {
-				case float32:
-					err = mp.appendUint32(math.Float32bits(v))
-					if err != nil {
-						return err
-					}
-				case float64:
-					err = mp.appendUint32(math.Float32bits(float32(v)))
-					if err != nil {
-						return err
-					}
-				default:
-				}
-			}
-		case defines.MYSQL_TYPE_DOUBLE:
-			if value, err := mrs.GetValue(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				switch v := value.(type) {
-				case float32:
-					err = mp.appendUint64(math.Float64bits(float64(v)))
-					if err != nil {
-						return err
-					}
-				case float64:
-					err = mp.appendUint64(math.Float64bits(v))
-					if err != nil {
-						return err
-					}
-				default:
-				}
-			}
-
-		// Binary/varbinary will be sent out as varchar type.
 		case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_STRING,
 			defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB,
 			defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_GEOMETRY:
-			if value, err := mrs.GetValue(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				switch realVal := value.(type) {
-				case []byte:
-					err = AppendCountOfBytesLenEnc(mp, realVal)
-					if err != nil {
-						return err
-					}
-				case string:
-					err = AppendStringLenEnc(mp, realVal)
-					if err != nil {
-						return err
-					}
-				default:
-					if value2, err3 := mrs.GetString(mp.ctx, rowIdx, i); err3 != nil {
-						return err3
-					} else {
-						err = AppendStringLenEnc(mp, value2)
-						if err != nil {
-							return err
-						}
-					}
-				}
-			}
-		// TODO: some type, we use string now. someday need fix it
-		case defines.MYSQL_TYPE_DECIMAL:
-			if value, err := mrs.GetString(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
+			err = mp.appendRowString(mrs, rowIdx, i)
+		case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_UUID:
+			var value string
+			value, err = mrs.GetString(mp.ctx, rowIdx, i)
+			if err == nil {
 				err = mp.appendStringLenEnc(value)
-				if err != nil {
-					return err
-				}
-			}
-		case defines.MYSQL_TYPE_UUID:
-			if value, err := mrs.GetString(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				err = mp.appendStringLenEnc(value)
-				if err != nil {
-					return err
-				}
 			}
 		case defines.MYSQL_TYPE_DATE:
-			if value, err := mrs.GetValue(mp.ctx, rowIdx, i); err != nil {
+			var value any
+			value, err = mrs.GetValue(mp.ctx, rowIdx, i)
+			if err != nil {
 				return err
-			} else {
-				err = mp.appendDate(value.(types.Date))
-				if err != nil {
-					return err
-				}
 			}
-		case defines.MYSQL_TYPE_TIME:
-			if value, err := mrs.GetString(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				var t types.Time
-				var err error
-				idx := strings.Index(value, ".")
-				if idx == -1 {
-					t, err = types.ParseTime(value, 0)
-					if err != nil {
-						return err
-					}
-				} else {
-					t, err = types.ParseTime(value, int32(len(value)-idx-1))
-					if err != nil {
-						return err
-					}
-				}
-				err = mp.appendTime(t)
-				if err != nil {
-					return err
-				}
+			d, ok := value.(types.Date)
+			if !ok {
+				return moerr.NewInternalErrorf(mp.ctx, "unsupported type %T for MYSQL_TYPE_DATE", value)
 			}
-		case defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
-			if value, err := mrs.GetString(mp.ctx, rowIdx, i); err != nil {
-				return err
-			} else {
-				var dt types.Datetime
-				var err error
-				idx := strings.Index(value, ".")
-				if idx == -1 {
-					dt, err = types.ParseDatetime(value, 0)
-					if err != nil {
-						return err
-					}
-				} else {
-					dt, err = types.ParseDatetime(value, int32(len(value)-idx-1))
-					if err != nil {
-						return err
-					}
-				}
-				err = mp.appendDatetime(dt)
-				if err != nil {
-					return err
-				}
+			err = mp.appendDate(d)
+		case defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
+			var value string
+			value, err = mrs.GetString(mp.ctx, rowIdx, i)
+			if err == nil {
+				err = mp.appendBinaryTime(value, typ)
 			}
 		default:
 			return moerr.NewInternalError(mp.ctx, "type is not supported in binary text result row")
 		}
+		if err != nil {
+			return err
+		}
 	}
-
-	err = mp.finishedPacket()
-	if err != nil {
-		return err
-	}
-	return nil
+	return mp.finishedPacket()
 }
 
-// the server convert every row of the result set into the format that mysql protocol needs
+func (mp *MysqlProtocolImpl) appendBinaryInteger(typ defines.MysqlType, value int64) error {
+	switch typ {
+	case defines.MYSQL_TYPE_BOOL, defines.MYSQL_TYPE_TINY:
+		return mp.appendUint8(uint8(value))
+	case defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_YEAR:
+		return mp.appendUint16(uint16(value))
+	default:
+		return mp.appendUint32(uint32(value))
+	}
+}
+
 func (mp *MysqlProtocolImpl) appendResultSetTextRow(mrs *MysqlResultSet, r uint64) error {
 	err := mp.beginPacket()
 	if err != nil {
 		return err
 	}
-	for i := uint64(0); i < mrs.GetColumnCount(); i++ {
-		column, err := mrs.GetColumn(mp.ctx, i)
-		if err != nil {
-			return err
-		}
+	if len(mrs.Columns) == 0 {
+		return mp.finishedPacket()
+	}
+	values, err := mrs.GetRow(mp.ctx, r)
+	if err != nil {
+		return err
+	}
+	if len(values) < len(mrs.Columns) {
+		return moerr.NewInternalError(mp.ctx, "result row has fewer values than columns")
+	}
+	for i, column := range mrs.Columns {
+		i := uint64(i)
 		mysqlColumn, ok := column.(*MysqlColumn)
 		if !ok {
 			return moerr.NewInternalError(mp.ctx, "sendColumn need MysqlColumn")
 		}
 
-		if isNil, err1 := mrs.ColumnIsNull(mp.ctx, r, i); err1 != nil {
-			return err1
-		} else if isNil {
-			//NULL is sent as 0xfb
-			err = mp.appendUint8(0xFB)
+		if values[i] == nil {
+			err = mp.appendTextNull()
 			if err != nil {
 				return err
 			}
@@ -2765,302 +2763,96 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow(mrs *MysqlResultSet, r uint6
 		}
 
 		switch mysqlColumn.ColumnType() {
-		case defines.MYSQL_TYPE_BOOL:
-			if value, err2 := mrs.GetInt64(mp.ctx, r, i); err2 != nil {
-				return err2
+		case defines.MYSQL_TYPE_BOOL, defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_YEAR:
+			value, e := mrs.GetInt64(mp.ctx, r, i)
+			if e != nil {
+				return e
+			}
+			if mysqlColumn.ColumnType() == defines.MYSQL_TYPE_YEAR && value == 0 {
+				err = mp.appendStringLenEnc("0000")
 			} else {
 				err = mp.appendStringLenEncOfInt64(value)
-				if err != nil {
-					return err
-				}
 			}
 		case defines.MYSQL_TYPE_BIT:
-			if value, err2 := mrs.GetUint64(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				bitLength := mysqlColumn.ColumnImpl.Length()
-				byteLength := (bitLength + 7) / 8
-				b := types.EncodeUint64(&value)[:byteLength]
-				slices.Reverse(b)
-				err = mp.appendStringLenEnc(string(b))
-				if err != nil {
-					return err
-				}
+			value, e := mrs.GetUint64(mp.ctx, r, i)
+			if e != nil {
+				return e
 			}
-		case defines.MYSQL_TYPE_DECIMAL:
-			if value, err2 := mrs.GetString(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				err = mp.appendStringLenEnc(value)
-				if err != nil {
-					return err
-				}
+			err = mp.appendBit(value, mysqlColumn.Length())
+		case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_UUID, defines.MYSQL_TYPE_ENUM:
+			value, e := mrs.GetString(mp.ctx, r, i)
+			if e != nil {
+				return e
 			}
-		case defines.MYSQL_TYPE_UUID:
-			if value, err2 := mrs.GetString(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				err = mp.appendStringLenEnc(value)
-				if err != nil {
-					return err
-				}
+			err = mp.appendStringLenEnc(value)
+		case defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE:
+			value, e := mrs.GetValue(mp.ctx, r, i)
+			if e != nil {
+				return e
 			}
-		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_YEAR:
-			if value, err2 := mrs.GetInt64(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				if mysqlColumn.ColumnType() == defines.MYSQL_TYPE_YEAR {
-					if value == 0 {
-						err = mp.appendStringLenEnc("0000")
-						if err != nil {
-							return err
-						}
-					} else {
-						err = mp.appendStringLenEncOfInt64(value)
-						if err != nil {
-							return err
-						}
-					}
-				} else {
-					err = mp.appendStringLenEncOfInt64(value)
-					if err != nil {
-						return err
-					}
-				}
+			bits := 64
+			if mysqlColumn.ColumnType() == defines.MYSQL_TYPE_FLOAT {
+				bits = 32
 			}
-		case defines.MYSQL_TYPE_FLOAT:
-			if value, err := mrs.GetValue(mp.ctx, r, i); err != nil {
-				return err
-			} else {
-				switch v := value.(type) {
-				case float32:
-					err = mp.appendStringLenEncOfFloat64(float64(v), 32)
-					if err != nil {
-						return err
-					}
-				case float64:
-					err = mp.appendStringLenEncOfFloat64(v, 32)
-					if err != nil {
-						return err
-					}
-				default:
-				}
-			}
-		case defines.MYSQL_TYPE_DOUBLE:
-			if value, err := mrs.GetValue(mp.ctx, r, i); err != nil {
-				return err
-			} else {
-				switch v := value.(type) {
-				case float32:
-					err = mp.appendStringLenEncOfFloat64(float64(v), 64)
-					if err != nil {
-						return err
-					}
-				case float64:
-					err = mp.appendStringLenEncOfFloat64(v, 64)
-					if err != nil {
-						return err
-					}
-				default:
-				}
+			switch v := value.(type) {
+			case float32:
+				err = mp.appendStringLenEncOfFloat64(float64(v), bits)
+			case float64:
+				err = mp.appendStringLenEncOfFloat64(v, bits)
+			default:
+				return moerr.NewInternalErrorf(mp.ctx, "unsupported type %T for text float", value)
 			}
 		case defines.MYSQL_TYPE_LONGLONG:
 			if uint32(mysqlColumn.Flag())&defines.UNSIGNED_FLAG != 0 {
-				if value, err2 := mrs.GetUint64(mp.ctx, r, i); err2 != nil {
-					return err2
-				} else {
-					err = mp.appendStringLenEncOfUint64(value)
-					if err != nil {
-						return err
-					}
+				value, e := mrs.GetUint64(mp.ctx, r, i)
+				if e != nil {
+					return e
 				}
+				err = mp.appendStringLenEncOfUint64(value)
 			} else {
-				if value, err2 := mrs.GetInt64(mp.ctx, r, i); err2 != nil {
-					return err2
-				} else {
-					err = mp.appendStringLenEncOfInt64(value)
-					if err != nil {
-						return err
-					}
+				value, e := mrs.GetInt64(mp.ctx, r, i)
+				if e != nil {
+					return e
 				}
+				err = mp.appendStringLenEncOfInt64(value)
 			}
-		// Binary/varbinary will be sent out as varchar type.
 		case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_STRING,
 			defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB,
 			defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_GEOMETRY:
-			if value, err2 := mrs.GetValue(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				switch realVal := value.(type) {
-				case []byte:
-					err = AppendCountOfBytesLenEnc(mp, realVal)
-					if err != nil {
-						return err
-					}
-				case string:
-					err = AppendStringLenEnc(mp, realVal)
-					if err != nil {
-						return err
-					}
-				default:
-					if value2, err3 := mrs.GetString(mp.ctx, r, i); err3 != nil {
-						return err3
-					} else {
-						err = AppendStringLenEnc(mp, value2)
-						if err != nil {
-							return err
-						}
-					}
-				}
-			}
+
+			err = mp.appendRowString(mrs, r, i)
 		case defines.MYSQL_TYPE_DATE:
-			if value, err2 := mrs.GetValue(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				if d, ok := value.(types.Date); ok {
-					// Normal case: value is Date, format as DATE (use binary encoding for efficiency)
-					var date types.Date = d
-					mp.dateEncBuffer = date.ToBytes(mp.dateEncBuffer[:0])
-					err = mp.appendCountOfBytesLenEnc(mp.dateEncBuffer[:types.DateToBytesLength])
-					if err != nil {
-						return err
-					}
-				} else {
-					return moerr.NewInternalErrorf(mp.ctx, "unsupported type %T for MYSQL_TYPE_DATE", value)
-				}
+			value, e := mrs.GetValue(mp.ctx, r, i)
+			if e != nil {
+				return e
 			}
-		case defines.MYSQL_TYPE_DATETIME:
-			// Get scale from column metadata and format with correct scale
-			scale := int32(mysqlColumn.Decimal())
-			if val, err2 := mrs.GetValue(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else if val != nil {
-				if dt, ok := val.(types.Datetime); ok {
-					valueStr := dt.String2(scale)
-					err = AppendStringLenEnc(mp, valueStr)
-					if err != nil {
-						return err
-					}
-				} else {
-					// Fallback to GetString if type assertion fails
-					value, err3 := mrs.GetString(mp.ctx, r, i)
-					if err3 != nil {
-						return err3
-					}
-					err = AppendStringLenEnc(mp, value)
-					if err != nil {
-						return err
-					}
-				}
-			} else {
-				// Fallback to GetString if value is nil
-				value, err2 := mrs.GetString(mp.ctx, r, i)
-				if err2 != nil {
-					return err2
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
+			d, ok := value.(types.Date)
+			if !ok {
+				return moerr.NewInternalErrorf(mp.ctx, "unsupported type %T for MYSQL_TYPE_DATE", value)
 			}
-		case defines.MYSQL_TYPE_TIME:
-			// Get scale from column metadata and format with correct scale
-			scale := int32(mysqlColumn.Decimal())
-			if val, err2 := mrs.GetValue(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else if t, ok := val.(types.Time); ok {
-				value := t.String2(scale)
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			} else {
-				// Fallback to GetString if type assertion fails
-				value, err2 := mrs.GetString(mp.ctx, r, i)
-				if err2 != nil {
-					return err2
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			}
-		case defines.MYSQL_TYPE_TIMESTAMP:
-			// Get scale from column metadata and use session timezone
-			scale := int32(mysqlColumn.Decimal())
-			if val, err2 := mrs.GetValue(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else if ts, ok := val.(types.Timestamp); ok {
-				// Use session timezone instead of UTC from GetString
-				value := ts.String2(mp.ses.GetTimeZone(), scale)
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			} else if dt, ok := val.(types.Datetime); ok {
-				valueStr := dt.String2(scale)
-				err = AppendStringLenEnc(mp, valueStr)
-				if err != nil {
-					return err
-				}
-			} else {
-				// Fallback to GetString if type assertion fails
-				value, err2 := mrs.GetString(mp.ctx, r, i)
-				if err2 != nil {
-					return err2
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			}
-		case defines.MYSQL_TYPE_ENUM:
-			if value, err2 := mrs.GetString(mp.ctx, r, i); err2 != nil {
-				return err2
-			} else {
-				err = mp.appendStringLenEnc(value)
-				if err != nil {
-					return err
-				}
-			}
+			mp.dateEncBuffer = d.ToBytes(mp.dateEncBuffer[:0])
+			err = mp.appendCountOfBytesLenEnc(mp.dateEncBuffer[:types.DateToBytesLength])
+		case defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
+			err = mp.appendRowTime(mrs, r, i, mysqlColumn)
 		default:
 			return moerr.NewInternalErrorf(mp.ctx, "unsupported column type %d ", mysqlColumn.ColumnType())
 		}
-	}
-	err = mp.finishedPacket()
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-// the server convert every row of the result set into the format that mysql protocol needs
-func (mp *MysqlProtocolImpl) appendResultSetBinaryRow2(mrs *MysqlResultSet, colSlices *ColumnSlices, rowIdx uint64) error {
-	err := mp.beginPacket()
-	if err != nil {
-		return err
-	}
-	err = mp.append(defines.OKHeader) // append OkHeader
-	if err != nil {
-		return err
-	}
-	columnsLength := mrs.GetColumnCount()
-	// get null buffer
-	err = mp.appendNullBitMap2(mrs, colSlices, columnsLength, rowIdx)
-	if err != nil {
-		return err
-	}
-
-	for i := uint64(0); i < columnsLength; i++ {
-		if colSlices.IsNull(int(rowIdx), int(i)) {
-			continue
-		}
-
-		column, err := mrs.GetColumn(mp.ctx, uint64(i))
 		if err != nil {
 			return err
 		}
-		mysqlColumn, ok := column.(*MysqlColumn)
+	}
+	return mp.finishedPacket()
+}
+func (mp *MysqlProtocolImpl) appendResultSetBinaryRow2(mrs *MysqlResultSet, colSlices *ColumnSlices, rowIdx uint64) error {
+	bitmap, err := mp.beginBinaryRow(mrs, colSlices, rowIdx)
+	if err != nil {
+		return err
+	}
+	for i := range mrs.GetColumnCount() {
+		if bitmap[(i+2)/8]&(1<<((i+2)%8)) != 0 {
+			continue
+		}
+		mysqlColumn, ok := mrs.Columns[i].(*MysqlColumn)
 		if !ok {
 			return moerr.NewInternalError(mp.ctx, "sendColumn need MysqlColumn")
 		}
@@ -3075,50 +2867,21 @@ func (mp *MysqlProtocolImpl) appendResultSetBinaryRow2(mrs *MysqlResultSet, colS
 			if b {
 				value = 1
 			}
-			err = mp.appendUint8(value)
-			if err != nil {
+			if err := mp.appendUint8(value); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_BIT:
-			value, err := GetUint64(colSlices, rowIdx, i)
-			if err != nil {
-				return err
+			v, e := GetUint64(colSlices, rowIdx, i)
+			if e != nil {
+				return e
 			}
-			bitLength := mysqlColumn.ColumnImpl.Length()
-			byteLength := (bitLength + 7) / 8
-			b := types.EncodeUint64(&value)[:byteLength]
-			slices.Reverse(b)
-			err = AppendCountOfBytesLenEnc(mp, b)
-			if err != nil {
-				return err
+			err = mp.appendBit(v, mysqlColumn.Length())
+		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_YEAR, defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG:
+			value, e := GetInt64(colSlices, rowIdx, i)
+			if e != nil {
+				return e
 			}
-		case defines.MYSQL_TYPE_TINY:
-			value, err := GetInt64(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = mp.appendUint8(uint8(value))
-			if err != nil {
-				return err
-			}
-		case defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_YEAR:
-			value, err := GetInt64(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = mp.appendUint16(uint16(value))
-			if err != nil {
-				return err
-			}
-		case defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG:
-			value, err := GetInt64(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = mp.appendUint32(uint32(value))
-			if err != nil {
-				return err
-			}
+			err = mp.appendBinaryInteger(mysqlColumn.ColumnType(), value)
 		case defines.MYSQL_TYPE_LONGLONG:
 			value, err := GetUint64(colSlices, rowIdx, i)
 			if err != nil {
@@ -3146,212 +2909,72 @@ func (mp *MysqlProtocolImpl) appendResultSetBinaryRow2(mrs *MysqlResultSet, colS
 			if err != nil {
 				return err
 			}
-		// Binary/varbinary will be sent out as varchar type.
-		case defines.MYSQL_TYPE_VARCHAR:
-			typ := colSlices.GetType(i)
-			switch typ.Oid {
-			case types.T_binary, types.T_varbinary:
-				value, err := GetBytesBased(colSlices, rowIdx, i)
-				if err != nil {
-					return err
-				}
-				err = AppendCountOfBytesLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			default:
-				value, err := GetStringBased(colSlices, rowIdx, i)
-				if err != nil {
-					return err
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			}
 		case defines.MYSQL_TYPE_VAR_STRING:
-			typ := colSlices.GetType(i)
-			switch typ.Oid {
-			case types.T_datetime:
-				value, err := GetDatetime(colSlices, rowIdx, i)
-				if err != nil {
-					return err
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			case types.T_uuid:
-				value, err := GetUUID(colSlices, rowIdx, i)
-				if err != nil {
-					return err
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			default:
-				value, err := GetBytesBased(colSlices, rowIdx, i)
-				if err != nil {
-					return err
-				}
-				err = AppendCountOfBytesLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			}
-		case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY:
-			value, err := GetBytesBased(colSlices, rowIdx, i)
+			err = mp.appendVarString(colSlices, rowIdx, i)
 			if err != nil {
 				return err
 			}
-			err = AppendCountOfBytesLenEnc(mp, value)
-			if err != nil {
-				return err
-			}
-		case defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_ENUM:
-			value, err := GetStringBased(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, value)
-			if err != nil {
-				return err
-			}
-		// TODO: some type, we use string now. someday need fix it
-		case defines.MYSQL_TYPE_DECIMAL:
-			value, err := GetDecimal(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, value)
-			if err != nil {
-				return err
-			}
-		case defines.MYSQL_TYPE_UUID:
-			value, err := GetUUID(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, value)
-			if err != nil {
-				return err
-			}
+		case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_STRING,
+			defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY,
+			defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_ENUM, defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_UUID:
+			err = mp.appendColumnString(colSlices, rowIdx, i, mysqlColumn.ColumnType())
 		case defines.MYSQL_TYPE_DATE:
-			value, err := GetDate(colSlices, rowIdx, i)
-			if err != nil {
-				return err
+			date, e := GetDate(colSlices, rowIdx, i)
+			if e != nil {
+				return e
 			}
-			err = mp.appendDate(value)
-			if err != nil {
-				return err
-			}
+			err = mp.appendDate(date)
 		case defines.MYSQL_TYPE_TIME:
-			var t types.Time
-			var err error
-			value, err := GetTime(colSlices, rowIdx, i)
-			if err != nil {
-				return err
+			v, e := GetTime(colSlices, rowIdx, i)
+			if e != nil {
+				return e
 			}
-			idx := strings.Index(value, ".")
-			if idx == -1 {
-				t, err = types.ParseTime(value, 0)
-				if err != nil {
-					return err
-				}
-			} else {
-				t, err = types.ParseTime(value, int32(len(value)-idx-1))
-				if err != nil {
-					return err
-				}
-			}
-			err = mp.appendTime(t)
-			if err != nil {
-				return err
-			}
+			err = mp.appendBinaryTime(v, defines.MYSQL_TYPE_TIME)
 		case defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
-			// Use vector's actual type to encode, not MySQL column type
-			typ := colSlices.GetType(i)
-			if typ.Oid == types.T_date {
-				date, err2 := GetDate(colSlices, rowIdx, i)
-				if err2 != nil {
-					return err2
+			// A DATE vector can also carry DATETIME metadata.
+			switch colSlices.GetType(i).Oid {
+			case types.T_date:
+				d, e := GetDate(colSlices, rowIdx, i)
+				if e != nil {
+					return e
 				}
-				err = mp.appendDate(date)
-				if err != nil {
-					return err
+				err = mp.appendDate(d)
+			case types.T_timestamp:
+				v, e := GetTimestamp(colSlices, rowIdx, i, mp.ses.GetTimeZone())
+				if e != nil {
+					return e
 				}
-			} else if typ.Oid == types.T_timestamp {
-				value, err2 := GetTimestamp(colSlices, rowIdx, i, mp.ses.GetTimeZone())
-				if err2 != nil {
-					return err2
+				err = mp.appendBinaryTime(v, mysqlColumn.ColumnType())
+			default:
+				v, e := GetDatetime(colSlices, rowIdx, i)
+				if e != nil {
+					return e
 				}
-				var dt types.Datetime
-				idx := strings.Index(value, ".")
-				if idx == -1 {
-					dt, err = types.ParseDatetime(value, 0)
-				} else {
-					dt, err = types.ParseDatetime(value, int32(len(value)-idx-1))
-				}
-				if err != nil {
-					return err
-				}
-				err = mp.appendDatetime(dt)
-				if err != nil {
-					return err
-				}
-			} else {
-				// T_datetime
-				value, err2 := GetDatetime(colSlices, rowIdx, i)
-				if err2 != nil {
-					return err2
-				}
-				var dt types.Datetime
-				idx := strings.Index(value, ".")
-				if idx == -1 {
-					dt, err = types.ParseDatetime(value, 0)
-				} else {
-					dt, err = types.ParseDatetime(value, int32(len(value)-idx-1))
-				}
-				if err != nil {
-					return err
-				}
-				err = mp.appendDatetime(dt)
-				if err != nil {
-					return err
-				}
+				err = mp.appendBinaryTime(v, mysqlColumn.ColumnType())
 			}
 		default:
 			return moerr.NewInternalError(mp.ctx, "type is not supported in binary text result row")
 		}
+		if err != nil {
+			return err
+		}
 	}
-
-	err = mp.finishedPacket()
-	if err != nil {
-		return err
-	}
-	return nil
+	return mp.finishedPacket()
 }
-
-// the server convert every row of the result set into the format that mysql protocol needs
 func (mp *MysqlProtocolImpl) appendResultSetTextRow2(mrs *MysqlResultSet, colSlices *ColumnSlices, r uint64) error {
 	err := mp.beginPacket()
 	if err != nil {
 		return err
 	}
-	for i := uint64(0); i < mrs.GetColumnCount(); i++ {
-		column, err := mrs.GetColumn(mp.ctx, i)
-		if err != nil {
-			return err
-		}
+	for i, column := range mrs.Columns {
+		i := uint64(i)
 		mysqlColumn, ok := column.(*MysqlColumn)
 		if !ok {
 			return moerr.NewInternalError(mp.ctx, "sendColumn need MysqlColumn")
 		}
 
 		if IsNull(colSlices, int(r), int(i)) {
-			//NULL is sent as 0xfb
-			err = mp.appendUint8(0xFB)
+			err = mp.appendTextNull()
 			if err != nil {
 				return err
 			}
@@ -3373,58 +2996,25 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow2(mrs *MysqlResultSet, colSli
 				return err
 			}
 		case defines.MYSQL_TYPE_BIT:
-			value, err := GetUint64(colSlices, r, i)
-			if err != nil {
-				return err
+			value, e := GetUint64(colSlices, r, i)
+			if e != nil {
+				return e
 			}
-			bitLength := mysqlColumn.ColumnImpl.Length()
-			byteLength := (bitLength + 7) / 8
-			b := types.EncodeUint64(&value)[:byteLength]
-			slices.Reverse(b)
-			err = AppendCountOfBytesLenEnc(mp, b)
-			if err != nil {
-				return err
-			}
-		case defines.MYSQL_TYPE_DECIMAL:
-			value, err := GetDecimal(colSlices, r, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, value)
-			if err != nil {
-				return err
-			}
-		case defines.MYSQL_TYPE_UUID:
-			value, err := GetUUID(colSlices, r, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, value)
-			if err != nil {
+			if err := mp.appendBit(value, mysqlColumn.Length()); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24, defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_YEAR:
-			value, err := GetInt64(colSlices, r, i)
-			if err != nil {
-				return err
+			value, e := GetInt64(colSlices, r, i)
+			if e != nil {
+				return e
 			}
-			if mysqlColumn.ColumnType() == defines.MYSQL_TYPE_YEAR {
-				if value == 0 {
-					err = AppendStringLenEnc(mp, "0000")
-					if err != nil {
-						return err
-					}
-				} else {
-					err = mp.appendStringLenEncOfInt64(value)
-					if err != nil {
-						return err
-					}
-				}
+			if mysqlColumn.ColumnType() == defines.MYSQL_TYPE_YEAR && value == 0 {
+				err = AppendStringLenEnc(mp, "0000")
 			} else {
 				err = mp.appendStringLenEncOfInt64(value)
-				if err != nil {
-					return err
-				}
+			}
+			if err != nil {
+				return err
 			}
 		case defines.MYSQL_TYPE_FLOAT:
 			value, err := GetFloat32(colSlices, r, i)
@@ -3464,92 +3054,30 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow2(mrs *MysqlResultSet, colSli
 					return err
 				}
 			}
-		// Binary/varbinary will be sent out as varchar type.
-		case defines.MYSQL_TYPE_VARCHAR:
-			typ := colSlices.GetType(i)
-			switch typ.Oid {
-			case types.T_binary, types.T_varbinary:
-				value, err := GetBytesBased(colSlices, r, i)
-				if err != nil {
-					return err
-				}
-				err = AppendCountOfBytesLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			default:
-				value, err := GetStringBased(colSlices, r, i)
-				if err != nil {
-					return err
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			}
 		case defines.MYSQL_TYPE_VAR_STRING:
-			typ := colSlices.GetType(i)
-			switch typ.Oid {
-			case types.T_datetime:
-				value, err := GetDatetime(colSlices, r, i)
-				if err != nil {
-					return err
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			case types.T_uuid:
-				value, err := GetUUID(colSlices, r, i)
-				if err != nil {
-					return err
-				}
-				err = AppendStringLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			default:
-				value, err := GetBytesBased(colSlices, r, i)
-				if err != nil {
-					return err
-				}
-				err = AppendCountOfBytesLenEnc(mp, value)
-				if err != nil {
-					return err
-				}
-			}
-		case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY:
-			value, err := GetBytesBased(colSlices, r, i)
+			err = mp.appendVarString(colSlices, r, i)
 			if err != nil {
 				return err
 			}
-			err = AppendCountOfBytesLenEnc(mp, value)
-			if err != nil {
+		case defines.MYSQL_TYPE_VARCHAR, defines.MYSQL_TYPE_STRING,
+			defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TEXT, defines.MYSQL_TYPE_GEOMETRY,
+			defines.MYSQL_TYPE_JSON, defines.MYSQL_TYPE_ENUM, defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_UUID:
+			if err := mp.appendColumnString(colSlices, r, i, mysqlColumn.ColumnType()); err != nil {
 				return err
 			}
 		case defines.MYSQL_TYPE_DATE:
-			// Check vector type - it might be DATETIME even if MySQL column type is DATE
+			// TIMESTAMPADD can return a DATETIME vector under DATE metadata.
 			typ := colSlices.GetType(i)
-			vec := colSlices.GetVector(i)
-			actualType := vec.GetType().Oid
-			var err error
-
-			// Fix: When actual vector type is DATETIME, format as DATETIME string (not DATE)
-			// This handles TIMESTAMPADD with DATE input + time unit (HOUR/MINUTE/SECOND/MICROSECOND)
-			// MySQL behavior: DATE input + time unit → DATETIME output
-			if actualType == types.T_datetime {
-				// Actual vector type is DATETIME, format as DATETIME string
+			if colSlices.GetVector(i).GetType().Oid == types.T_datetime {
 				dtStr, err2 := GetDatetime(colSlices, r, i)
 				if err2 != nil {
 					return err2
 				}
-				// Format as DATETIME string (not DATE)
 				err = AppendStringLenEnc(mp, dtStr)
 				if err != nil {
 					return err
 				}
 			} else if typ.Oid == types.T_date {
-				// Normal case: type is T_date and actual vector type is also T_date
 				date, err2 := GetDate(colSlices, r, i)
 				if err2 != nil {
 					return err2
@@ -3617,24 +3145,11 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow2(mrs *MysqlResultSet, colSli
 			default:
 				return moerr.NewInternalErrorf(mp.ctx, "unsupported type %s for MYSQL_TYPE_TIMESTAMP", typ.Oid)
 			}
-		case defines.MYSQL_TYPE_ENUM, defines.MYSQL_TYPE_JSON:
-			value, err := GetStringBased(colSlices, r, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, value)
-			if err != nil {
-				return err
-			}
 		default:
 			return moerr.NewInternalErrorf(mp.ctx, "unsupported column type %d ", mysqlColumn.ColumnType())
 		}
 	}
-	err = mp.finishedPacket()
-	if err != nil {
-		return err
-	}
-	return nil
+	return mp.finishedPacket()
 }
 
 // the server send group row of the result set as an independent packet
