@@ -38,22 +38,26 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 		db.SetMaxIdleConns(0)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		const timeout = 2 * time.Minute
+		setup, cancel := context.WithTimeout(t.Context(), timeout)
 		defer cancel()
 
 		const dbName = "hash_key_auto_incr_growth_test"
-		_, err = db.ExecContext(ctx, "drop database if exists "+dbName)
+		_, err = db.ExecContext(setup, "drop database if exists "+dbName)
 		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create database "+dbName)
+		_, err = db.ExecContext(setup, "create database "+dbName)
 		require.NoError(t, err)
 		defer func() {
-			_, _ = db.ExecContext(ctx, "drop database if exists "+dbName)
+			cleanup, stop := context.WithTimeout(t.Context(), timeout)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists "+dbName)
+			require.NoError(t, err)
 		}()
 
-		conn, err := db.Conn(ctx)
+		conn, err := db.Conn(setup)
 		require.NoError(t, err)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "use "+dbName)
+		_, err = conn.ExecContext(setup, "use "+dbName)
 		require.NoError(t, err)
 
 		for _, tc := range []struct {
@@ -65,6 +69,8 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 			{"linear_hash", "partition by linear hash(id) partitions 4"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
 				tbl := "t_" + tc.name
 				_, err := conn.ExecContext(ctx, fmt.Sprintf(
 					"create table %s (id int auto_increment primary key, v int) %s",
@@ -154,6 +160,8 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 			{"tinyint_key", "partition by key(id) partitions 2"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
 				ctrl := "ctrl_" + tc.name
 				resized := "res_" + tc.name
 				_, err := conn.ExecContext(ctx, fmt.Sprintf(
@@ -198,6 +206,8 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 			})
 		}
 
+		ctx, stop := context.WithTimeout(t.Context(), timeout)
+		defer stop()
 		// 6. Initial AUTO_INCREMENT table option and explicit high-ID deletion.
 		_, err = conn.ExecContext(ctx,
 			"create table t_seed (id int auto_increment primary key, v int) auto_increment = 50 partition by hash(id) partitions 2")

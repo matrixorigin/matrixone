@@ -25,10 +25,11 @@ import (
 )
 
 // secondaryIndexPrefixRanges adds physical bounds after a contiguous equality
-// prefix. The original SQL filters remain authoritative on both scans.
+// prefix. The final part is stored in SERIAL_FULL even when it is the
+// implicit PK suffix. Keep the original SQL filters on both scans.
 func (builder *QueryBuilder) secondaryIndexPrefixRanges(idx *plan.IndexDef, scan, indexScan *plan.Node, equalityFilters []int32, colMap map[[2]int32]*plan.Expr) []*plan.Expr {
 	if idx == nil || idx.Unique || scan == nil || scan.TableDef == nil || len(scan.BindingTags) == 0 ||
-		indexScan == nil || len(indexScan.BindingTags) == 0 || len(indexScan.FilterList) == 0 || len(equalityFilters) == 0 || len(equalityFilters) >= len(idx.Parts)-1 {
+		indexScan == nil || len(indexScan.BindingTags) == 0 || len(indexScan.FilterList) == 0 || len(equalityFilters) == 0 || len(equalityFilters) >= len(idx.Parts) {
 		return nil
 	}
 	lookup := indexScan.FilterList[0].GetF()
@@ -60,9 +61,6 @@ func (builder *QueryBuilder) secondaryIndexPrefixRanges(idx *plan.IndexDef, scan
 			return nil
 		}
 		typ := scan.TableDef.Cols[pos].Typ
-		if _, _, ok := integerTypeWidth(types.T(typ.Id)); !ok {
-			return nil
-		}
 		eq := scan.FilterList[filterID].GetF()
 		if !hasNonNilFunctionArgs(eq, 2) || eq.Func.ObjName != "=" {
 			return nil
@@ -70,6 +68,9 @@ func (builder *QueryBuilder) secondaryIndexPrefixRanges(idx *plan.IndexDef, scan
 		col := eq.Args[0].GetCol()
 		if col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos != pos ||
 			!safeValue(eq.Args[1], typ) || !safeValue(serial.Args[i], typ) {
+			return nil
+		}
+		if _, _, integer := integerTypeWidth(types.T(typ.Id)); !integer && !staticEnumOrdinal(typ, eq.Args[1]) {
 			return nil
 		}
 	}
@@ -279,6 +280,17 @@ func serialFullArgs(expr *plan.Expr) []*plan.Expr {
 		return nil
 	}
 	return fn.Args
+}
+
+// Only an already-bound ordinal can extend a prefix. Text comparison and
+// conversion remain the binder's responsibility.
+func staticEnumOrdinal(typ plan.Type, value *plan.Expr) bool {
+	if !isEnumPlanType(&typ) || value == nil || !isSameColumnType(typ, value.Typ) {
+		return false
+	}
+	lit := value.GetLit()
+	_, ok := lit.GetValue().(*plan.Literal_EnumVal)
+	return ok && !lit.Isnull && lit.Src == nil
 }
 
 func staticIntegerLiteral(expr *plan.Expr) bool {

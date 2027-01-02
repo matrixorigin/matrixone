@@ -32,8 +32,12 @@ ENGINE = "pkg/vm/engine/test"
 BATCHES = {ENGINE: 4, "pkg/embed": 6, "pkg/tests/issues": 6,
            "pkg/tests/issues/isolated": 4, "pkg/tests/dml": 2}
 # Each of these owns a second topology or restarts its own cluster. Do not
-# keep the shared three-CN fixture alive for the duration of either test.
-PRIVATE = {"TestDataBranchDatabaseMutableTail", "TestCloneKeepsCallerSISnapshotAcrossCNs"}
+# keep the shared three-CN fixture alive for the duration of these tests.
+PRIVATE = {
+    "TestDataBranchDatabaseMutableTail",
+    "TestCloneKeepsCallerSISnapshotAcrossCNs",
+    "TestShowMetaWire",
+}
 
 
 def log(message):

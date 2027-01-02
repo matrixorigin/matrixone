@@ -28,27 +28,37 @@ import (
 
 func TestAlterCopyAddConstraintsWire(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		const timeout = 3 * time.Minute
+		setup, cancel := context.WithTimeout(t.Context(), timeout)
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?charset=utf8mb4&timeout=10s&readTimeout=45s&writeTimeout=45s", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
+		conn, err := db.Conn(setup)
 		require.NoError(t, err)
 		defer conn.Close()
-		s := renameIndexSession{ctx, conn}
+		s := renameIndexSession{setup, conn}
 		s.exec(t, "create database copy_add_constraints")
 		defer func() {
-			s.exec(t, "drop database copy_add_constraints")
+			ctx, stop := context.WithTimeout(t.Context(), timeout)
+			defer stop()
+			mustExecAll(t, ctx, conn, "drop database copy_add_constraints")
 			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_tables where reldatabase='copy_add_constraints'"))
 			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name='copy_add_constraints' or refer_db_name='copy_add_constraints'"))
 		}()
 		s.exec(t, "use copy_add_constraints")
 		s.exec(t, "create table c_other(id int primary key)")
 		s.exec(t, "insert into c_other values(5),(6)")
-		t.Run("SQL-D01", func(t *testing.T) {
+		run := func(name string, check func(*testing.T, context.Context, renameIndexSession)) {
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				check(t, ctx, renameIndexSession{ctx, conn})
+			})
+		}
+		run("SQL-D01", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table c_target(id int primary key,a int,b int,c varchar(10),d int)")
 			s.exec(t, "insert into c_target values(1,10,20,'old',30)")
 			s.exec(t, "ALTER TABLE c_target MODIFY b BIGINT FIRST, ADD x INT DEFAULT 5 AFTER a, CHANGE c cc VARCHAR(40) AFTER x, DROP COLUMN d, ADD INDEX ix(x), ADD CONSTRAINT c_fk FOREIGN KEY(x) REFERENCES c_other(id)")
@@ -61,7 +71,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			s.exec(t, "delete from c_target where id=1")
 			require.Equal(t, []int{2}, queryIntList(t, ctx, conn, "select id from c_target force index(ix) where x=5"))
 		})
-		t.Run("composite locator", func(t *testing.T) {
+		run("composite locator", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table cp(a int,b int,u int,v int,p int,primary key(a,b),unique key ux(u),key ix(v),constraint old_fk foreign key(p) references c_other(id))")
 			s.exec(t, "insert into cp values(1,1,101,201,5),(2,2,102,202,6)")
 			s.exec(t, "prepare lookup_cp from 'select a from cp force index(ux) where u=?'")
@@ -81,7 +91,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "update cp set extra=99 where a=1")
 			requireMySQLCode(t, err, 1452, "new FK")
 		})
-		t.Run("self with new unique", func(t *testing.T) {
+		run("self with new unique", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table self_unique(id int primary key, parent_code int, ref_code int)")
 			s.exec(t, "insert into self_unique values(1,10,null),(2,20,10)")
 			s.exec(t, "alter table self_unique add constraint fk_self foreign key(ref_code) references self_unique(parent_code), add unique key uq_parent(parent_code), add column note int")
@@ -91,7 +101,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "delete from self_unique where id=1")
 			requireMySQLCode(t, err, 1451, "self parent protection")
 		})
-		t.Run("external composite quoted and action rules", func(t *testing.T) {
+		run("external composite quoted and action rules", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table `p``arent`(`a``key` int,b int,primary key(`a``key`,b))")
 			s.exec(t, "insert into `p``arent` values(5,6)")
 			s.exec(t, "create table `c``hild`(id int primary key)")
@@ -104,7 +114,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			requireMySQLCode(t, err, 1451, "new parent back reference")
 		})
 
-		t.Run("prefix and generated", func(t *testing.T) {
+		run("prefix and generated", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table gp(id int primary key, b binary(8), v int, g int as (v+1) stored, key g_old(g))")
 			s.exec(t, "insert into gp(id,b,v) values(1,'abcd',8),(2,'xyzz',9)")
 			s.exec(t, "alter table gp add unique index bx(b(2)), add column extra int, rename index g_old to gx")
@@ -113,7 +123,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "insert into gp(id,b,v) values(3,'abxy',11)")
 			requireMySQLCode(t, err, 1062, "binary prefix unique")
 		})
-		t.Run("Unicode unique and duplicate rollback", func(t *testing.T) {
+		run("Unicode unique and duplicate rollback", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table uc(id int primary key, name varchar(30) collate utf8mb4_unicode_ci)")
 			s.exec(t, "insert into uc values(1,'Alice'),(2,'Bob')")
 			s.exec(t, "alter table uc add column extra int, add unique index uc_name(name)")
@@ -128,7 +138,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			require.Equal(t, []int{1, 2}, queryIntList(t, ctx, conn, "select id from dup order by id"))
 		})
 
-		t.Run("plugin", func(t *testing.T) {
+		run("plugin", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "set experimental_fulltext_index=1")
 			defer s.exec(t, "set experimental_fulltext_index=0")
 			s.exec(t, "create table docs(id bigint primary key, body text)")
@@ -137,7 +147,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from docs where match(body) against('alpha') order by id"))
 		})
 
-		t.Run("ivfflat rebuilt once", func(t *testing.T) {
+		run("ivfflat rebuilt once", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "set experimental_ivf_index=1")
 			defer s.exec(t, "set experimental_ivf_index=0")
 			s.exec(t, "create table ivf_docs(id bigint primary key, embedding vecf32(3))")
@@ -148,7 +158,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from ivf_docs order by l2_distance(embedding,'[1,0,0]') limit 1"))
 		})
 
-		t.Run("rollback", func(t *testing.T) {
+		run("rollback", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table broken(id int primary key, p int, key old_ix(p), constraint preserved_fk foreign key(p) references c_other(id))")
 			s.exec(t, "insert into broken values(1,5)")
 			before := queryAllRowsStrings(t, ctx, conn, "show create table broken")
@@ -160,7 +170,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "update broken set p=99 where id=1")
 			requireMySQLCode(t, err, 1452, "original FK after rejected COPY")
 		})
-		t.Run("foreign key orders", func(t *testing.T) {
+		run("foreign key orders", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			for i, clause := range []string{"add column x int default 5, add constraint fk foreign key(x) references c_other(id)", "add constraint fk foreign key(x) references c_other(id), add column x int default 5"} {
 				tbl := fmt.Sprintf("fk_order_%d", i)
 				s.exec(t, "create table "+tbl+"(id int primary key)")
@@ -169,7 +179,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 				require.Equal(t, []int{5}, queryIntList(t, ctx, conn, "select x from "+tbl))
 			}
 		})
-		t.Run("self composite quoted", func(t *testing.T) {
+		run("self composite quoted", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table `self``ref`(a int,b int,primary key(a,b))")
 			s.exec(t, "insert into `self``ref` values(5,6)")
 			s.exec(t, "alter table `self``ref` add constraint `f``k` foreign key(`x``1`,y) references `self``ref`(a,b) on delete no action on update restrict, add column `x``1` int default 5, add column y int default 6")
@@ -177,7 +187,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "insert into `self``ref` values(7,8,99,6)")
 			requireMySQLCode(t, err, 1452, "self FK")
 		})
-		t.Run("R2 drop primary", func(t *testing.T) {
+		run("R2 drop primary", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			for i, clause := range []string{"drop primary key, add index ix(v)", "drop column id, add index ix(v)", "drop primary key, add unique index ix(v)"} {
 				t.Run(clause, func(t *testing.T) {
 					table := fmt.Sprintf("drop_pk_%d", i)
@@ -188,7 +198,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 				})
 			}
 		})
-		t.Run("R2 visibility", func(t *testing.T) {
+		run("R2 visibility", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			for i, partition := range []string{"", " partition by hash(id) partitions 2"} {
 				table := fmt.Sprintf("visible_%d", i)
 				s.exec(t, "create table "+table+"(id int primary key,v int,key old_v(v))"+partition)
@@ -201,7 +211,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			s.exec(t, "alter table invisible_ft algorithm=copy, add fulltext index ft(body) invisible")
 			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select max(is_visible) from mo_catalog.mo_indexes where table_id="+renameTableID("invisible_ft")+" and name='ft'"))
 		})
-		t.Run("R2 add rename order", func(t *testing.T) {
+		run("R2 add rename order", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table ix_order(id int primary key,v int)")
 			s.exec(t, "alter table ix_order add column x int, add index ix(x), rename index ix to `Ix2``name`")
 			require.Contains(t, queryAllRowsStrings(t, ctx, conn, "show create table ix_order")[0][1], "`Ix2``name`")
@@ -209,14 +219,14 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			s.exec(t, "alter table ix_order algorithm=copy, rename index ix3 to ix_old, add index ix3(v)")
 			require.Equal(t, []int{3}, queryIntList(t, ctx, conn, "select count(distinct name) from mo_catalog.mo_indexes where table_id="+renameTableID("ix_order")+" and name in ('Ix2`name','ix3','ix_old')"))
 		})
-		t.Run("R2 duplicate add rename", func(t *testing.T) {
+		run("R2 duplicate add rename", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table ix_dup(id int primary key,v int,key ix(v))")
 			before := queryAllRowsStrings(t, ctx, conn, "show create table ix_dup")
 			_, err := conn.ExecContext(ctx, "alter table ix_dup add column x int, add index ix(x), rename index ix to ix_old")
 			requireMySQLCode(t, err, 1061, "duplicate index before rename")
 			require.Equal(t, before, queryAllRowsStrings(t, ctx, conn, "show create table ix_dup"))
 		})
-		t.Run("R2 duplicate before lower drop", func(t *testing.T) {
+		run("R2 duplicate before lower drop", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table ix_lower(id int primary key,s varchar(20),key low_s ((lower(s))))")
 			before := queryAllRowsStrings(t, ctx, conn, "show create table ix_lower")
 			_, err := conn.ExecContext(ctx, "alter table ix_lower add index low_s(s), drop index low_s")
@@ -225,7 +235,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			s.exec(t, "alter table ix_lower drop index low_s, drop column s, add index low_s(id)")
 		})
 
-		t.Run("R3 inline unique names", func(t *testing.T) {
+		run("R3 inline unique names", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			for i, tc := range []struct {
 				name, ddl, clauses       string
 				ordinary, unique, column string
@@ -276,7 +286,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 				require.Equal(t, before, queryAllRowsStrings(t, ctx, conn, "show create table inline_dup"))
 			})
 		})
-		t.Run("R2 cross database foreign keys", func(t *testing.T) {
+		run("R2 cross database foreign keys", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create database copy_add_constraints_target")
 			defer s.exec(t, "drop database copy_add_constraints_target")
 			s.exec(t, "create table copy_add_constraints_target.parent(id int primary key)")
@@ -288,7 +298,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "insert into copy_add_constraints_target.child values(2,99)")
 			requireMySQLCode(t, err, 1452, "cross db FK")
 		})
-		t.Run("R2 cross database self reference", func(t *testing.T) {
+		run("R2 cross database self reference", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create database copy_add_constraints_self")
 			defer s.exec(t, "drop database copy_add_constraints_self")
 			s.exec(t, "create table copy_add_constraints_self.child(id int primary key)")
@@ -298,12 +308,12 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err := conn.ExecContext(ctx, "insert into copy_add_constraints_self.child values(2,99)")
 			requireMySQLCode(t, err, 1452, "cross db self FK")
 		})
-		t.Run("R4 index spelling", func(t *testing.T) {
+		run("R4 index spelling", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table index_spelling(id int primary key,v int)")
 			s.exec(t, "alter table index_spelling algorithm=copy, add index MiXeD(v), add index rename_me(v), rename index rename_me to Renamed")
 			require.ElementsMatch(t, [][]string{{"mixed"}, {"Renamed"}}, queryAllRowsStrings(t, ctx, conn, "select distinct name from mo_catalog.mo_indexes where table_id="+renameTableID("index_spelling")+" and lower(name) in ('mixed','renamed')"))
 		})
-		t.Run("R4 target schema foreign keys", func(t *testing.T) {
+		run("R4 target schema foreign keys", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			const target = "copy_add_constraints_r4"
 			s.exec(t, "create database "+target)
 			defer s.exec(t, "drop database "+target)
@@ -350,7 +360,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			}
 			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name='"+target+"'"))
 		})
-		t.Run("R2 experimental gate", func(t *testing.T) {
+		run("R2 experimental gate", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "set experimental_hnsw_index=0")
 			s.exec(t, "create table gated(id bigint primary key,v vecf32(3),v2 vecf32(3))")
 			s.exec(t, "insert into gated values(1,'[1,2,3]','[3,2,1]')")
@@ -371,7 +381,7 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			s.exec(t, "alter table gated algorithm=copy, rename index ix to retained_ix")
 			require.Contains(t, queryAllRowsStrings(t, ctx, conn, "show create table gated")[0][1], "retained_ix")
 		})
-		t.Run("R2 FK validation", func(t *testing.T) {
+		run("R2 FK validation", func(t *testing.T, ctx context.Context, s renameIndexSession) {
 			s.exec(t, "create table fk_rename(id int primary key)")
 			s.exec(t, "alter table fk_rename algorithm=copy, rename to fk_renamed, add column x int default 5, add constraint fk foreign key(x) references c_other(id)")
 			_, err := conn.ExecContext(ctx, "insert into fk_renamed values(1,99)")
@@ -385,6 +395,8 @@ func TestAlterCopyAddConstraintsWire(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "alter table fk_temp algorithm=copy, add column x int, add constraint fk foreign key(x) references c_other(id)")
 			require.Error(t, err)
 		})
+		ctx, stop := context.WithTimeout(t.Context(), timeout)
+		defer stop()
 		require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_tables where reldatabase=database() and relname like '%copy_%'"))
 		require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name=database() and table_name like '%copy_%'"))
 
