@@ -75,4 +75,15 @@ SELECT id,
 FROM t_cmp_expr
 ORDER BY id;
 
+-- Signed zero compares numerically, including constant-folded inline vectors.
+SELECT CAST('[-0,1]' AS VECF32(2)) = CAST('[0,1]' AS VECF32(2)) AS eq,
+       CAST('[-0,1]' AS VECF32(2)) <> CAST('[0,1]' AS VECF32(2)) AS ne,
+       CAST('[-0,1]' AS VECF32(2)) <=> CAST('[0,1]' AS VECF32(2)) AS null_safe;
+SELECT 1 AS kept WHERE CAST('[-0,1]' AS VECF64(2)) = CAST('[0,1]' AS VECF64(2));
+
+CREATE TABLE t_cmp_bit(id INT, a BIT(64), b BIT(64));
+INSERT INTO t_cmp_bit VALUES (1,0,0),(2,18446744073709551615,1),(3,NULL,2);
+SELECT id, a = b AS eq, a <> b AS ne, a <=> b AS null_safe FROM t_cmp_bit ORDER BY id;
+SELECT id FROM t_cmp_bit WHERE a <> b ORDER BY id;
+
 DROP DATABASE mysql_compat_comparison_expr;
