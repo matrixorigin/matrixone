@@ -77,7 +77,8 @@ func TestGetErrorMsg(t *testing.T) {
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -186,7 +187,8 @@ func newISCPFixture(t *testing.T, opts testutil.TestOptions) *iscpFixture {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
 	sqlCtx, stop := context.WithTimeout(ctx, 5*time.Minute)
 	t.Cleanup(stop)
-	cn, tn, agent, _ := testutil.CreateEngines(ctx, opts, t)
+	cn, tn, agent, engineMP := testutil.CreateEngines(ctx, opts, t)
+	t.Cleanup(func() { mpool.DeleteMPool(engineMP) })
 	t.Cleanup(func() {
 		cn.Close(ctx)
 		tn.Close(true)
@@ -212,6 +214,7 @@ func (f *iscpFixture) registerSourceJob(name string) types.TS {
 	f.t.Helper()
 	txn, err := f.cn.NewTxnOperator(f.ctx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(f.t, err)
+	defer rollbackActiveEngineTxn(f.t, f.ctx, txn)
 	ok, err := iscp.RegisterJob(f.ctx, "", txn, cnConsumerSpec(), sourceJob(name), false)
 	require.NoError(f.t, err)
 	require.True(f.t, ok)
@@ -223,6 +226,7 @@ func (f *iscpFixture) appendSource(bat *containers.Batch) types.TS {
 	f.t.Helper()
 	_, rel, txn, err := f.cn.GetTable(f.sqlCtx, "srcdb", "src_table")
 	require.NoError(f.t, err)
+	defer rollbackActiveEngineTxn(f.t, f.sqlCtx, txn)
 	require.NoError(f.t, rel.Write(f.sqlCtx, containers.ToCNBatch(bat)))
 	require.NoError(f.t, txn.Commit(f.sqlCtx))
 	return types.TimestampToTS(txn.Txn().CommitTS)
@@ -288,7 +292,7 @@ func TestFlushErrorMsg(t *testing.T) {
 	require.NoError(t, err)
 	txn, err := f.cn.GetTxnClient().New(f.sqlCtx, f.cn.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
-	defer txn.Rollback(f.sqlCtx)
+	defer rollbackActiveEngineTxn(t, f.sqlCtx, txn)
 	require.NoError(t, f.cn.Engine.New(f.sqlCtx, txn))
 	result, err := iscp.ExecWithResult(f.sqlCtx, "select job_state, watermark, job_status from mo_catalog.mo_iscp_log where table_id = 1 and job_name = 'test' and job_id = 1", "", txn)
 	require.NoError(t, err)
@@ -331,7 +335,8 @@ func checkChangesAfterDelete(t *testing.T, cols int, compact bool) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -509,8 +514,7 @@ func checkCompactedChanges(t *testing.T, opts *options.Options, readSnapshot boo
 	t.Helper()
 	catalog.SetupDefines("")
 	const databaseName, tableName = "db1", "test1"
-	p := testutil.InitEnginePack(testutil.TestOptions{TaeEngineOptions: opts}, t)
-	defer p.Close()
+	p := newVisibilityTestPack(t, testutil.TestOptions{TaeEngineOptions: opts})
 	ctx, db := p.Ctx, p.T.GetDB()
 	start := db.TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(23, 9)
@@ -521,21 +525,22 @@ func checkCompactedChanges(t *testing.T, opts *options.Options, readSnapshot boo
 
 	_, _, err := p.D.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
 	require.NoError(t, err)
-	txn, rel := testutil2.GetRelation(t, catalog.System_Account, db, databaseName, tableName)
-	require.NoError(t, rel.Append(ctx, bat))
-	require.NoError(t, txn.Commit(ctx))
+	withVisibilityRelation(t, p.Ctx, p.T, databaseName, tableName, func(rel handle.Relation) {
+		require.NoError(t, rel.Append(ctx, bat))
+	})
 
-	txn, rel = testutil2.GetRelation(t, catalog.System_Account, db, databaseName, tableName)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	iter := rel.MakeObjectIt(false)
+	var id *common.ID
 	deletedRows := 0
-	for iter.Next() {
-		require.NoError(t, rel.RangeDelete(iter.GetObject().Fingerprint(), 0, 0, handle.DT_Normal))
-		deletedRows++
-	}
-	iter.Close()
-	require.Positive(t, deletedRows)
-	require.NoError(t, txn.Commit(ctx))
+	withVisibilityRelation(t, p.Ctx, p.T, databaseName, tableName, func(rel handle.Relation) {
+		id = rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
+		iter := rel.MakeObjectIt(false)
+		defer iter.Close()
+		for iter.Next() {
+			require.NoError(t, rel.RangeDelete(iter.GetObject().Fingerprint(), 0, 0, handle.DT_Normal))
+			deletedRows++
+		}
+		require.Positive(t, deletedRows)
+	})
 
 	testutil2.CompactBlocks(t, catalog.System_Account, db, databaseName, schema, false)
 	require.NoError(t, p.D.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false))
@@ -579,6 +584,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -654,6 +660,7 @@ func TestChangesHandle4(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -734,7 +741,8 @@ func checkChangesDuringFlush(t *testing.T, compact bool) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
 	opts := config.WithLongScanAndCKPOpts(nil)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -801,7 +809,8 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
 	opts := config.WithLongScanAndCKPOpts(nil)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{TaeEngineOptions: opts}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -849,10 +858,14 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	assert.NoError(t, err)
 
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
-		_, err = rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
+		h, err := rel.CollectChanges(ctx, startTS, taeHandler.GetDB().TxnMgr.Now(), true, mp)
+		if h != nil {
+			defer func() { assert.NoError(t, h.Close()) }()
+		}
 		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrStaleRead))
 
 	}
@@ -885,6 +898,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 	schema.Name = tableName
 
 	disttaeEngine, taeEngine, rpcAgent, mp = testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(mp)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeEngine.Close(true)
@@ -926,23 +940,24 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 	// check partition state, before flush
 	{
 
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
-		handle, err := rel.CollectChanges(ctx, startTS, taeEngine.GetDB().TxnMgr.Now(), true, mp)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 		require.NoError(t, err)
-		defer func() { require.NoError(t, handle.Close()) }()
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
+		changes, err := rel.CollectChanges(ctx, startTS, taeEngine.GetDB().TxnMgr.Now(), true, mp)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, changes.Close()) }()
 		{
-			txn, dnRel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
-			iter := dnRel.MakeObjectItOnSnap(false)
-			objs := make([]*catalog2.ObjectEntry, 0)
-			for iter.Next() {
-				obj := iter.GetObject().GetMeta().(*catalog2.ObjectEntry)
-				if obj.ObjectStats.GetCNCreated() {
-					objs = append(objs, obj)
+			var objs []*catalog2.ObjectEntry
+			withVisibilityRelation(t, ctx, taeEngine, databaseName, tableName, func(dnRel handle.Relation) {
+				iter := dnRel.MakeObjectItOnSnap(false)
+				defer iter.Close()
+				for iter.Next() {
+					obj := iter.GetObject().GetMeta().(*catalog2.ObjectEntry)
+					if obj.ObjectStats.GetCNCreated() {
+						objs = append(objs, obj)
+					}
 				}
-			}
-			iter.Close()
-			require.NoError(t, txn.Commit(ctx))
+			})
 			require.Len(t, objs, 1, "the committed batch must be one CN-created object")
 			require.EqualValues(t, rowsCount, objs[0].ObjectStats.Rows())
 			require.EqualValues(t, 2, objs[0].ObjectStats.BlkCnt(), "the CN object must have two blocks")
@@ -963,7 +978,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 			_, err = writer.WriteEnd(ctx)
 			assert.NoError(t, err)
 		}
-		data, tombstone, _, err := handle.Next(ctx, mp)
+		data, tombstone, _, err := changes.Next(ctx, mp)
 		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
 		assert.Nil(t, tombstone)
 		assert.Nil(t, data)
@@ -990,7 +1005,8 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1066,7 +1082,8 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1094,27 +1111,27 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	}
 
 	deleteFn := func() {
-		txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-		schema := rel.GetMeta().(*catalog2.TableEntry).GetLastestSchemaLocked(false)
-		pkIdx := schema.GetPrimaryKey().Idx
-		rowIDIdx := schema.GetColIdx(catalog2.PhyAddrColumnName)
-		it := rel.MakeObjectIt(false)
-		for it.Next() {
-			blk := it.GetObject()
-			defer blk.Close()
-			blkCnt := uint16(blk.BlkCnt())
-			for i := uint16(0); i < blkCnt; i++ {
-				var view *containers.Batch
-				err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
-				assert.NoError(t, err)
-				defer view.Close()
-				view.Compact()
-				err = rel.DeleteByPhyAddrKeys(view.Vecs[0], view.Vecs[1], handle.DT_Normal)
-				assert.NoError(t, err)
+		withVisibilityRelation(t, ctx, taeHandler, databaseName, tableName, func(rel handle.Relation) {
+			schema := rel.GetMeta().(*catalog2.TableEntry).GetLastestSchemaLocked(false)
+			pkIdx := schema.GetPrimaryKey().Idx
+			rowIDIdx := schema.GetColIdx(catalog2.PhyAddrColumnName)
+			it := rel.MakeObjectIt(false)
+			defer it.Close()
+			for it.Next() {
+				blk := it.GetObject()
+				defer blk.Close()
+				blkCnt := uint16(blk.BlkCnt())
+				for i := uint16(0); i < blkCnt; i++ {
+					var view *containers.Batch
+					err := blk.HybridScan(ctx, &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
+					require.NoError(t, err)
+					defer view.Close()
+					view.Compact()
+					err = rel.DeleteByPhyAddrKeys(view.Vecs[0], view.Vecs[1], handle.DT_Normal)
+					require.NoError(t, err)
+				}
 			}
-		}
-		err := txn.Commit(context.Background())
-		assert.NoError(t, err)
+		})
 	}
 
 	appendFn()
@@ -1154,7 +1171,8 @@ func TestChangesHandle7(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -1203,7 +1221,8 @@ func TestPartitionChangesHandle(t *testing.T) {
 	)
 
 	engineCtx := defines.AttachAccountId(t.Context(), accountId)
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(engineCtx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(engineCtx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(engineCtx)
 		taeHandler.Close(true)
@@ -2855,7 +2874,8 @@ func TestCancelIteration1(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -2941,7 +2961,8 @@ func TestCancelIteration2(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -3571,7 +3592,8 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -3664,12 +3686,16 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 	// Try to collect changes from t1 (which is now before the available checkpoint range)
 	// This should trigger the stale read error at line 223-226
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		// Try to collect changes starting from a time that's been GC'd
 		// Since t1.Prev() < t2 (minTS of checkpoint entry), this should trigger the stale read error
 		handle, err := rel.CollectChanges(ctx, t1.Prev(), t3.Next(), true, mp)
+		if handle != nil {
+			defer func() { assert.NoError(t, handle.Close()) }()
+		}
 
 		// We expect either:
 		// 1. An error during CollectChanges (stale read error)
@@ -3701,9 +3727,6 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 			}
 			// We expect to get the stale read error
 			assert.True(t, gotError, "Expected to encounter stale read error")
-			if handle != nil {
-				handle.Close()
-			}
 		}
 	}
 }
@@ -3736,7 +3759,8 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -3821,8 +3845,9 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 	// when nextFrom == gckp2End, it will return GCKP1 instead of GCKP2
 	// This causes getNextChangeHandle to get the wrong checkpoint entry range
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		// Start reading from just before t1, which will cause nextFrom to be around gckp2End
 		// The bug occurs when the code tries to find the right checkpoint for a timestamp
@@ -3832,12 +3857,13 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 
 		handle, err := rel.CollectChanges(ctx, readFromTS, readToTS, false, mp)
 
-		assert.NoError(t, err)
-		assert.NotNil(t, handle)
+		require.NoError(t, err)
+		require.NotNil(t, handle)
+		defer func() { assert.NoError(t, handle.Close()) }()
 
 		for {
 			data, tombstone, _, err := handle.Next(ctx, mp)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			if data != nil {
 				data.Clean(mp)
 			}
@@ -3967,7 +3993,8 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -4045,8 +4072,9 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 	defer ssStub.Reset()
 
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		readToTS := taeHandler.GetDB().TxnMgr.Now()
 		handle, err := rel.CollectChanges(ctx, t1.Prev(), readToTS, false, mp)
@@ -4074,7 +4102,8 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -4146,8 +4175,9 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 	defer ssStub.Reset()
 
 	{
-		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
-		require.Nil(t, err)
+		_, rel, readTxn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
+		require.NoError(t, err)
+		defer rollbackActiveEngineTxn(t, ctx, readTxn)
 
 		readToTS := taeHandler.GetDB().TxnMgr.Now()
 		handle, err := rel.CollectChanges(ctx, t1.Prev(), readToTS, false, mp)

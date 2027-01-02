@@ -37,6 +37,7 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -54,8 +55,7 @@ func newStarCountTable(t *testing.T, pk int, options testutil.TestOptions, batch
 	if options.Timeout == 0 {
 		options.Timeout = time.Minute
 	}
-	p := testutil.InitEnginePack(options, t)
-	t.Cleanup(p.Close)
+	p := newVisibilityTestPack(t, options)
 	schema := catalog2.MockSchemaAll(3, pk)
 	schema.Name = "test_table"
 	table := &starCountTable{t, p, schema}
@@ -78,7 +78,7 @@ func newStarCountTable(t *testing.T, pk int, options testutil.TestOptions, batch
 func rollbackActiveEngineTxn(t *testing.T, ctx context.Context, txn client.TxnOperator) {
 	t.Helper()
 	if txn.Status() == pbtxn.TxnStatus_Active {
-		assert.NoError(t, txn.Rollback(ctx))
+		rollbackWorkspaceTestTxn(t, context.WithoutCancel(ctx), txn.Rollback)
 	}
 }
 
@@ -319,8 +319,7 @@ func assertWorkspaceHasPersistedTombstones(
 // the changes being counted by the test.
 func newStarCountDeleteTable(t *testing.T, pk int) *starCountTable {
 	t.Helper()
-	p := testutil.InitEnginePack(testutil.TestOptions{}, t)
-	t.Cleanup(p.Close)
+	p := newVisibilityTestPack(t, testutil.TestOptions{})
 	schema := catalog2.MockSchemaAll(3, pk)
 	schema.Name = "test_table"
 	txn := p.StartCNTxn()
@@ -330,11 +329,11 @@ func newStarCountDeleteTable(t *testing.T, pk int) *starCountTable {
 	require.NoError(t, txn.Commit(p.Ctx))
 	require.NoError(t, p.D.SubscribeTable(p.Ctx, dbID, tableID, "db", schema.Name, false))
 
-	appendTxn, dst := testutil2.GetRelation(t, catalog.System_Account, p.T.GetDB(), "db", schema.Name)
 	bat := catalog2.MockBatch(schema, 100)
 	defer bat.Close()
-	require.NoError(t, dst.Append(p.Ctx, bat))
-	require.NoError(t, appendTxn.Commit(p.Ctx))
+	withVisibilityRelation(t, p.Ctx, p.T, "db", schema.Name, func(rel handle.Relation) {
+		require.NoError(t, rel.Append(p.Ctx, bat))
+	})
 	_, err := p.D.GetPartitionStateStats(p.Ctx, dbID, tableID)
 	require.NoError(t, err)
 	return &starCountTable{t, p, schema}
@@ -343,18 +342,16 @@ func newStarCountDeleteTable(t *testing.T, pk int) *starCountTable {
 func (s *starCountTable) committedBlock() types.Blockid {
 	t, p := s.t, s.p
 	t.Helper()
-	txn, rel := testutil2.GetRelation(t, catalog.System_Account, p.T.GetDB(), "db", s.schema.Name)
-	it := rel.MakeObjectIt(false)
 	var id types.Blockid
-	func() {
+	withVisibilityRelation(t, p.Ctx, p.T, "db", s.schema.Name, func(rel handle.Relation) {
+		it := rel.MakeObjectIt(false)
 		defer it.Close()
 		require.True(t, it.Next())
 		obj := it.GetObject()
 		require.EqualValues(t, 1, obj.BlkCnt())
 		id = objectio.NewBlockidWithObjectID(obj.GetMeta().(*catalog2.ObjectEntry).ID(), 0)
 		require.False(t, it.Next(), "expected the initial 100 rows in one block")
-	}()
-	require.NoError(t, txn.Commit(p.Ctx))
+	})
 	return id
 }
 
@@ -498,10 +495,9 @@ func TestStarCountMultipleDeletes(t *testing.T) {
 
 func newStarCountTransferTable(t *testing.T) *starCountTable {
 	t.Helper()
-	p := testutil.InitEnginePack(testutil.TestOptions{
+	p := newVisibilityTestPack(t, testutil.TestOptions{
 		TaeEngineOptions: config.WithLongScanAndCKPOpts(nil),
-	}, t)
-	t.Cleanup(p.Close)
+	})
 	schema := catalog2.MockSchemaEnhanced(1, 0, 2)
 	schema.Name = "test_table"
 	txn := p.StartCNTxn()
@@ -509,11 +505,11 @@ func newStarCountTransferTable(t *testing.T) *starCountTable {
 	p.CreateDBAndTable(txn, "db", schema)
 	require.NoError(t, txn.Commit(p.Ctx))
 
-	appendTxn, dst := testutil2.GetRelation(t, catalog.System_Account, p.T.GetDB(), "db", schema.Name)
 	bat := catalog2.MockBatch(schema, 10)
 	defer bat.Close()
-	require.NoError(t, dst.Append(p.Ctx, bat))
-	require.NoError(t, appendTxn.Commit(p.Ctx))
+	withVisibilityRelation(t, p.Ctx, p.T, "db", schema.Name, func(rel handle.Relation) {
+		require.NoError(t, rel.Append(p.Ctx, bat))
+	})
 	testutil2.CompactBlocks(t, 0, p.T.GetDB(), "db", schema, true)
 	return &starCountTable{t, p, schema}
 }
@@ -528,9 +524,13 @@ func (s *starCountTable) prepareTransfer() (client.TxnOperator, engine.Relation,
 	txn.GetWorkspace().StartStatement()
 	require.NoError(t, txn.GetWorkspace().IncrStatementID(p.Ctx, false))
 
-	readTxn, _, reader, err := testutil.GetTableTxnReader(p.Ctx, p.D, "db", s.schema.Name, nil, p.Mp, t)
+	_, readRel, readTxn, err := p.D.GetTable(p.Ctx, "db", s.schema.Name)
 	require.NoError(t, err)
 	defer rollbackActiveEngineTxn(t, p.Ctx, readTxn)
+	reader, err := testutil.GetRelationReader(p.Ctx, p.D, readTxn, readRel, nil, p.Mp, t)
+	require.NoError(t, err)
+	closeReader := closeReaderOnce(t, reader.Close)
+	defer closeReader()
 	ret := testutil.EmptyBatchFromSchema(s.schema)
 	defer ret.Clean(p.Mp)
 	rows := batch.NewWithSize(2)
@@ -552,7 +552,7 @@ func (s *starCountTable) prepareTransfer() (client.TxnOperator, engine.Relation,
 			require.NoError(t, rows.Vecs[1].UnionOne(ret.Vecs[0], int64(i), p.Mp))
 		}
 	}
-	require.NoError(t, reader.Close())
+	closeReader()
 	require.NoError(t, readTxn.Commit(p.Ctx))
 	require.Equal(t, 10, count)
 	rows.SetRowCount(rows.Vecs[0].Length())
@@ -597,6 +597,7 @@ func TestStarCountWithTransferredTombstones(t *testing.T) {
 	b := batch.NewWithSize(1)
 	b.Attrs = []string{catalog.ObjectMeta_ObjectStats}
 	b.Vecs[0] = vector.NewVec(types.T_text.ToType())
+	defer b.Clean(p.Mp)
 	require.NoError(t, vector.AppendBytes(b.Vecs[0], stats[0].Marshal(), false, p.Mp))
 	b.SetRowCount(1)
 	ws := txn.GetWorkspace().(*disttae.Transaction)
