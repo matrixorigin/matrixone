@@ -2885,11 +2885,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 				remapping.addColRef(globalRef)
 
 				typ := expr.Typ
-				if isBoundary, _ := isTimeWindowBoundary(expr); isBoundary {
-					typ = node.Timestamp.Typ
-					// NULL timestamps do not form a window, so every emitted
-					// boundary is a concrete timestamp.
-					typ.NotNullable = true
+				if isBoundary, name := isTimeWindowBoundary(expr); isBoundary {
+					typ = timeWindowOutputType(node.Timestamp.Typ, name)
 				} else {
 					typ.NotNullable =
 						exprProvenNotNullableFromInputs(expr, childProjList)
@@ -13979,53 +13976,21 @@ func updateTimeWindowBoundaryTypes(ctx *BindContext, boundaryType plan.Type) {
 		return
 	}
 	ctx.timeBoundaryType = &boundaryType
-	for _, expr := range ctx.times {
-		if isTimeWindowBoundaryExpr(ctx, expr) {
-			expr.Typ = boundaryType
+	for _, exprs := range [][]*plan.Expr{ctx.times, ctx.projects, ctx.results} {
+		for _, expr := range exprs {
+			col := expr.GetCol()
+			if col == nil {
+				continue
+			}
+			// A repeated projection can refer to the boundary by slot alone.
+			if col.RelPos == ctx.timeTag && col.ColPos >= 0 && int(col.ColPos) < len(ctx.times) {
+				col = ctx.times[col.ColPos].GetCol()
+			}
+			if col != nil && (col.Name == TimeWindowStart || col.Name == TimeWindowEnd) {
+				expr.Typ = timeWindowOutputType(boundaryType, col.Name)
+			}
 		}
 	}
-	for _, expr := range ctx.projects {
-		updateTimeWindowBoundaryType(ctx, expr, boundaryType)
-	}
-	for _, expr := range ctx.results {
-		updateTimeWindowBoundaryType(ctx, expr, boundaryType)
-	}
-}
-
-func updateTimeWindowBoundaryType(ctx *BindContext, expr *plan.Expr, boundaryType plan.Type) {
-	if isTimeWindowBoundaryExpr(ctx, expr) {
-		expr.Typ = boundaryType
-	}
-}
-
-func isTimeWindowBoundaryExpr(ctx *BindContext, expr *plan.Expr) bool {
-	if ctx == nil || expr == nil {
-		return false
-	}
-	col := expr.GetCol()
-	if col == nil {
-		return false
-	}
-	if col.Name == TimeWindowStart || col.Name == TimeWindowEnd {
-		return true
-	}
-	if col.RelPos != ctx.timeTag {
-		return false
-	}
-
-	// Repeated references to a time-window boundary are resolved through
-	// timeByAst and makeTimeWindowProjectionExpr. That projection carries only
-	// the time-tag/column position, not the boundary name. Resolve the carrier
-	// back through ctx.times so duplicate `_wstart`/`_wend` expressions receive
-	// the same type as their first occurrence. Other time-window aggregates are
-	// function expressions in ctx.times and therefore remain unaffected.
-	if col.ColPos < 0 || int(col.ColPos) >= len(ctx.times) {
-		return false
-	}
-	carrier := ctx.times[col.ColPos]
-	carrierCol := carrier.GetCol()
-	return carrierCol != nil &&
-		(carrierCol.Name == TimeWindowStart || carrierCol.Name == TimeWindowEnd)
 }
 
 func (builder *QueryBuilder) bindTimeWindow(
