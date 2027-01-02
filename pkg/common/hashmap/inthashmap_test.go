@@ -437,145 +437,42 @@ func TestIntHashMapInsertPlanRejectsWrongOrInvalidatedIterator(t *testing.T) {
 }
 
 func TestIntHashMap_Iterator(t *testing.T) {
-	{
-		m := mpool.MustNewZero()
+	t.Run("signed and unsigned duplicates", func(t *testing.T) {
+		m := newKeyPool(t)
 		mp, err := NewIntHashMap(false, m)
 		require.NoError(t, err)
-		rowCount := 10
-		vecs := []*vector.Vector{
-			newVector(rowCount, types.T_int32.ToType(), m, false, []int32{
-				-1, -1, -1, 2, 2, 2, 3, 3, 3, 4,
-			}),
-			newVector(rowCount, types.T_uint32.ToType(), m, false, []uint32{
-				1, 1, 1, 2, 2, 2, 3, 3, 3, 4,
-			}),
-		}
-		itr := mp.NewIterator()
-		vs, _, err := itr.Insert(0, rowCount, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 1, 1, 2, 2, 2, 3, 3, 3, 4}, vs)
-		vs, _, err = itr.Find(0, rowCount, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 1, 1, 2, 2, 2, 3, 3, 3, 4}, vs)
-		for _, vec := range vecs {
-			vec.Free(m)
-		}
-		mp.Free()
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}
-	{
-		m := mpool.MustNewZero()
-		mp, err := NewIntHashMap(true, m)
-		require.NoError(t, err)
-		ts := []types.Type{
-			types.New(types.T_int8, 0, 0),
-			types.New(types.T_int16, 0, 0),
-		}
-		vecs := newVectorsWithNull(ts, false, Rows, m)
-		itr := mp.NewIterator()
-		vs, _, err := itr.Insert(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 1, 3, 1, 4, 1, 5, 1, 6}, vs[:Rows])
-		vs, _, err = itr.Find(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 1, 3, 1, 4, 1, 5, 1, 6}, vs[:Rows])
-		for _, vec := range vecs {
-			vec.Free(m)
-		}
-		mp.Free()
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}
-	{
-		m := mpool.MustNewZero()
-		mp, err := NewIntHashMap(true, m)
-		require.NoError(t, err)
-		ts := []types.Type{
-			types.New(types.T_int64, 0, 0),
-		}
-		vecs := newVectorsWithNull(ts, false, Rows, m)
-		itr := mp.NewIterator()
-		vs, _, err := itr.Insert(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 1, 3, 1, 4, 1, 5, 1, 6}, vs[:Rows])
-		vs, _, err = itr.Find(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 1, 3, 1, 4, 1, 5, 1, 6}, vs[:Rows])
-		for _, vec := range vecs {
-			vec.Free(m)
-		}
-		mp.Free()
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}
-	{
-		m := mpool.MustNewZero()
-		mp, err := NewIntHashMap(true, m)
-		require.NoError(t, err)
-		ts := []types.Type{
-			types.New(types.T_char, 1, 0),
-		}
-		vecs := newVectorsWithNull(ts, false, Rows, m)
-		itr := mp.NewIterator()
-		vs, _, err := itr.Insert(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 1, 3, 1, 4, 1, 5, 1, 6}, vs[:Rows])
-		vs, _, err = itr.Find(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 1, 3, 1, 4, 1, 5, 1, 6}, vs[:Rows])
-		for _, vec := range vecs {
-			vec.Free(m)
-		}
-		mp.Free()
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}
-	{
-		m := mpool.MustNewZero()
-		mp, err := NewIntHashMap(true, m)
-		require.NoError(t, err)
-		ts := []types.Type{
-			types.New(types.T_char, 1, 0),
-		}
-		vecs := newVectors(ts, false, Rows, m)
-		itr := mp.NewIterator()
-		vs, _, err := itr.Insert(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, vs[:Rows])
-		vs, _, err = itr.Find(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, vs[:Rows])
-		for _, vec := range vecs {
-			vec.Free(m)
-		}
-		mp.Free()
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}
-	{
-		m := mpool.MustNewZero()
-		mp, err := NewIntHashMap(false, m)
-		require.NoError(t, err)
-		ts := []types.Type{
-			types.New(types.T_char, 1, 0),
-		}
-		vecs := newVectorsWithNull(ts, false, Rows, m)
-		itr := mp.NewIterator()
-		vs, _, err := itr.Insert(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{0, 1, 0, 2, 0, 3, 0, 4, 0, 5}, vs[:Rows])
-		vs, _, err = itr.Find(0, Rows, vecs)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{0, 1, 0, 2, 0, 3, 0, 4, 0, 5}, vs[:Rows])
-		for _, vec := range vecs {
-			vec.Free(m)
-		}
-		mp.Free()
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
+		defer mp.Free()
+		signed := fixedKeys(t, m, types.T_int32, []int32{-1, -1, -1, 2, 2, 2, 3, 3, 3, 4})
+		unsigned := fixedKeys(t, m, types.T_uint32, []uint32{1, 1, 1, 2, 2, 2, 3, 3, 3, 4})
+		vecs := []*vector.Vector{signed, unsigned}
+		checkIterator(t, mp.NewIterator(), vecs, []uint64{1, 1, 1, 2, 2, 2, 3, 3, 3, 4})
+	})
+	char := []types.Type{types.New(types.T_char, 1, 0)}
+	for _, tc := range []struct {
+		name                  string
+		keys                  []types.Type
+		hasNull, includeNulls bool
+		want                  []uint64
+	}{
+		{"mixed widths", []types.Type{types.T_int8.ToType(), types.T_int16.ToType()}, true, true, groupedIDs},
+		{"int64", []types.Type{types.T_int64.ToType()}, true, true, groupedIDs},
+		{"char group nulls", char, true, true, groupedIDs},
+		{"char without nulls", char, false, true, distinctIDs},
+		{"char skip nulls", char, true, false, skippedIDs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newKeyPool(t)
+			mp, err := NewIntHashMap(tc.includeNulls, m)
+			require.NoError(t, err)
+			defer mp.Free()
+			vecs := newVectors(t, tc.keys, tc.hasNull, Rows, m)
+			checkIterator(t, mp.NewIterator(), vecs, tc.want)
+		})
 	}
 }
 
 func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
-	m := mpool.MustNewZero()
-	defer func() {
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}()
+	m := newKeyPool(t)
 
 	t.Run("Empty Map", func(t *testing.T) {
 		mp, err := NewIntHashMap(false, m)
@@ -601,13 +498,8 @@ func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
 
 		rowCount := 1
 		vecs := []*vector.Vector{
-			newVector(rowCount, types.T_int64.ToType(), m, false, []int64{12345}),
+			fixedKeys(t, m, types.T_int64, []int64{12345}),
 		}
-		defer func() {
-			for _, vec := range vecs {
-				vec.Free(m)
-			}
-		}()
 
 		itr := mp.NewIterator()
 		vs, _, err := itr.Insert(0, rowCount, vecs)
@@ -641,12 +533,7 @@ func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
 			types.New(types.T_int32, 0, 0),
 			types.New(types.T_uint32, 0, 0),
 		}
-		vecs := newVectorsWithNull(ts, true, numElements, m) // Random data with nulls
-		defer func() {
-			for _, vec := range vecs {
-				vec.Free(m)
-			}
-		}()
+		vecs := randomNullableKeys(t, ts, numElements, m)
 
 		itr := mp.NewIterator()
 		originalVs, originalZvs, err := itr.Insert(0, numElements, vecs)

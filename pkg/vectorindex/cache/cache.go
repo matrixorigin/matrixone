@@ -66,6 +66,18 @@ const stalenessCheckEveryNTicks = 4
 // in seconds yet far from a busy loop. 0 (restore default) is unaffected.
 const MinStaleCheckInterval = time.Second
 
+const (
+	// refreshLoadRatio limits how often searches replace an outdated entry: it must have
+	// served for this many times as long as it took to load. An index with constant writes
+	// then spends at most about 1/11 of the time on loads, which searches have to wait for.
+	refreshLoadRatio = 10
+	// refreshRetryInterval is the time between two attempts to replace an entry, if one
+	// failed or the new generation does not fit beside the old one.
+	refreshRetryInterval = time.Second
+	// appendBuckets is the size of VectorIndexCache.appendedAt.
+	appendBuckets = 1 << 12
+)
+
 /*
    VectorIndexCache is the generalized cache structure for various algorithm types that share the VectorIndexSearchIf interface.
    Implement the VectorIndexSearchIf such as HnswSearch to able to use VectorIndexCache.
@@ -116,6 +128,10 @@ func (e retryableLoadError) Unwrap() error {
 // the case it exists for -- the cache itself tore the entry down underneath the caller -- and
 // lets every backend error propagate on the first attempt.
 var errIndexDestroyed = moerr.NewInvalidStateNoCtx("Index destroyed")
+
+// errEmptyGeneration reports that a refresh loaded a generation without data, which the cache
+// does not keep (see retireEmptyGeneration).
+var errEmptyGeneration = moerr.NewInternalErrorNoCtx("the new generation is empty")
 
 // NewRetryableLoadError marks a cache-internal load outcome that can be retried
 // after the exact failed entry is destroyed. Ordinary algorithm load errors,
@@ -274,6 +290,7 @@ type loadObservationFinisher interface {
 // that reads are correct the instant the writer commits. Do NOT "fix" it by validating on the
 // search path or by broadcasting invalidations; if a caller ever needs read-your-writes across CNs,
 // that is a separate, opt-in requirement (or disable this cache for that index in multi-CN).
+// An append on THIS CN does not wait for the sweep: see RemoveIdle.
 type StaleChecker interface {
 	IsStale() (bool, error)
 }
@@ -283,6 +300,17 @@ type VectorIndexSearch struct {
 	// Immutable from the moment this entry is published in IndexMap.
 	// Warm reads need no lookup in the cache-wide commit map.
 	commitFloor *timestamp.Timestamp
+	// snapshot is the read timestamp of the loader, empty if it is unknown (see
+	// refreshesAfterAppend), and created is when the wrapper was made. Immutable once the entry is in IndexMap.
+	snapshot timestamp.Timestamp
+	created  time.Time
+	// loadTime is how long the load took, in nanoseconds. Set before STATUS_LOADED.
+	loadTime atomic.Int64
+	// outdatedBy is the oldest snapshot that may see an append which this entry does not
+	// have, or nil. See refreshOutdated.
+	outdatedBy  atomic.Pointer[timestamp.Timestamp]
+	refreshing  atomic.Bool  // one search replaces the entry
+	refreshAt   atomic.Int64 // not before this time, in microseconds
 	Mutex       sync.RWMutex
 	ExpireAt    atomic.Int64
 	LastUpdate  atomic.Int64
@@ -331,6 +359,7 @@ type VectorIndexSearch struct {
 func newVectorIndexSearch(algo VectorIndexSearchIf) *VectorIndexSearch {
 	s := &VectorIndexSearch{
 		Algo:       algo,
+		created:    time.Now(),
 		ready:      make(chan struct{}),
 		evictingCh: make(chan struct{}),
 		destroyed:  make(chan struct{}),
@@ -788,6 +817,7 @@ func (s *VectorIndexSearch) load(sqlproc *sqlexec.SqlProcess, done <-chan struct
 	if emptyGen != nil {
 		*emptyGen = algoEmptyGeneration(s)
 	}
+	s.loadTime.Store(int64(time.Since(s.created)))
 	// Publish ExpireAt/LastUpdate before STATUS_LOADED so lock-free Status readers
 	// (e.g. governor snapshotResidentsByDevice) never observe a zero ExpireAt.
 	s.extend(true)
@@ -1067,9 +1097,13 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 
 // implementation of VectorIndexCache
 type VectorIndexCache struct {
-	IndexMap       sync.Map
-	committedMu    sync.RWMutex
-	committedAt    map[uint16]commitSlot
+	IndexMap    sync.Map
+	committedMu sync.RWMutex
+	committedAt map[uint16]commitSlot
+	// appendedAt has, for each hash of a key, the newest commit given to RemoveIdle. It
+	// detects a loader with an older snapshot that comes after the commit. The commit can be
+	// one of another key in the bucket, see markOutdatedLoader.
+	appendedAt     [appendBuckets]atomic.Pointer[timestamp.Timestamp]
 	TickerInterval time.Duration
 	ticker         *time.Ticker
 	done           chan bool
@@ -1111,6 +1145,11 @@ type VectorIndexCache struct {
 	// under the same key), and a cacheKey->chan map would overwrite the older generation's completion
 	// signal, letting EvictKey return before it finished (#28985 EvictKey race).
 	evictInFlight sync.Map
+
+	// retiring has the loaded entries (*VectorIndexSearch) that left IndexMap, until they are
+	// destroyed. Searches can still run on them, so their memory is in use. See
+	// VectorIndexGovernor.awaitRetiring.
+	retiring sync.Map
 
 	// The residency budget and everything that decides it. Held by value so a zero
 	// VectorIndexCache is usable; gov() attaches the back-reference on first use.
@@ -1407,6 +1446,9 @@ func (c *VectorIndexCache) evict(key string, expected *VectorIndexSearch, reason
 	done := make(chan struct{})
 	c.evictInFlight.Store(done, key)
 	defer c.finishEviction(done)
+	// Before the removal, so the governor finds the entry in one of the two maps.
+	c.retiring.Store(algo, struct{}{})
+	defer c.retiring.Delete(algo)
 	value, loaded = c.IndexMap.Load(key)
 	if !loaded || value != algo {
 		return false
@@ -1689,7 +1731,7 @@ func (c *VectorIndexCache) loadNewEntry(sqlproc *sqlexec.SqlProcess, key string,
 	// Overload: nothing idle left to reclaim, and live queries are not preempted
 	// for an arrival. Refuse before Load allocates anything, tearing this entry
 	// down exactly as a failed load would.
-	release, rerr := c.gov().makeRoom(sqlproc, key, algo)
+	release, rerr := c.gov().makeRoom(sqlproc, key, algo, done)
 	if rerr != nil {
 		c.discardFailedLoad(key, algo)
 		settled = true
@@ -1760,6 +1802,7 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 			// publishing so an intervening commit cannot miss this loader.
 			entry := newVectorIndexSearch(newalgo)
 			entry.commitFloor = floor
+			entry.setLoaderSnapshot(sqlproc)
 			c.committedMu.RLock()
 			if c.commitFloor(key, newalgo) != floor {
 				c.committedMu.RUnlock()
@@ -1771,9 +1814,14 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 				// The winner may have a different floor.
 				continue
 			}
+			c.markOutdatedLoader(key, entry)
 		}
 		algo := value.(*VectorIndexSearch)
-		if !loaded {
+		if loaded {
+			if fresh := c.refreshOutdated(sqlproc, key, algo, newalgo, rt.EmitDone); fresh != nil {
+				algo, loaded = fresh, false // this caller loaded it
+			}
+		} else {
 			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
 			if retry {
 				continue
@@ -1842,7 +1890,7 @@ func (c *VectorIndexCache) useUncached(sqlproc *sqlexec.SqlProcess, key string, 
 	}
 	privateKey := fmt.Sprintf("%s@uncached-%p", key, entry)
 	var err error
-	release, err = c.gov().makeRoom(sqlproc, privateKey, entry)
+	release, err = c.gov().makeRoom(sqlproc, privateKey, entry, rt.EmitDone)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1873,10 +1921,18 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		emptyGen = false
 		value, loaded := c.IndexMap.Load(key)
 		if !loaded {
-			value, loaded = c.IndexMap.LoadOrStore(key, newVectorIndexSearch(newalgo))
+			entry := newVectorIndexSearch(newalgo)
+			entry.setLoaderSnapshot(sqlproc)
+			if value, loaded = c.IndexMap.LoadOrStore(key, entry); !loaded {
+				c.markOutdatedLoader(key, entry)
+			}
 		}
 		algo := value.(*VectorIndexSearch)
-		if !loaded {
+		if loaded {
+			if fresh := c.refreshOutdated(sqlproc, key, algo, newalgo, rt.EmitDone); fresh != nil {
+				algo, loaded = fresh, false // this caller loaded it
+			}
+		} else {
 			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
 			if retry {
 				continue
@@ -2022,14 +2078,20 @@ func (c *VectorIndexCache) ForgetDroppedIndex(key string, dropTS timestamp.Times
 	}
 }
 
-// RemoveIdle drops the cached entry for key ONLY if no search is in flight on it,
-// so the next Search reloads the post-append generation. Unlike Remove it never
-// evicts a busy entry: a concurrent reader keeps the warm object and RemoveIdle
-// returns false, deferring the refresh to a later idle moment (or the pull-based
-// IsStale sweep). Called on a CDC/ISCP append where staleness is tolerable but a
-// forced evict on every flush would thrash concurrent readers. Current entry only
-// — an append does not invalidate a snapshot generation (see RemoveAllGenerations).
-func (c *VectorIndexCache) RemoveIdle(key, reason string) bool {
+// RemoveIdle refreshes the cached entry for key after an append that committed at commitTS.
+// An idle entry is dropped, so the next search loads the new generation, and the result is
+// true. A busy entry stays for the searches that run on it, and is marked as outdated: a
+// later search replaces it, see refreshOutdated. An entry that already has the commit stays.
+//
+// An append does not change a snapshot generation, so these stay too (see
+// RemoveAllGenerations). Without a commitTS a busy entry cannot be marked and waits for the
+// IsStale sweep.
+func (c *VectorIndexCache) RemoveIdle(key string, commitTS timestamp.Timestamp, reason string) bool {
+	if !commitTS.IsEmpty() {
+		// Before the lookup: a loader publishes its entry first and then reads this, so
+		// one of the two sides sees the other.
+		raiseTS(&c.appendedAt[appendBucket(key)], commitTS)
+	}
 	value, loaded := c.IndexMap.Load(key)
 	if !loaded {
 		return false
@@ -2038,7 +2100,187 @@ func (c *VectorIndexCache) RemoveIdle(key, reason string) bool {
 	if !ok {
 		return false
 	}
+	if !commitTS.IsEmpty() && !algo.markOutdated(commitTS) {
+		return false
+	}
 	return c.evictIdleEntry(key, algo, reason)
+}
+
+func appendBucket(key string) uint64 { return maphash.String(commitSeed, key) % appendBuckets }
+
+// raiseTS sets p to ts unless it is already newer.
+func raiseTS(p *atomic.Pointer[timestamp.Timestamp], ts timestamp.Timestamp) {
+	for {
+		old := p.Load()
+		if old != nil && !old.Less(ts) {
+			return
+		}
+		if p.CompareAndSwap(old, &ts) {
+			return
+		}
+	}
+}
+
+// markOutdated records that the entry may not have the commit. It returns false if the
+// loader could already see it. The oldest such commit counts: a search that sees it, but not
+// the later ones, needs a new generation too.
+func (s *VectorIndexSearch) markOutdated(commitTS timestamp.Timestamp) bool {
+	if !s.snapshot.Less(commitTS) {
+		return false
+	}
+	s.refreshFrom(commitTS)
+	return true
+}
+
+// refreshFrom lets searches with this snapshot or a newer one replace the entry.
+func (s *VectorIndexSearch) refreshFrom(ts timestamp.Timestamp) {
+	for {
+		old := s.outdatedBy.Load()
+		if old != nil && !ts.Less(*old) {
+			return
+		}
+		if s.outdatedBy.CompareAndSwap(old, &ts) {
+			return
+		}
+	}
+}
+
+// refreshesAfterAppend is implemented by an algorithm whose appends call RemoveIdle. The
+// loaders of other algorithms do not read their snapshot.
+type refreshesAfterAppend interface {
+	RefreshesAfterAppend()
+}
+
+// setLoaderSnapshot must be called before the entry is in IndexMap.
+func (s *VectorIndexSearch) setLoaderSnapshot(sqlproc *sqlexec.SqlProcess) {
+	if _, ok := s.Algo.(refreshesAfterAppend); ok {
+		s.snapshot, _ = sqlproc.ReadSnapshotTS()
+	}
+}
+
+// markOutdatedLoader marks an entry that this caller just published, if an append committed
+// after the snapshot of the caller. Without it, an old transaction could put the previous
+// generation back after RemoveIdle.
+//
+// The bucket has only its newest commit. This key can have an older one, or none. So every
+// search with a newer snapshot than the loader may replace the entry: it can see more. Such
+// a reload can be one that was not needed, and refreshLoadRatio limits them. They end with
+// the first loader that sees the newest commit of the bucket.
+func (c *VectorIndexCache) markOutdatedLoader(key string, entry *VectorIndexSearch) {
+	if _, ok := entry.Algo.(refreshesAfterAppend); !ok || IsSnapshotKey(key) {
+		return
+	}
+	if ts := c.appendedAt[appendBucket(key)].Load(); ts != nil && entry.snapshot.Less(*ts) {
+		entry.refreshFrom(entry.snapshot.Next())
+	}
+}
+
+// refreshOutdated replaces a resident entry that lacks a local append which this search can
+// see. It loads the new generation first and returns it. Until then the old one serves all
+// other searches, and the ones that still run on it finish on it. It returns nil if the entry
+// was not replaced: this search can use the old entry then, if that is still resident.
+//
+// A search with an older snapshot leaves the entry alone, since it would load the same old
+// generation again. refreshLoadRatio limits the cost of frequent appends.
+//
+// If the refresh fails, the old entry stays and a later search tries again. There are two
+// exceptions, in which a load beside the old entry cannot help: the new generation does not
+// fit into the memory limit beside it, or is empty. Then the old entry is evicted, but only
+// at a moment without searches, and the next search loads the index as if it was not cached.
+func (c *VectorIndexCache) refreshOutdated(
+	sqlproc *sqlexec.SqlProcess, key string, old *VectorIndexSearch, newalgo VectorIndexSearchIf, done <-chan struct{},
+) (fresh *VectorIndexSearch) {
+	commitTS := old.outdatedBy.Load()
+	if commitTS == nil || old.Status.Load() != STATUS_LOADED || old.evicting.Load() {
+		return nil
+	}
+	now := time.Now()
+	if now.Sub(time.UnixMicro(old.LastUpdate.Load())) < refreshLoadRatio*time.Duration(old.loadTime.Load()) ||
+		now.UnixMicro() < old.refreshAt.Load() {
+		return nil
+	}
+	if snapshot, ok := sqlproc.ReadSnapshotTS(); !ok || snapshot.Less(*commitTS) {
+		return nil
+	}
+	if !old.refreshing.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer func() {
+		if fresh == nil {
+			old.refreshAt.Store(time.Now().Add(refreshRetryInterval).UnixMicro())
+			old.refreshing.Store(false)
+		}
+	}()
+	fresh, err := c.loadBeside(sqlproc, key, old, newalgo, done)
+	if err != nil {
+		logutil.Debugf("[veccache] index %s keeps its old generation: %v", key, err)
+		if errors.Is(err, errNoRoomBeside) || errors.Is(err, errEmptyGeneration) {
+			c.evictIdleEntry(key, old, ReasonGenerationChanged)
+		}
+	}
+	return fresh
+}
+
+// loadBeside loads a new generation while old still serves, and puts it in the place of old.
+// If it fails, old is unchanged and newalgo is destroyed, so the caller can load it again.
+func (c *VectorIndexCache) loadBeside(
+	sqlproc *sqlexec.SqlProcess, key string, old *VectorIndexSearch, newalgo VectorIndexSearchIf, done <-chan struct{},
+) (*VectorIndexSearch, error) {
+	fresh := newVectorIndexSearch(newalgo)
+	fresh.commitFloor = old.commitFloor
+	fresh.setLoaderSnapshot(sqlproc)
+	published, release := false, func() {}
+	defer func() {
+		// The reservation counts the memory of fresh until it is resident or destroyed.
+		defer release()
+		if !published {
+			fresh.Destroy()
+		}
+	}()
+	if err := fresh.preload(sqlproc, done); err != nil {
+		return nil, err
+	}
+	reserved, err := c.gov().makeRoomBeside(sqlproc, key, old, fresh)
+	if err != nil {
+		return nil, err
+	}
+	release = reserved
+	var empty bool
+	if err := fresh.load(sqlproc, done, &empty); err != nil {
+		return nil, err
+	}
+	if empty {
+		return nil, errEmptyGeneration
+	}
+	if !c.replace(key, old, fresh) {
+		return nil, moerr.NewInternalErrorNoCtx("the old generation was evicted")
+	}
+	published = true
+	c.markOutdatedLoader(key, fresh)
+	c.gov().chargeAndEnforce(sqlproc, key, fresh)
+	return fresh, nil
+}
+
+// replace puts fresh in the place of old and retires old. It returns false if another
+// goroutine evicts old, or if a newer commit floor excludes the snapshot of fresh.
+func (c *VectorIndexCache) replace(key string, old, fresh *VectorIndexSearch) bool {
+	c.committedMu.RLock()
+	defer c.committedMu.RUnlock()
+	// Only the goroutine that begins the eviction may take old out of IndexMap.
+	if c.commitFloor(key, fresh.Algo) != fresh.commitFloor || !old.beginEviction(false) {
+		return false
+	}
+	// As in evict: both records exist before old leaves IndexMap, and until it is destroyed.
+	done := make(chan struct{})
+	c.evictInFlight.Store(done, key)
+	c.retiring.Store(old, struct{}{})
+	swapped := c.IndexMap.CompareAndSwap(key, old, fresh)
+	go func() { // it waits for the searches on old
+		defer c.finishEviction(done)
+		defer c.retiring.Delete(old)
+		old.DestroyWithReason(ReasonGenerationChanged)
+	}()
+	return swapped
 }
 
 // RemoveAllGenerations drops the index's CURRENT entry and every named-snapshot generation of

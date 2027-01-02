@@ -47,14 +47,13 @@ func BenchmarkNewStrHashIterator(b *testing.B) {
 func BenchmarkStrHashIteratorFirstFind(b *testing.B) {
 	for _, count := range []int{1, 2, 8, 16, 256} {
 		b.Run(fmt.Sprintf("rows-%d", count), func(b *testing.B) {
-			mp := mpool.MustNewZero()
+			mp := newKeyPool(b)
 			hashMap, err := NewStrHashMap(false, mp)
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer hashMap.Free()
-			vec := newVector(count, types.T_varchar.ToType(), mp, false, nil)
-			defer vec.Free(mp)
+			vec := generatedKey(b, mp, types.T_varchar.ToType(), count, rowNumber)
 
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -72,14 +71,13 @@ func BenchmarkStrHashIteratorFirstFind(b *testing.B) {
 func BenchmarkStrHashIteratorReuseFind(b *testing.B) {
 	for _, count := range []int{1, 2, 8, 16, 256} {
 		b.Run(fmt.Sprintf("rows-%d", count), func(b *testing.B) {
-			mp := mpool.MustNewZero()
+			mp := newKeyPool(b)
 			hashMap, err := NewStrHashMap(false, mp)
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer hashMap.Free()
-			vec := newVector(count, types.T_varchar.ToType(), mp, false, nil)
-			defer vec.Free(mp)
+			vec := generatedKey(b, mp, types.T_varchar.ToType(), count, rowNumber)
 			itr := hashMap.NewIterator()
 			if _, _, err := itr.Find(0, count, []*vector.Vector{vec}); err != nil {
 				b.Fatal(err)
@@ -106,7 +104,7 @@ func BenchmarkNullableStrHashEncodeFlatFixed(b *testing.B) {
 		{name: "bitmap-slow-path", nullOutsideRun: true},
 	} {
 		b.Run(test.name, func(b *testing.B) {
-			mp := mpool.MustNewZero()
+			mp := newKeyPool(b)
 			hashMap, err := NewStrHashMap(true, mp)
 			if err != nil {
 				b.Fatal(err)
@@ -115,18 +113,14 @@ func BenchmarkNullableStrHashEncodeFlatFixed(b *testing.B) {
 
 			vecs := make([]*vector.Vector, 7)
 			for column := range vecs {
-				vecs[column] = vector.NewVec(types.T_int32.ToType(), mp)
 				values := make([]int32, UnitLimit+1)
 				for row := range values {
 					values[row] = int32(column*(UnitLimit+1) + row)
 				}
-				if err := vector.AppendFixedList(vecs[column], values, nil, mp); err != nil {
-					b.Fatal(err)
-				}
+				vecs[column] = fixedKeys(b, mp, types.T_int32, values)
 				if test.nullOutsideRun {
 					vecs[column].GetNulls().Add(UnitLimit)
 				}
-				defer vecs[column].Free(mp)
 			}
 			itr := hashMap.NewIterator().(*strHashmapIterator)
 			if err := itr.prepareHashKeys(vecs, 0, UnitLimit); err != nil {

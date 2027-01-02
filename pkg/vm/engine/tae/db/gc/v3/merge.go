@@ -17,6 +17,7 @@ package gc
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -193,6 +194,8 @@ func filterCheckpoint(
 	defer block.Clean(pool)
 	kept := ckputil.NewObjectListBatch(pool)
 	defer kept.Clean(pool)
+	var matches bitmap.Bitmap
+	defer matches.Free()
 	for {
 		if ctx.Err() != nil {
 			return rows, context.Cause(ctx)
@@ -201,12 +204,9 @@ func filterCheckpoint(
 		if end, err := data.Read(ctx, block, pool); end || err != nil {
 			return rows, err
 		}
-		kept.CleanOnlyData()
-		bf.Test(block.Vecs[ckputil.TableObjectsAttr_ID_Idx], func(exists bool, i int) {
-			if exists {
-				appendValToBatchForObjectListBatch(block, kept, i, pool)
-			}
-		})
+		if err := retainCheckpointObjects(block, kept, bf, &matches, pool); err != nil {
+			return rows, err
+		}
 		if kept.RowCount() == 0 {
 			continue
 		}
@@ -217,29 +217,21 @@ func filterCheckpoint(
 	}
 }
 
-func appendValToBatchForObjectListBatch(src, dst *batch.Batch, row int, mp *mpool.MPool) {
-	if src.Vecs[ckputil.TableObjectsAttr_Accout_Idx].IsNull(uint64(row)) {
-		vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_Accout_Idx], uint32(0), true, mp)
-	} else {
-		account := vector.GetFixedAtNoTypeCheck[uint32](src.Vecs[ckputil.TableObjectsAttr_Accout_Idx], row)
-		vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_Accout_Idx], account, false, mp)
+func retainCheckpointObjects(block, kept *batch.Batch, bf *bloomfilter.BloomFilter, matches *bitmap.Bitmap, pool *mpool.MPool) error {
+	kept.CleanOnlyData()
+	if err := matches.InitWithSize(int64(block.RowCount()), pool); err != nil {
+		return err
 	}
-	db := vector.GetFixedAtNoTypeCheck[uint64](src.Vecs[ckputil.TableObjectsAttr_DB_Idx], row)
-	vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_DB_Idx], db, false, mp)
-	tbl := vector.GetFixedAtNoTypeCheck[uint64](src.Vecs[ckputil.TableObjectsAttr_Table_Idx], row)
-	vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_Table_Idx], tbl, false, mp)
-	objType := vector.GetFixedAtNoTypeCheck[int8](src.Vecs[ckputil.TableObjectsAttr_ObjectType_Idx], row)
-	vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_ObjectType_Idx], objType, false, mp)
-	stats := src.Vecs[ckputil.TableObjectsAttr_ID_Idx].GetBytesAt(row)
-	vector.AppendBytes(dst.Vecs[ckputil.TableObjectsAttr_ID_Idx], stats, false, mp)
-	createAt := vector.GetFixedAtNoTypeCheck[types.TS](src.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], row)
-	vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], createAt, false, mp)
-	deleteAt := vector.GetFixedAtNoTypeCheck[types.TS](src.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], row)
-	vector.AppendFixed(dst.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], deleteAt, false, mp)
-	cluster := src.Vecs[ckputil.TableObjectsAttr_Cluster_Idx].GetBytesAt(row)
-	vector.AppendBytes(dst.Vecs[ckputil.TableObjectsAttr_Cluster_Idx], cluster, false, mp)
-	dst.SetRowCount(dst.Vecs[0].Length())
+	bf.Test(block.Vecs[ckputil.TableObjectsAttr_ID_Idx], func(exists bool, i int) {
+		if exists {
+			matches.Add(uint64(i))
+		}
+	})
+	// The object columns are the prefix of the scan schema. Leave the
+	// physical row address behind when projecting the selected rows.
+	return kept.UnionByMask(block, matches, pool)
 }
+
 func getCheckpointLocation(
 	ctx context.Context,
 	checkpoint *checkpoint.CheckpointEntry,

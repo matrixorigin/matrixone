@@ -474,3 +474,36 @@ func TestFullTextTokenizeRuneContent(t *testing.T) {
 		textVec.Free(ut.proc.Mp())
 	}
 }
+
+func TestFullTextTokenizeBatchFailure(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	u := tokenizeState{batch: batch.NewWithTypes([]types.Type{
+		types.T_int64.ToType(), types.T_int32.ToType(), types.T_varchar.ToType(),
+	}, mp)}
+	defer u.free(nil, proc, false, nil)
+	for i := 0; i < 8193; i++ {
+		u.doc.Words = append(u.doc.Words, FullTextEntry{DocId: int64(17), Pos: int32(i), Word: "token"})
+	}
+	u.doc.Words[8192].Word = "a word that needs out-of-line storage"
+	res, err := u.call(nil, proc)
+	require.NoError(t, err)
+	require.Equal(t, 8192, res.Batch.RowCount())
+	held, err := mp.Alloc(1<<20-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	res, err = u.call(nil, proc)
+	mp.Free(held)
+	require.Error(t, err)
+	require.Nil(t, res.Batch)
+	require.Equal(t, 8192, u.offset)
+	res, err = u.call(nil, proc)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Batch.RowCount())
+	require.Equal(t, int64(17), vector.GetFixedAtWithTypeCheck[int64](res.Batch.Vecs[0], 0))
+	require.Equal(t, int32(8192), vector.GetFixedAtWithTypeCheck[int32](res.Batch.Vecs[1], 0))
+	require.Equal(t, u.doc.Words[8192].Word, res.Batch.Vecs[2].GetStringAt(0))
+	res, err = u.call(nil, proc)
+	require.NoError(t, err)
+	require.Nil(t, res.Batch)
+}
