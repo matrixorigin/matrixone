@@ -313,6 +313,7 @@ func TestMetadataBatchAllocationFailure(t *testing.T) {
 
 func TestMetadataBatchProjection(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	tf := &TableFunction{Attrs: []string{"MIN", "DELETE_TS"}}
 	tf.ctr.retSchema = []types.Type{types.T_varchar.ToType(), types.T_TS.ToType()}
