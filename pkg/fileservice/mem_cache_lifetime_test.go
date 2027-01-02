@@ -148,6 +148,69 @@ func TestMemCacheReservationAccountsInUsedAndClaimsOnSet(t *testing.T) {
 	require.Zero(t, cache.reservedBytes.Load())
 }
 
+func TestMemCacheEvictedBacking(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		oldHints, newHints malloc.Hints
+		pin                bool
+		reuse              bool
+	}{
+		{name: "exclusive", reuse: true},
+		{name: "retained by callback", pin: true},
+		{name: "old forbids reuse", oldHints: malloc.DoNotReuse},
+		{name: "new forbids reuse", newHints: malloc.DoNotReuse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			const capacity = 64
+			var held fscache.Data
+			c := NewMemCache(fscache.ConstCapacity(capacity), &CacheCallbacks{
+				PostEvict: []CacheCallbackFunc{func(_ fscache.CacheKey, data fscache.Data) {
+					require.Equal(t, "first", string(data.Bytes()))
+					if tc.pin {
+						data.Retain()
+						held = data
+					}
+				}},
+			}, nil, "")
+			defer c.Close(ctx)
+			// Give every underlying allocation a distinct address.
+			c.allocator = newBytesAllocator(malloc.NewClassAllocator(malloc.NewFixedSizeMakeAllocator))
+			first := c.AllocateCacheDataWithHint(ctx, capacity, tc.oldHints)
+			addr := &first.Bytes()[0]
+			copy(first.Bytes(), "first")
+			first.Slice(5)
+			inserted, err := c.cache.Set(ctx, fscache.CacheKey{Path: "a", Sz: 5}, first, fscache.ReadVersion{})
+			first.Release()
+			require.NoError(t, err)
+			require.True(t, inserted)
+
+			func() {
+				next := c.AllocateCacheDataWithHint(ctx, capacity-1, tc.newHints)
+				defer next.Release()
+				require.NotSame(t, first, next)
+				require.Equal(t, tc.reuse, addr == &next.Bytes()[0])
+				require.Equal(t, make([]byte, capacity-1), next.Bytes())
+				require.Equal(t, int64(capacity), c.cache.Used())
+				require.Equal(t, int64(capacity), c.reservedBytes.Load())
+				if tc.pin {
+					require.Same(t, first, held)
+					require.Equal(t, int64(2*capacity), c.backingBytes.Load())
+					copy(next.Bytes(), "next")
+					require.Equal(t, "first", string(held.Bytes()))
+					held.Release()
+				}
+				require.Equal(t, int64(capacity), c.backingBytes.Load())
+				require.Panics(t, first.Retain)
+			}()
+			c.Flush(ctx)
+			require.Zero(t, c.cache.Used())
+			require.Zero(t, c.reservedBytes.Load())
+			require.Zero(t, c.backingBytes.Load())
+		})
+	}
+}
+
 func TestMemCacheUpdateRejectedForeignBytes(t *testing.T) {
 	ctx := t.Context()
 	c := NewMemCache(fscache.ConstCapacity(1), nil, nil, "")

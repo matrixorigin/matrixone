@@ -354,7 +354,7 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 			seq, result = c.publish(ix, e, limit, version)
 		}
 		c.evictor.Unlock()
-		c.finishAll(removed)
+		c.finishAll(removed, nil)
 		clear(removed)
 		if result != insertRejected || done && len(removed) == 0 {
 			return seq, result
@@ -572,7 +572,11 @@ func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 // It claims space under the evictor before notifying and releasing removed
 // values outside the lock. A successful charge is returned even if the context
 // is canceled during that cleanup. Non-positive requests leave Used unchanged.
-func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n, limit int64) (reserved bool) {
+func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n, limit int64) bool {
+	return c.evictAndReserve(ctx, n, limit, nil)
+}
+
+func (c *Cache[K, V]) evictAndReserve(ctx context.Context, n, limit int64, take func(V) bool) (reserved bool) {
 	if n <= 0 {
 		return true
 	}
@@ -633,7 +637,11 @@ func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n, limit int64) (rese
 		}
 		if len(removed) > 0 {
 			released := reads.Start()
-			c.finishAll(removed)
+			if charged && removed[len(removed)-1].size == n {
+				c.finishAll(removed, take)
+			} else {
+				c.finishAll(removed, nil)
+			}
 			reads.End(perfcounter.EvictionReleaseNS, released)
 			clear(removed)
 		}
@@ -669,7 +677,7 @@ func (c *Cache[K, V]) evictTo(ctx context.Context, target int64, buf []removal[K
 		c.evictor.Lock()
 		removed, used, done := c.evictBatch(target, buf)
 		c.evictor.Unlock()
-		c.finishAll(removed)
+		c.finishAll(removed, nil)
 		clear(removed)
 		if done || ctx.Err() != nil {
 			return used
@@ -698,7 +706,7 @@ func (c *Cache[K, V]) evictOver() {
 		}
 		removed, used, done := c.evictBatch(capacity, buf[:0])
 		c.evictor.Unlock()
-		c.finishAll(removed)
+		c.finishAll(removed, nil)
 		clear(removed)
 		if done && used > capacity {
 			return
@@ -844,27 +852,29 @@ func (c *Cache[K, V]) removeLocked(ps *policyShard[K, V], ix *indexShard[K, V], 
 	return r
 }
 
-// finishAll finishes rs; when a notification panics, the values not yet finished are still
-// released before the panic goes on.
-func (c *Cache[K, V]) finishAll(rs []removal[K, V]) {
-	next := 0
-	defer func() {
-		for ; next < len(rs); next++ {
-			rs[next].value.Release()
-		}
-	}()
-	for next < len(rs) {
-		r := rs[next]
-		next++
-		c.finish(r)
-	}
+func (c *Cache[K, V]) finish(r removal[K, V]) {
+	c.finishAll([]removal[K, V]{r}, nil)
 }
 
-// finish notifies a removal and releases its value, outside the locks.
-func (c *Cache[K, V]) finish(r removal[K, V]) {
-	defer r.value.Release()
-	if c.opts.OnRemove != nil {
-		c.opts.OnRemove(r.key, r.value, r.size, r.seq, r.reason)
+// Notify outside the locks. Only after the final notification succeeds can
+// a reservation take the last value. A panic leaves all outstanding references
+// with the cache, including the value being notified.
+func (c *Cache[K, V]) finishAll(rs []removal[K, V], take func(V) bool) {
+	defer func() {
+		for _, r := range rs {
+			r.value.Release()
+		}
+	}()
+	for len(rs) > 0 {
+		r := rs[0]
+		if c.opts.OnRemove != nil {
+			c.opts.OnRemove(r.key, r.value, r.size, r.seq, r.reason)
+		}
+		taken := len(rs) == 1 && take != nil && take(r.value)
+		rs = rs[1:]
+		if !taken {
+			r.value.Release()
+		}
 	}
 }
 

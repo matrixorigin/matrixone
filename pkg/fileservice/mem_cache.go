@@ -90,6 +90,9 @@ const (
 )
 
 func (r *memoryCacheReservation) allocate(size int, hints malloc.Hints) *Bytes {
+	if r.data.bytes != nil {
+		return prepareReusedCacheData(&r.data, size, hints)
+	}
 	if err := r.cache.allocator.initCacheBytes(&r.data, size, hints); err != nil {
 		r.release()
 		panic(err)
@@ -383,18 +386,19 @@ func (m *MemCache) tryAllocateCacheData(ctx context.Context, size int, hints mal
 	if data := m.reuseReservedCacheData(size, backingSize, hints); data != nil {
 		return data
 	}
-	if reservation := m.reserveCacheData(ctx, backingSize); reservation != nil {
-		return reservation.allocate(size, hints)
+	if r := m.reserveCacheData(ctx, backingSize, hints); r != nil {
+		return r.allocate(size, hints)
 	}
 	return nil
 }
 
-func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCacheReservation {
+func (m *MemCache) reserveCacheData(ctx context.Context, bytes int, hints malloc.Hints) *memoryCacheReservation {
 	if bytes <= 0 {
 		panic("memory cache reservation requires positive bytes")
 	}
 
 	want := int64(bytes)
+	var reused *memoryCacheReservation
 	for {
 		capacity := m.cache.Capacity()
 		if m.dataCache.Reserve(want, capacity) {
@@ -414,14 +418,46 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 		if capacity < want || want > capacity-m.reservedBytes.Load() {
 			return nil
 		}
-		if !m.dataCache.EvictAndReserve(withoutEventLogger(ctx), want, capacity) {
+		ok := m.dataCache.EvictAndReserveWithReuse(withoutEventLogger(ctx), want, capacity, func(v s3fifo.DataValue) bool {
+			reused = m.takeBacking(v.Data, want, hints)
+			return reused != nil
+		})
+		if !ok {
 			return nil
 		}
 		break
 	}
 	m.reservedBytes.Add(want)
+	if reused != nil {
+		return reused
+	}
 	m.backingBytes.Add(want)
 	return &memoryCacheReservation{cache: m, bytes: want}
+}
+
+// takeBacking moves only the allocation. The old handle remains released,
+// and the backing stays charged until the new handle's final release.
+func (m *MemCache) takeBacking(data fscache.Data, want int64, hints malloc.Hints) *memoryCacheReservation {
+	b, ok := data.(*Bytes)
+	if !ok || hints&malloc.DoNotReuse != 0 || b.doNotReuse || m.closed.Load() {
+		return nil
+	}
+	old := b.reservation
+	if old == nil || old.cache != m || old.bytes != want || old.state.Load() != memoryCacheReservationClaimed {
+		return nil
+	}
+	// Readers and eviction callbacks can still hold a reference.
+	if !b.refs.CompareAndSwap(1, 0) {
+		return nil
+	}
+
+	r := &memoryCacheReservation{cache: m, bytes: want}
+	r.data.bytes, r.data.deallocator = b.bytes, b.deallocator
+	r.data.owner, r.data.reservation = b.owner, r
+	b.bytes, b.deallocator, b.reservation = nil, nil, nil
+	old.cache = nil
+	old.state.Store(memoryCacheReservationReleased)
+	return r
 }
 
 func (m *MemCache) idlePool(backingSize int) *memoryCacheIdlePool {
