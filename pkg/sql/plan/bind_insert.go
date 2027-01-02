@@ -1710,32 +1710,20 @@ func (builder *QueryBuilder) assertParentExists(ok *Expr) (*Expr, error) {
 	})
 }
 
-// buildModernChildFkAssert enforces the modern plain-INSERT child→parent foreign-key
-// check entirely in the data flow: for every row whose foreign key has no matching
-// parent the statement fails. It is binding-tagged (so it survives the full optimizer
-// and is robust to a unique-key child's appended index-helper columns) and uses MARK
-// joins (so a FK to a non-unique parent column never multiplies the inserted rows),
-// replacing the post-createQuery appendForeignConstrantPlan over the materialized
-// image. A NULL foreign-key value satisfies the constraint (MATCH SIMPLE); a
-// self-referencing FK (ForeignTbl == 0) is left to the post-execution DetectSql.
-//
-// childColPos maps a child FK column name to its position under selectTag. It
-// re-projects the original columns under a fresh tag (positions preserved, so
-// colName2Idx stays valid) and returns that tag.
+// Keep the original row layout across parent MARK joins. Self-references
+// remain with DetectSql. IGNORE rejects a row once even if several parents
+// are missing, while strict writes fail on the first missing parent.
 func (builder *QueryBuilder) buildModernChildFkAssert(
 	bindCtx *BindContext,
 	tableDef *plan.TableDef,
 	lastNodeID int32,
 	selectTag int32,
-	childColPos func(colName string) int32,
+	colName2Idx map[string]int32,
+	action plan.Node_OnDuplicateAction, ordinal *Expr,
 ) (int32, int32, error) {
-	projLen := len(builder.qry.Nodes[lastNodeID].ProjectList)
-	childTyps := make([]plan.Type, projLen)
-	for i, e := range builder.qry.Nodes[lastNodeID].ProjectList {
-		childTyps[i] = e.Typ
-	}
-
-	lastNodeID, oks, err := builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, selectTag, childColPos)
+	input := lastNodeID
+	lastNodeID, oks, err := builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, selectTag,
+		func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] })
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1743,79 +1731,34 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 		return lastNodeID, selectTag, nil // only self-referencing FKs: nothing to assert here
 	}
 
-	assertConds := make([]*plan.Expr, len(oks))
-	for i, ok := range oks {
-		assertConds[i], err = builder.assertParentExists(ok)
+	if action == plan.Node_IGNORE {
+		pass, err := combinePlanExprsBalanced(builder.GetContext(), "and", oks)
 		if err != nil {
 			return 0, 0, err
 		}
+		args := []*Expr{pass}
+		if ordinal != nil {
+			args = append(args, DeepCopyExpr(ordinal))
+		}
+		keep, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "_fk_ignore_check", args)
+		if err != nil {
+			return 0, 0, err
+		}
+		oks = []*Expr{keep}
+	} else {
+		for i, ok := range oks {
+			oks[i], err = builder.assertParentExists(ok)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
 	}
-	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{lastNodeID},
-		FilterList: assertConds,
-	}, bindCtx)
+	lastNodeID = builder.appendRowBoundFilter(bindCtx, lastNodeID, oks, nil)
 
 	newTag := builder.genNewBindTag()
-	newProjList := make([]*plan.Expr, projLen)
-	for i := 0; i < projLen; i++ {
-		newProjList[i] = &plan.Expr{Typ: childTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
-	}
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
-		ProjectList: newProjList,
-		Children:    []int32{lastNodeID},
-		BindingTags: []int32{newTag},
-	}, bindCtx)
-	return lastNodeID, newTag, nil
-}
-
-// buildInsertIgnoreFkFilter implements INSERT IGNORE child→parent foreign-key
-// semantics on the modern path: instead of asserting it drops the rows whose foreign
-// key has no matching parent, keeping the rest — MySQL's row-skip behaviour. It shares
-// the binding-tagged MARK-join existence check with buildModernChildFkAssert (so a FK
-// to a non-unique parent column never multiplies the surviving rows), then keeps a row
-// only when every FK is satisfied. A NULL foreign-key value satisfies the constraint
-// (MATCH SIMPLE) and is kept; a self-referencing FK (ForeignTbl == 0) is left to the
-// post-execution DetectSql. The new-row column layout (and colName2Idx positions) is
-// preserved under the returned binding tag.
-func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
-	bindCtx *BindContext,
-	tableDef *plan.TableDef,
-	lastNodeID int32,
-	selectTag int32,
-	colName2Idx map[string]int32,
-) (int32, int32, error) {
-	projLen := len(builder.qry.Nodes[lastNodeID].ProjectList)
-	childTyps := make([]plan.Type, projLen)
-	for i, e := range builder.qry.Nodes[lastNodeID].ProjectList {
-		childTyps[i] = e.Typ
-	}
-
-	lastNodeID, oks, err := builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, selectTag,
-		func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] })
-	if err != nil {
-		return 0, 0, err
-	}
-	if len(oks) == 0 {
-		return lastNodeID, selectTag, nil // only self-referencing FKs: nothing to drop here
-	}
-
-	// Keep a row only when every foreign key is satisfied (FilterList ANDs its conds).
-	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{lastNodeID},
-		FilterList: oks,
-	}, bindCtx)
-
-	newTag := builder.genNewBindTag()
-	newProjList := make([]*plan.Expr, projLen)
-	for i := 0; i < projLen; i++ {
-		newProjList[i] = &plan.Expr{Typ: childTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
-	}
-	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_PROJECT,
-		ProjectList: newProjList,
+		ProjectList: getProjectionByLastNodeWithTag(builder, input, selectTag),
 		Children:    []int32{lastNodeID},
 		BindingTags: []int32{newTag},
 	}, bindCtx)
@@ -2102,16 +2045,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// dedup read a sink-scan of it, so the same image feeds the post-createQuery
 	// insert maintenance. IGNORE is handled later from the surviving rows;
 	// UPDATE uses the final merged image and also drops the old entries.
-	// Row-scoped child→parent foreign-key handling. Both validate only the
-	// statement's own rows, so neither false-positives on rows inserted earlier
-	// under FOREIGN_KEY_CHECKS=0 nor scales with table size:
-	//   - plain INSERT asserts parent existence in the data flow and fails the
-	//     statement on a missing parent (buildModernChildFkAssert);
-	//   - INSERT IGNORE drops the offending rows in the data flow instead of
-	//     asserting (buildInsertIgnoreFkFilter), so the MULTI_UPDATE inserts only
-	//     the surviving rows — MySQL's row-skip semantics.
-	// ON DUPLICATE KEY UPDATE runs its own in-plan assert over the final merged
-	// image (handled earlier, with appendOnDupIrregularMaintSource).
 	// INSERT IGNORE applies CHECK constraints as a FILTER. Materialize unique-key
 	// lock columns before that filter so its pass-through projection preserves the
 	// physical vectors consumed by LockOp.
@@ -2133,11 +2066,16 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
+	fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
+	if err != nil {
+		return 0, err
+	}
 	var warningOrdinal *plan.Expr
 	singleInput := builder.odkuSourceAtMostOne(lastNodeID)
-	if onDupAction == plan.Node_IGNORE && !singleInput && (!isFakePK || firstUniqueIdxPos >= 0 || len(tableDef.EnforcedChecks()) > 0) {
-		// Number the complete input before CHECK and duplicate probes. Keep the
-		// ordinal in the same row image as the physical key columns.
+	if onDupAction == plan.Node_IGNORE && !singleInput &&
+		(!isFakePK || firstUniqueIdxPos >= 0 || fkEnabled || len(tableDef.EnforcedChecks()) > 0) {
+		// Number the input before any constraint can drop a row. Even an FK
+		// alone can compete with assignment warnings for the retained prefix.
 		project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
 		window, seq, e := builder.numberDMLRows(bindCtx, lastNodeID)
 		if e != nil {
@@ -2149,22 +2087,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		selectNode = builder.qry.Nodes[lastNodeID]
 		warningOrdinal = GetColExpr(seq.Typ, selectTag, int32(pos))
 	}
-	if onDupAction == plan.Node_FAIL {
-		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
-		if err != nil {
-			return 0, err
-		}
-		if fkEnabled {
-			// Assert parent existence in the data flow (binding-tagged, robust to a
-			// unique-key child's appended index-helper columns) instead of the
-			// post-createQuery appendForeignConstrantPlan over the materialized image.
-			if lastNodeID, selectTag, err = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag,
-				func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] }); err != nil {
-				return 0, err
-			}
-			selectNode = builder.qry.Nodes[lastNodeID]
-		}
-	} else if onDupAction == plan.Node_IGNORE {
+	if onDupAction == plan.Node_IGNORE {
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
 			bindCtx,
@@ -2178,19 +2101,16 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			return 0, err
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
-
-		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
+	}
+	if fkEnabled && (onDupAction == plan.Node_FAIL || onDupAction == plan.Node_IGNORE) {
+		lastNodeID, selectTag, err = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag,
+			colName2Idx, onDupAction, warningOrdinal)
 		if err != nil {
 			return 0, err
 		}
-		if fkEnabled {
-			if lastNodeID, selectTag, err = builder.buildInsertIgnoreFkFilter(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx); err != nil {
-				return 0, err
-			}
-			selectNode = builder.qry.Nodes[lastNodeID]
-			if warningOrdinal != nil {
-				warningOrdinal.GetCol().RelPos = selectTag
-			}
+		selectNode = builder.qry.Nodes[lastNodeID]
+		if warningOrdinal != nil {
+			warningOrdinal.GetCol().RelPos = selectTag
 		}
 	}
 	if onDupAction == plan.Node_FAIL && (len(irregularIndexes) > 0 || builder.returningRequested) {
@@ -3003,19 +2923,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, admission)
 
-		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
-		// so the main plan, the irregular-index maintenance, and the row-scoped
-		// child→parent foreign-key check can all read it.
-		//
-		// The FK check runs over this final image (the statement's own rows), not a
-		// whole-table DetectSql, so it never false-positives on unrelated orphan rows
-		// (e.g. inserted earlier under FOREIGN_KEY_CHECKS=0) and its cost does not
-		// scale with table size. It is deferred to finishIndexMaintenance
-		// (post-createQuery) like the plain-INSERT FK check.
-		odkuNeedFkCheck, err := builder.modernInsertFkCheckEnabled(tableDef)
-		if err != nil {
-			return 0, err
-		}
 		// ON DUPLICATE KEY UPDATE enforces child->parent FKs in the data flow with the
 		// same per-FK MARK-join check as INSERT, over this final merged image. Each FK is
 		// asserted independently (its parent exists OR one of that FK's own columns is
@@ -3025,7 +2932,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// Unlike plain INSERT this does NOT re-project to a fresh tag: ODKU's downstream
 		// MULTI_UPDATE reads both the merged image (finalProjTag) and the delete columns
 		// (delColName2Idx) from this subtree, which a re-project would hide.
-		if onDupAction == plan.Node_UPDATE && odkuNeedFkCheck {
+		if onDupAction == plan.Node_UPDATE && fkEnabled {
 			var oks []*plan.Expr
 			if lastNodeID, oks, err = builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, finalProjTag,
 				func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] }); err != nil {

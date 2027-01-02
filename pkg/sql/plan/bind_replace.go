@@ -133,8 +133,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		return 0, fkErr
 	} else if fkEnabled {
 		var assertErr error
-		if lastNodeID, selectTag, assertErr = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag,
-			func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] }); assertErr != nil {
+		if lastNodeID, selectTag, assertErr = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, plan.Node_FAIL, nil); assertErr != nil {
 			return 0, assertErr
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]

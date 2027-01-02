@@ -852,6 +852,9 @@ const (
 
 	INDEX_PREFIX_FREQUENCIES = 642
 
+	// Planner-only INSERT IGNORE predicate, shared with main.
+	FK_IGNORE_CHECK = 649
+
 	// The shared identities must remain consistent across branches.
 	ENUM_GENERAL_CI_KEY        = 653
 	ENUM_GENERAL_CI_COMPARE    = 654
@@ -1078,6 +1081,7 @@ var functionIdRegister = map[string]int32{
 	"is_ipv4_mapped":                 IS_IPV4_MAPPED,
 	"asin":                           ASIN,
 	"assert":                         ASSERT,
+	"_fk_ignore_check":               FK_IGNORE_CHECK,
 	"_check_constraint_assert":       CHECK_CONSTRAINT_ASSERT,
 	"bit_length":                     BIT_LENGTH,
 	"date":                           DATE,

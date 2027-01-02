@@ -75,36 +75,76 @@ func TestIgnoreConstraintWarningsWire(t *testing.T) {
 				okWarnings = binary.LittleEndian.Uint16(payload[2:4])
 			}
 		}
-		diagnostics := func(t *testing.T, code uint16, count uint64, retained int, snippets ...string) {
+		readDiagnostics := func(t *testing.T, count uint64, retained int) []castWarningRow {
 			t.Helper()
 			require.EqualValues(t, min(count, uint64(65535)), okWarnings, "OK packet warning count")
 			var total uint64
 			require.NoError(t, conn.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&total))
 			require.Equal(t, count, total)
-			rows, err := conn.QueryContext(ctx, "SHOW WARNINGS")
-			require.NoError(t, err)
-			defer rows.Close()
-			var messages []string
-			for rows.Next() {
-				var level, message string
-				var gotCode uint16
-				require.NoError(t, rows.Scan(&level, &gotCode, &message))
-				require.Equal(t, "Warning", level)
-				require.Equal(t, code, gotCode)
-				messages = append(messages, message)
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, retained)
+			for _, w := range warnings {
+				require.Equal(t, "Warning", w.Level)
 			}
-			require.NoError(t, rows.Err())
-			require.Len(t, messages, retained)
-			for _, snippet := range snippets {
-				require.Contains(t, strings.Join(messages, "\n"), snippet)
-			}
-			require.NoError(t, rows.Close())
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@warning_count").Scan(&total))
 			require.Equal(t, count, total)
+			return warnings
+		}
+		diagnostics := func(t *testing.T, code uint16, count uint64, retained int, snippets ...string) {
+			t.Helper()
+			warnings := readDiagnostics(t, count, retained)
+			var messages []string
+			for _, w := range warnings {
+				require.Equal(t, code, w.Code)
+				messages = append(messages, w.Message)
+			}
+			text := strings.Join(messages, "\n")
+			for _, snippet := range snippets {
+				require.Contains(t, text, snippet)
+			}
 		}
 		exec(t, "CREATE DATABASE issue_28254_wire", -1)
 		defer exec(t, "DROP DATABASE issue_28254_wire", -1)
 		exec(t, "USE issue_28254_wire", -1)
+		t.Run("foreign_key_insert", func(t *testing.T) {
+			exec(t, "CREATE TABLE parent_fk(id INT PRIMARY KEY)", -1)
+			exec(t, "INSERT INTO parent_fk VALUES (1)", 1)
+			exec(t, "CREATE TABLE child_fk(id INT PRIMARY KEY, pid INT, FOREIGN KEY(pid) REFERENCES parent_fk(id), CONSTRAINT ck_id CHECK (id>0))", -1)
+			// The single-row path has no input ordinal.
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (2,2)", 0)
+			diagnostics(t, 1452, 1, 1)
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (5,1)", 1)
+			diagnostics(t, 1452, 0, 0)
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (1,1),(2,2),(3,NULL)", 2)
+			diagnostics(t, 1452, 1, 1, "foreign key constraint fails")
+			exec(t, "SET max_error_count=1", -1)
+			defer exec(t, "SET max_error_count=DEFAULT", -1)
+			// Retain the first rejected input even though the FK filter precedes dedup.
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (1,1),(4,2),(-1,1)", 0)
+			diagnostics(t, 1062, 3, 1)
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (4,2),(1,1),(-1,1)", 0)
+			diagnostics(t, 1452, 3, 1)
+
+			// A child with no explicit key or CHECK still needs input row numbers
+			// to order FK rejections against assignment warnings.
+			exec(t, "CREATE TABLE child_fk_no_pk(pid INT, v TINYINT, FOREIGN KEY(pid) REFERENCES parent_fk(id))", -1)
+			for _, limit := range []int{0, 1, 2} {
+				exec(t, fmt.Sprintf("SET max_error_count=%d", limit), -1)
+				for _, tc := range []struct {
+					values string
+					codes  []uint16
+				}{
+					{"(1,0),(1,300),(2,0)", []uint16{1264, 1452}},
+					{"(1,0),(2,0),(1,300)", []uint16{1452, 1264}},
+				} {
+					exec(t, "INSERT IGNORE INTO child_fk_no_pk VALUES "+tc.values, 2)
+					warnings := readDiagnostics(t, 2, limit)
+					for i, w := range warnings {
+						require.Equal(t, tc.codes[i], w.Code, "values %s, limit %d, warning %d", tc.values, limit, i)
+					}
+				}
+			}
+		})
 		t.Run("named_check_insert", func(t *testing.T) {
 			exec(t, "CREATE TABLE booking(id INT PRIMARY KEY, starts INT NOT NULL, ends INT, CONSTRAINT ck_window CHECK (ends > starts))", -1)
 			exec(t, "INSERT IGNORE INTO booking VALUES(1,1,9),(2,3,2),(3,5,NULL),(4,6,8)", 3)
@@ -131,6 +171,7 @@ func TestIgnoreConstraintWarningsWire(t *testing.T) {
 			for _, stmt := range []string{
 				"INSERT IGNORE INTO assert_dst SELECT _check_constraint_assert(x > 0,'synthetic',TRUE) FROM assert_src",
 				"SELECT _check_constraint_assert(FALSE,'synthetic',TRUE)",
+				"SELECT _fk_ignore_check(FALSE, 1)",
 				"PREPARE ps_bad FROM 'SELECT _check_constraint_assert(FALSE,''synthetic'',TRUE)'",
 			} {
 				_, err := conn.ExecContext(ctx, stmt)
