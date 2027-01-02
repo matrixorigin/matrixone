@@ -30,6 +30,7 @@ func TestCoveringIndexRangeBounds(t *testing.T) {
 		{"forced aggregate", "select count(distinct a) from index_hint_t force index(idx_a) where a between 1000 and 1005", "idx_a", "prefix_between"},
 		{"forced open lower", "select count(distinct a) from index_hint_t force index(idx_a) where a > 1000", "idx_a", "prefix_in_range"},
 		{"forced closed upper", "select count(distinct a) from index_hint_t force index(idx_a) where a <= 1005", "idx_a", "prefix_in_range"},
+		{"implicit PK suffix", "select id from index_hint_t force index(idx_a) where a=1 and id>10", "idx_a", "prefix_in_range"},
 		{"composite covering", "select sum(b) from index_hint_t force index(idx_ab) where a=0 and b between 1000 and 1005", "idx_ab", "prefix_between"},
 		{"composite open suffix", "select sum(b) from index_hint_t force index(idx_ab) where a=0 and b > 1000", "idx_ab", "prefix_in_range"},
 	} {
@@ -52,6 +53,24 @@ func TestCoveringIndexRangeBounds(t *testing.T) {
 			require.Contains(t, names, tc.bound, "index scan must constrain the serialized key")
 		})
 	}
+}
+
+func TestCoveringEnumPrefixWithPrimaryRange(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	addIndexHintChoiceTableForTest(mock)
+	table := mock.ctxt.tables["index_hint_t"]
+	table.Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "yes,no", EnumCollation: types.EnumCollationUTF8Bin}
+	table.Indexes = table.Indexes[:1]
+	table.Indexes[0].Parts = []string{"a", "id"}
+	p, err := runOneStmt(mock, t, "select id from index_hint_t where a='yes' and id between 5 and 10 order by id limit 2")
+	require.NoError(t, err)
+	for _, node := range reachableIndexOrderNodes(p) {
+		if node.IndexScanInfo.IndexName == "idx_a" {
+			requireFuncNames(t, node.FilterList, "prefix_between", "between")
+			return
+		}
+	}
+	t.Fatal("expected a covering scan on idx_a")
 }
 
 func TestCoveringRangeRequiresTotalFilters(t *testing.T) {
