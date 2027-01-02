@@ -478,8 +478,15 @@ func TestSQLTaskInSqlMock(t *testing.T) {
 
 	updated := tasks[0]
 	updated.Timezone = "Asia/Shanghai"
-	mock.ExpectExec("update sql_task set schedule_generation=greatest(trigger_count, schedule_generation)+1, trigger_count=schedule_generation, cron_expr=?, `timezone`=?, next_fire_time=?, updated_at=? where task_id=? and account_id=? and schedule_generation=? and trigger_count < 9223372036854775807 and schedule_generation < 9223372036854775807").
-		WithArgs(updated.CronExpr, updated.Timezone, updated.NextFireTime, updated.UpdatedAt, updated.TaskID, updated.AccountID, updated.ScheduleGeneration).
+	mock.ExpectExec("update sql_task set enabled=1, next_fire_time=?, updated_at=? where task_id=? and account_id=? and schedule_generation=? and trigger_count=?").
+		WithArgs(updated.NextFireTime, updated.UpdatedAt, updated.TaskID, updated.AccountID, updated.ScheduleGeneration, tasks[0].TriggerCount).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	affected, err = storage.AlterSQLTask(t.Context(), tasks[0], updated, SQLTaskResume)
+	require.NoError(t, err)
+	require.Zero(t, affected)
+
+	mock.ExpectExec("update sql_task set schedule_generation=greatest(trigger_count, schedule_generation)+1, trigger_count=schedule_generation, cron_expr=?, `timezone`=?, next_fire_time=?, updated_at=? where task_id=? and account_id=? and schedule_generation=? and trigger_count < 9223372036854775807 and schedule_generation < 9223372036854775807 and trigger_count=?").
+		WithArgs(updated.CronExpr, updated.Timezone, updated.NextFireTime, updated.UpdatedAt, updated.TaskID, updated.AccountID, updated.ScheduleGeneration, tasks[0].TriggerCount).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	affected, err = storage.AlterSQLTask(context.Background(), tasks[0], updated, SQLTaskSetSchedule)
 	require.NoError(t, err)
