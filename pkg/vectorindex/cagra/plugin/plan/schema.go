@@ -22,7 +22,7 @@ import (
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	cagrart "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/quantizer"
 )
@@ -31,9 +31,7 @@ import (
 // plugin-declared type validation (see pkg/indexplugin/catalog).
 var cagraCatalogHooks = cagrart.CatalogHooks{}
 
-// BuildSecondaryIndexDefs constructs the IndexDef + TableDef pair for the
-// two hidden tables CAGRA requires (metadata + storage). Lifted from
-// pkg/sql/plan/build_ddl.go:3147 (buildCagraSecondaryIndexDef, now deleted).
+// BuildSecondaryIndexDefs validates the CAGRA index and builds its hidden tables.
 func (Hooks) BuildSecondaryIndexDefs(
 	ctx planplugin.CompilerContext,
 	indexInfo *tree.Index,
@@ -108,202 +106,17 @@ func (Hooks) BuildSecondaryIndexDefs(
 		}
 	}
 
-	indexDefs := make([]*plan.IndexDef, 2, 3)
-	tableDefs := make([]*plan.TableDef, 2, 3)
-
-	// 1. metadata table
-	provenance := planplugin.ClusterHasIndexProvenance(ctx)
-	metadataCols := 4
-	if provenance {
-		metadataCols = 6
+	indexDefs, tableDefs, err := planplugin.BuildVectorIndexTables(ctx, indexInfo, indexParts, planplugin.VectorTableLayout{
+		MetadataType: catalog.Cagra_TblType_Metadata,
+		StorageType:  catalog.Cagra_TblType_Storage,
+		ExtraTables:  1, // Ignored rows.
+		TagInKey:     true,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
-	{
-		indexTableName, err := util.BuildIndexTableName(ctx.GetContext(), false)
-		if err != nil {
-			return nil, nil, err
-		}
-		tableDefs[0] = &plan.TableDef{
-			Name:      indexTableName,
-			TableType: catalog.Cagra_TblType_Metadata,
-			Cols:      make([]*plan.ColDef, metadataCols),
-		}
-		indexDefs[0], err = planplugin.CreateIndexDef(ctx, indexInfo, indexTableName, catalog.Cagra_TblType_Metadata, indexParts, false)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		tableDefs[0].Cols[0] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Metadata_Index_Id,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:      int32(types.T_varchar),
-				Width:   128,
-				Scale:   0,
-				Charset: uint32(types.CharsetBinary),
-			},
-			Primary: true,
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[0].Cols[1] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Metadata_Checksum,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:      int32(types.T_varchar),
-				Width:   types.MaxVarcharLen,
-				Charset: uint32(types.CharsetBinary),
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[0].Cols[2] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Metadata_Timestamp,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_int64),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[0].Cols[3] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Metadata_Filesize,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_int64),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-
-		// Appended LAST on purpose: readers index the metadata batch positionally, so keeping
-		// 0..3 where they were means a binary that predates these columns still reads a table
-		// that has them.
-		//
-		// Created only once the whole deployment understands them: an old CN's writer INSERTs
-		// four values positionally, which fails on arity against a six-column table, and a
-		// DEFAULT cannot repair a value count. Until then this table is born in the legacy
-		// shape and the tenant's v4_0_7 migration widens it.
-		if provenance {
-			tableDefs[0].Cols[4] = &plan.ColDef{
-				Name: catalog.Cagra_TblCol_Metadata_Nrow,
-				Alg:  plan.CompressType_Lz4,
-				Typ: plan.Type{
-					Id:    int32(types.T_int64),
-					Width: 0,
-					Scale: 0,
-				},
-				Default: planplugin.ZeroInt64Default(),
-			}
-			tableDefs[0].Cols[5] = &plan.ColDef{
-				Name: catalog.Cagra_TblCol_Metadata_Build_Ts,
-				Alg:  plan.CompressType_Lz4,
-				Typ: plan.Type{
-					Id:    int32(types.T_int64),
-					Width: 0,
-					Scale: 0,
-				},
-				Default: planplugin.ZeroInt64Default(),
-			}
-		}
-
-		tableDefs[0].Pkey = &plan.PrimaryKeyDef{
-			Names:       []string{catalog.Cagra_TblCol_Metadata_Index_Id},
-			PkeyColName: catalog.Cagra_TblCol_Metadata_Index_Id,
-		}
-
-		properties := []*plan.Property{
-			{Key: catalog.SystemRelAttr_Kind, Value: catalog.Cagra_TblType_Metadata},
-		}
-		tableDefs[0].Defs = append(tableDefs[0].Defs, &plan.TableDef_DefType{
-			Def: &plan.TableDef_DefType_Properties{
-				Properties: &plan.PropertiesDef{Properties: properties},
-			},
-		})
-	}
-
-	// 2. storage table
-	{
-		indexTableName, err := util.BuildIndexTableName(ctx.GetContext(), false)
-		if err != nil {
-			return nil, nil, err
-		}
-		tableDefs[1] = &plan.TableDef{
-			Name:      indexTableName,
-			TableType: catalog.Cagra_TblType_Storage,
-			Cols:      make([]*plan.ColDef, 5),
-		}
-		indexDefs[1], err = planplugin.CreateIndexDef(ctx, indexInfo, indexTableName, catalog.Cagra_TblType_Storage, indexParts, false)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		tableDefs[1].Cols[0] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Storage_Index_Id,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:      int32(types.T_varchar),
-				Width:   128,
-				Scale:   0,
-				Charset: uint32(types.CharsetBinary),
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[1].Cols[1] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Storage_Chunk_Id,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_int64),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[1].Cols[2] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Storage_Data,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_blob),
-				Width: 65536,
-				Scale: 0,
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[1].Cols[3] = &plan.ColDef{
-			Name: catalog.Cagra_TblCol_Storage_Tag,
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_int64),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{NullAbility: false, Expr: nil, OriginString: ""},
-		}
-		tableDefs[1].Cols[4] = planplugin.MakeHiddenColDefByName(catalog.CPrimaryKeyColName)
-		tableDefs[1].Cols[4].Alg = plan.CompressType_Lz4
-		tableDefs[1].Cols[4].Primary = true
-
-		tableDefs[1].Pkey = &plan.PrimaryKeyDef{
-			Names: []string{
-				catalog.Cagra_TblCol_Storage_Index_Id,
-				catalog.Cagra_TblCol_Storage_Chunk_Id,
-				catalog.Cagra_TblCol_Storage_Tag,
-			},
-			PkeyColName: catalog.CPrimaryKeyColName,
-			CompPkeyCol: tableDefs[1].Cols[4],
-		}
-
-		properties := []*plan.Property{
-			{Key: catalog.SystemRelAttr_Kind, Value: catalog.Cagra_TblType_Storage},
-		}
-		tableDefs[1].Defs = append(tableDefs[1].Defs, &plan.TableDef_DefType{
-			Def: &plan.TableDef_DefType_Properties{
-				Properties: &plan.PropertiesDef{Properties: properties},
-			},
-		})
-	}
-
-	// 3. ignored table: the rows whose vector the index cannot store
+	// Track rows whose vector the index cannot store.
 	{
 		indexDef, tableDef, err := planplugin.BuildIgnoredTableDefs(ctx, indexInfo, indexParts, pk)
 		if err != nil {
