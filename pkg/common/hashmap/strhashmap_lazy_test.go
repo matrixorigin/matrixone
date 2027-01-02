@@ -28,12 +28,11 @@ import (
 )
 
 func TestStrHashIteratorScratchGrowsLazily(t *testing.T) {
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	hashMap, err := NewStrHashMap(false, mp)
 	require.NoError(t, err)
 	defer hashMap.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), UnitLimit, rowNumber)
-	defer vec.Free(mp)
 
 	itr := hashMap.NewIterator().(*strHashmapIterator)
 	assertStrIteratorScratchCapacity(t, itr, 0)
@@ -67,12 +66,11 @@ func TestStrHashIteratorScratchGrowsLazily(t *testing.T) {
 }
 
 func TestStrHashIteratorDetectDupAllocatesBeforeUsingKeys(t *testing.T) {
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	hashMap, err := NewStrHashMap(false, mp)
 	require.NoError(t, err)
 	defer hashMap.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), 1, rowNumber)
-	defer vec.Free(mp)
 
 	itr := hashMap.NewIterator().(*strHashmapIterator)
 	newKey, err := itr.DetectDup([]*vector.Vector{vec}, 0)
@@ -85,7 +83,7 @@ func TestStrHashIteratorDetectDupAllocatesBeforeUsingKeys(t *testing.T) {
 }
 
 func TestStrHashIteratorOwnerTransferPreservesAllocationProvenance(t *testing.T) {
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	first, err := NewStrHashMap(false, mp)
 	require.NoError(t, err)
 	defer first.Free()
@@ -93,7 +91,6 @@ func TestStrHashIteratorOwnerTransferPreservesAllocationProvenance(t *testing.T)
 	require.NoError(t, err)
 	defer second.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), 1, rowNumber)
-	defer vec.Free(mp)
 
 	itr := first.NewIterator().(*strHashmapIterator)
 	_, _, err = itr.Find(0, 1, []*vector.Vector{vec})
@@ -121,8 +118,10 @@ func TestStrHashIteratorOwnerTransferPreservesAllocationProvenance(t *testing.T)
 	require.NoError(t, err)
 	accounted, err := NewStrHashMapWithAllocations(false, mp, nil, allocation)
 	require.NoError(t, err)
+	defer accounted.Free()
 
 	IteratorChangeOwner(itr, accounted)
+	defer IteratorClearOwner(itr)
 	require.Nil(t, itr.keyBuffer, "unaccounted scratch must not cross into an accounted owner")
 	_, _, err = itr.Find(0, 1, []*vector.Vector{vec})
 	require.NoError(t, err)
@@ -133,7 +132,6 @@ func TestStrHashIteratorOwnerTransferPreservesAllocationProvenance(t *testing.T)
 	IteratorClearOwner(itr)
 	require.Nil(t, itr.keyBuffer)
 	require.Zero(t, account.Snapshot().Used)
-	accounted.Free()
 	require.Zero(t, account.Seal().Used)
 	require.Zero(t, registry.LiveAllocationMetadata())
 	_, err = registry.Finalize(account)
@@ -141,7 +139,7 @@ func TestStrHashIteratorOwnerTransferPreservesAllocationProvenance(t *testing.T)
 }
 
 func TestStrHashIteratorChangesBetweenAccountedOwners(t *testing.T) {
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	registry, err := mpool.NewAllocationAccountRegistry(2, 2)
 	require.NoError(t, err)
 	firstAccount, err := registry.Open(1 << 20)
@@ -158,12 +156,14 @@ func TestStrHashIteratorChangesBetweenAccountedOwners(t *testing.T) {
 	require.NoError(t, err)
 	first, err := NewStrHashMapWithAllocations(false, mp, nil, firstAllocation)
 	require.NoError(t, err)
+	defer first.Free()
 	second, err := NewStrHashMapWithAllocations(false, mp, nil, secondAllocation)
 	require.NoError(t, err)
+	defer second.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), 1, rowNumber)
-	defer vec.Free(mp)
 
 	itr := first.NewIterator().(*strHashmapIterator)
+	defer IteratorClearOwner(itr)
 	_, _, err = itr.Find(0, 1, []*vector.Vector{vec})
 	require.NoError(t, err)
 	require.Positive(t, firstAccount.Snapshot().Used)
@@ -186,8 +186,6 @@ func TestStrHashIteratorChangesBetweenAccountedOwners(t *testing.T) {
 	require.Same(t, firstAllocation, itr.keyBufferAllocation)
 	IteratorClearOwner(itr)
 
-	first.Free()
-	second.Free()
 	require.Zero(t, firstAccount.Seal().Used)
 	require.Zero(t, secondAccount.Seal().Used)
 	require.Zero(t, registry.LiveAllocationMetadata())
@@ -198,12 +196,11 @@ func TestStrHashIteratorChangesBetweenAccountedOwners(t *testing.T) {
 }
 
 func TestTransactionalStrIteratorGrowthInvalidatesPreview(t *testing.T) {
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	hashMap, err := NewStrHashMap(false, mp)
 	require.NoError(t, err)
 	defer hashMap.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), 8, rowNumber)
-	defer vec.Free(mp)
 
 	itr := hashMap.NewTransactionalIterator().(*transactionalStrIterator)
 	var plan InsertPlan
@@ -220,7 +217,7 @@ func TestTransactionalStrIteratorGrowthInvalidatesPreview(t *testing.T) {
 }
 
 func TestTransactionalStrIteratorOwnerLifecycleInvalidatesPreview(t *testing.T) {
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	first, err := NewStrHashMap(false, mp)
 	require.NoError(t, err)
 	defer first.Free()
@@ -228,7 +225,6 @@ func TestTransactionalStrIteratorOwnerLifecycleInvalidatesPreview(t *testing.T) 
 	require.NoError(t, err)
 	defer second.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), 1, rowNumber)
-	defer vec.Free(mp)
 
 	itr := first.NewTransactionalIterator().(*transactionalStrIterator)
 	var plan InsertPlan
@@ -245,12 +241,11 @@ func TestTransactionalStrIteratorOwnerLifecycleInvalidatesPreview(t *testing.T) 
 
 func TestStrHashIteratorIndependentConcurrentFind(t *testing.T) {
 	const workers = 8
-	mp := mpool.MustNewZero()
+	mp := newKeyPool(t)
 	hashMap, err := NewStrHashMap(false, mp)
 	require.NoError(t, err)
 	defer hashMap.Free()
 	vec := generatedKey(t, mp, types.T_varchar.ToType(), 8, rowNumber)
-	defer vec.Free(mp)
 	_, _, err = hashMap.NewIterator().Insert(0, 8, []*vector.Vector{vec})
 	require.NoError(t, err)
 

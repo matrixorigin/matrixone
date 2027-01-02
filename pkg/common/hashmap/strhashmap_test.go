@@ -1159,14 +1159,11 @@ func stringKeyTypes() []types.Type {
 }
 
 func TestInsert(t *testing.T) {
-	m := mpool.MustNewZero()
-	defer mpool.DeleteMPool(m)
-	defer func() { require.Zero(t, m.CurrNB()) }()
+	m := newKeyPool(t)
 	mp, err := NewStrHashMap(false, m)
 	require.NoError(t, err)
 	defer mp.Free()
 	vecs := newVectors(t, stringKeyTypes(), false, Rows, m)
-	defer freeKeys(m, vecs)
 	itr := mp.NewIterator()
 	for i := 0; i < Rows; i++ {
 		ok, err := itr.DetectDup(vecs, i)
@@ -1187,31 +1184,18 @@ func TestIterator(t *testing.T) {
 		{"skip nulls", true, false, skippedIDs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := mpool.MustNewZero()
-			defer mpool.DeleteMPool(m)
-			defer func() { require.Zero(t, m.CurrNB()) }()
+			m := newKeyPool(t)
 			mp, err := NewStrHashMap(tc.includeNulls, m)
 			require.NoError(t, err)
 			defer mp.Free()
 			vecs := newVectors(t, stringKeyTypes(), tc.hasNull, Rows, m)
-			defer freeKeys(m, vecs)
 			checkIterator(t, mp.NewIterator(), vecs, tc.want)
 		})
 	}
 }
 
-func textKey(t testing.TB, mp *mpool.MPool, value string) *vector.Vector {
-	t.Helper()
-	v := vector.NewVec(types.T_varchar.ToType(), mp)
-	require.NoError(t, vector.AppendBytes(v, []byte(value), false, mp))
-	return v
-}
-
 func TestStrHashMap_MarshalUnmarshal(t *testing.T) {
-	m := mpool.MustNewZero()
-	defer func() {
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}()
+	m := newKeyPool(t)
 
 	t.Run("Empty Map", func(t *testing.T) {
 		mp, err := NewStrHashMap(false, m)
@@ -1242,11 +1226,6 @@ func TestStrHashMap_MarshalUnmarshal(t *testing.T) {
 		vecs := []*vector.Vector{
 			textKey(t, m, "hello"),
 		}
-		defer func() {
-			for _, vec := range vecs {
-				vec.Free(m)
-			}
-		}()
 
 		itr := mp.NewIterator()
 		vs, _, err := itr.Insert(0, rowCount, vecs)
@@ -1278,7 +1257,6 @@ func TestStrHashMap_MarshalUnmarshal(t *testing.T) {
 		require.NoError(t, err)
 		defer original.Free()
 		vec := textKey(t, m, "hello")
-		defer vec.Free(m)
 		_, _, err = original.NewIterator().Insert(0, 1, []*vector.Vector{vec})
 		require.NoError(t, err)
 
@@ -1303,11 +1281,6 @@ func TestStrHashMap_MarshalUnmarshal(t *testing.T) {
 			types.New(types.T_varchar, 50, 0),
 		}
 		vecs := randomNullableKeys(t, ts, numElements, m)
-		defer func() {
-			for _, vec := range vecs {
-				vec.Free(m)
-			}
-		}()
 
 		itr := mp.NewIterator()
 		originalVs, originalZvs, err := itr.Insert(0, numElements, vecs)
@@ -1341,7 +1314,6 @@ func TestStrHashMap_MarshalUnmarshal(t *testing.T) {
 		require.NoError(t, err)
 		defer original.Free()
 		vec := textKey(t, m, "hello")
-		defer vec.Free(m)
 		_, _, err = original.NewIterator().Insert(0, 1, []*vector.Vector{vec})
 		require.NoError(t, err)
 

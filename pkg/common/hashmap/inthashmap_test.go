@@ -438,16 +438,12 @@ func TestIntHashMapInsertPlanRejectsWrongOrInvalidatedIterator(t *testing.T) {
 
 func TestIntHashMap_Iterator(t *testing.T) {
 	t.Run("signed and unsigned duplicates", func(t *testing.T) {
-		m := mpool.MustNewZero()
-		defer mpool.DeleteMPool(m)
-		defer func() { require.Zero(t, m.CurrNB()) }()
+		m := newKeyPool(t)
 		mp, err := NewIntHashMap(false, m)
 		require.NoError(t, err)
 		defer mp.Free()
 		signed := fixedKeys(t, m, types.T_int32, []int32{-1, -1, -1, 2, 2, 2, 3, 3, 3, 4})
-		defer signed.Free(m)
 		unsigned := fixedKeys(t, m, types.T_uint32, []uint32{1, 1, 1, 2, 2, 2, 3, 3, 3, 4})
-		defer unsigned.Free(m)
 		vecs := []*vector.Vector{signed, unsigned}
 		checkIterator(t, mp.NewIterator(), vecs, []uint64{1, 1, 1, 2, 2, 2, 3, 3, 3, 4})
 	})
@@ -465,24 +461,18 @@ func TestIntHashMap_Iterator(t *testing.T) {
 		{"char skip nulls", char, true, false, skippedIDs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := mpool.MustNewZero()
-			defer mpool.DeleteMPool(m)
-			defer func() { require.Zero(t, m.CurrNB()) }()
+			m := newKeyPool(t)
 			mp, err := NewIntHashMap(tc.includeNulls, m)
 			require.NoError(t, err)
 			defer mp.Free()
 			vecs := newVectors(t, tc.keys, tc.hasNull, Rows, m)
-			defer freeKeys(m, vecs)
 			checkIterator(t, mp.NewIterator(), vecs, tc.want)
 		})
 	}
 }
 
 func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
-	m := mpool.MustNewZero()
-	defer func() {
-		require.Equal(t, int64(0), m.Stats().NumCurrBytes.Load())
-	}()
+	m := newKeyPool(t)
 
 	t.Run("Empty Map", func(t *testing.T) {
 		mp, err := NewIntHashMap(false, m)
@@ -510,11 +500,6 @@ func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
 		vecs := []*vector.Vector{
 			fixedKeys(t, m, types.T_int64, []int64{12345}),
 		}
-		defer func() {
-			for _, vec := range vecs {
-				vec.Free(m)
-			}
-		}()
 
 		itr := mp.NewIterator()
 		vs, _, err := itr.Insert(0, rowCount, vecs)
@@ -549,11 +534,6 @@ func TestIntHashMap_MarshalUnmarshal(t *testing.T) {
 			types.New(types.T_uint32, 0, 0),
 		}
 		vecs := randomNullableKeys(t, ts, numElements, m)
-		defer func() {
-			for _, vec := range vecs {
-				vec.Free(m)
-			}
-		}()
 
 		itr := mp.NewIterator()
 		originalVs, originalZvs, err := itr.Insert(0, numElements, vecs)
