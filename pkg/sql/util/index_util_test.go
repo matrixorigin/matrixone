@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -114,6 +115,7 @@ func TestBuildIndexBatch(t *testing.T) {
 
 func TestCompoundIndexTupleAlignment(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	mp := proc.Mp()
 	const n = 4
@@ -169,6 +171,7 @@ func TestCompoundIndexTupleAlignment(t *testing.T) {
 
 func TestTuplePackersRecoverAfterInvalidComponent(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	mp := proc.Mp()
 	v := testutil.NewVector(2, types.T_int64.ToType(), mp, false, []int64{7, 8})
