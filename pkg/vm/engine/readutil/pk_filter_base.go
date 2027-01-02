@@ -107,44 +107,49 @@ func (b *BasePKFilter) releaseMergedVector() {
 	b.Vec = nil
 }
 
-func (b *BasePKFilter) String() string {
-	name := map[int]string{
-		function.LESS_EQUAL:     "less_eq",
-		function.LESS_THAN:      "less_than",
-		function.GREAT_THAN:     "great_than",
-		function.GREAT_EQUAL:    "great_eq",
-		RangeLeftOpen:           "range_left_open",
-		RangeRightOpen:          "range_right_open",
-		RangeBothOpen:           "range_both_open",
-		PrefixRangeLeftOpen:     "prefix_range_left_open",
-		PrefixRangeRightOpen:    "prefix_range_right_open",
-		PrefixRangeBothOpen:     "prefix_range_both_open",
-		function.EQUAL:          "equal",
-		function.IN:             "in",
-		function.BETWEEN:        "between",
-		function.PREFIX_EQ:      "prefix_eq",
-		function.PREFIX_IN:      "prefix_in",
-		function.PREFIX_BETWEEN: "prefix_between",
-	}
+var pkFilterOpNames = map[int]string{
+	function.LESS_EQUAL:     "less_eq",
+	function.LESS_THAN:      "less_than",
+	function.GREAT_THAN:     "great_than",
+	function.GREAT_EQUAL:    "great_eq",
+	RangeLeftOpen:           "range_left_open",
+	RangeRightOpen:          "range_right_open",
+	RangeBothOpen:           "range_both_open",
+	PrefixRangeLeftOpen:     "prefix_range_left_open",
+	PrefixRangeRightOpen:    "prefix_range_right_open",
+	PrefixRangeBothOpen:     "prefix_range_both_open",
+	function.EQUAL:          "equal",
+	function.IN:             "in",
+	function.BETWEEN:        "between",
+	function.PREFIX_EQ:      "prefix_eq",
+	function.PREFIX_IN:      "prefix_in",
+	function.PREFIX_BETWEEN: "prefix_between",
+}
 
+func (b *BasePKFilter) String() string {
+	if len(b.Disjuncts) > 0 {
+		return fmt.Sprintf("valid = %v, disjuncts = %d", b.Valid, len(b.Disjuncts))
+	}
 	vecStr := "nil"
 	if b.Vec != nil {
-		//vecStr = common.MoVectorToString(b.Vec, b.Vec.Length())
 		vecStr = b.Vec.String()
 	}
 
-	var lb, ub any
-	if !b.Oid.IsFixedLen() {
-		lb = string(b.LB)
-		ub = string(b.UB)
-	} else {
-		lb = types.DecodeValue(b.LB, b.Oid)
-		ub = types.DecodeValue(b.UB, b.Oid)
+	bound := func(data []byte) any {
+		if data == nil {
+			return nil
+		}
+		if !b.Oid.IsFixedLen() {
+			return string(data)
+		}
+		if len(data) != b.Oid.FixedLength() {
+			return fmt.Sprintf("<invalid length %d>", len(data))
+		}
+		return types.DecodeValue(data, b.Oid)
 	}
-
 	return fmt.Sprintf("valid = %v, op = %s, lb = %v, ub = %v, vec = %v, oid = %s",
-		b.Valid, name[b.Op],
-		lb, ub, vecStr, b.Oid.String())
+		b.Valid, pkFilterOpNames[b.Op],
+		bound(b.LB), bound(b.UB), vecStr, b.Oid.String())
 }
 
 func ConstructBasePKFilter(
