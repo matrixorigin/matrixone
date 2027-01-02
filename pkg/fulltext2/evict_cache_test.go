@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -64,7 +65,7 @@ func TestEvictIdleCache(t *testing.T) {
 	})
 
 	// Absent key: nothing resident, so the post-flush evict is a no-op.
-	require.False(t, EvictIdleCache("no_such_index"), "an absent index is not evicted")
+	require.False(t, EvictIdleCache("no_such_index", timestamp.Timestamp{}), "an absent index is not evicted")
 
 	// Load an idle entry (no search in flight), then evict it: the next query reloads.
 	stub := &evictStubSearch{}
@@ -73,12 +74,12 @@ func TestEvictIdleCache(t *testing.T) {
 	_, resident := tc.IndexMap.Load(idxKey)
 	require.True(t, resident, "the entry is warm after a search loads it")
 
-	require.True(t, EvictIdleCache(idxKey), "an idle warm entry is evicted")
+	require.True(t, EvictIdleCache(idxKey, timestamp.Timestamp{}), "an idle warm entry is evicted")
 	_, resident = tc.IndexMap.Load(idxKey)
 	require.False(t, resident, "the evicted entry is gone so the next query reloads the tail")
 	require.Equal(t, int32(1), stub.destroys.Load(), "the evicted backend is destroyed exactly once")
 
 	// Idempotent: a second flush on the already-evicted key is a no-op.
-	require.False(t, EvictIdleCache(idxKey), "a key with no resident entry is not evicted again")
+	require.False(t, EvictIdleCache(idxKey, timestamp.Timestamp{}), "a key with no resident entry is not evicted again")
 	require.Equal(t, int32(1), stub.destroys.Load())
 }
