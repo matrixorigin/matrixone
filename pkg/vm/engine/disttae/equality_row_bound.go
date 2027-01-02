@@ -18,8 +18,10 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -39,7 +41,7 @@ const (
 // one already subscribed snapshot, or a tighter primary-key domain. Zero totals
 // mean the observation was unavailable.
 func (e *Engine) BoundEqualityRows(
-	ctx context.Context, op client.TxnOperator, proc *process.Process, table *plan.TableDef, column *plan.ColDef, filter *plan.Expr,
+	ctx context.Context, op client.TxnOperator, proc *process.Process, table *plan.TableDef, column *plan.ColDef, filter *plan.Expr, probeLimit uint64,
 ) (candidates, total uint64) {
 	if context.Cause(ctx) != nil || op == nil || proc == nil || table.DbId == 0 || table.TblId == 0 ||
 		column.Primary || column.Seqnum >= objectio.SEQNUM_UPPER || op.IsSnapOp() {
@@ -81,11 +83,12 @@ func (e *Engine) BoundEqualityRows(
 	objects, blocks := 0, 0
 	value, useDomain := equalityDomainValue(table, column, filter, dataObjects, state.ApproxTombstoneObjectsNum())
 	domain := equalityDomain{value: value}
+	var cold objectio.ObjectStats
 	var excluded uint64
 	match := matcher
 	if useDomain {
 		// Only look inside candidate blocks. Whole-block exclusions are
-		// already counted by CachedMatchingBlockRows.
+		// already counted by MatchingBlockRows.
 		match = func(i int, block objectio.BlockObject) (bool, bool, error) {
 			stop, mayMatch, err := matcher(i, block)
 			if mayMatch && err == nil {
@@ -94,6 +97,16 @@ func (e *Engine) BoundEqualityRows(
 			}
 			return stop, mayMatch, err
 		}
+	}
+	observe := func(ctx context.Context, fs fileservice.FileService, stats *objectio.ObjectStats) (uint64, uint64, bool) {
+		excluded = 0
+		candidate, ok := objectio.MatchingBlockRows(
+			ctx, fs, stats.ObjectLocation(), uint16(column.Seqnum), types.T(column.Typ.Id), int(stats.BlkCnt()), stats.Rows(), match,
+		)
+		if !ok {
+			return uint64(stats.Rows()), 0, false
+		}
+		return candidate, uint64(stats.Rows()) - candidate + excluded, true
 	}
 	for iter.Next() {
 		objects++
@@ -113,12 +126,10 @@ func (e *Engine) BoundEqualityRows(
 		count := int(obj.BlkCnt())
 		if !obj.GetAppendable() && count <= equalityBoundBlocks-blocks {
 			blocks += count
-			excluded = 0
-			if candidate, observed := objectio.CachedMatchingBlockRows(
-				ctx, obj.Location(), uint16(column.Seqnum), types.T(column.Typ.Id), count, obj.Rows(), match,
-			); observed {
-				known = rows - candidate + excluded
-				rows = candidate
+			var observed bool
+			rows, known, observed = observe(ctx, nil, &obj.ObjectStats)
+			if !observed && useDomain && probeLimit > 0 && obj.Rows() > cold.Rows() {
+				cold = obj.ObjectStats
 			}
 		}
 		bound += rows
@@ -132,6 +143,16 @@ func (e *Engine) BoundEqualityRows(
 		if domain.prepareDiscounts(bound, memoryRows, memDeletes) &&
 			state.VisitVisibleTombstoneObjects(ctx, ts, domain.discount) == nil {
 			matches, width := domain.estimate(memoryRows, memDeletes)
+			if cold.Rows() > 0 && e.fs != nil && ctx.Err() == nil {
+				limit := min(probeLimit, uint64(float64(width)*plan2.InFilterSelectivityLimit))
+				if target := domain.probeTarget(&cold, matches, limit); target != nil {
+					probeCtx, cancel := context.WithTimeout(ctx, 5*time.Millisecond)
+					_, known, _ := observe(probeCtx, e.fs, &cold)
+					cancel()
+					target.rows += int64(known)
+					matches, width = domain.estimate(memoryRows, memDeletes)
+				}
+			}
 			// Costing charges at least one row, even for a zero bound.
 			if matches < width && matches <= bound &&
 				float64(max(matches, 1))*float64(snapshotRows) < float64(bound)*float64(width) {
@@ -186,7 +207,7 @@ type equalityDomain struct {
 
 type domainNonMatches struct {
 	id   types.Objectid
-	rows uint64
+	rows int64 // proven nonmatches minus possible deletes, including on cold objects
 }
 
 func equalityDomainValue(table *plan.TableDef, column *plan.ColDef, filter *plan.Expr, data, tombstones int) (int64, bool) {
@@ -246,7 +267,7 @@ func (d *equalityDomain) add(obj objectio.ObjectEntry, known uint64) bool {
 		d.lo, d.hi = lo, hi
 	}
 	d.lo, d.hi = min(d.lo, lo), max(d.hi, hi)
-	d.objects[d.n] = domainNonMatches{*obj.ObjectName().ObjectId(), known}
+	d.objects[d.n] = domainNonMatches{*obj.ObjectName().ObjectId(), int64(known)}
 	d.n++
 	return true
 }
@@ -258,7 +279,7 @@ func (d *equalityDomain) keySpan() uint64 {
 func (d *equalityDomain) knownRows() uint64 {
 	var known uint64
 	for _, obj := range d.objects[:d.n] {
-		known += obj.rows
+		known += uint64(max(0, obj.rows))
 	}
 	return known
 }
@@ -287,7 +308,7 @@ func (d *equalityDomain) discount(t objectio.ObjectEntry) {
 	start := sort.Search(d.n, func(i int) bool { return d.objects[i].id.GE(first) })
 	for i := start; i < d.n && d.objects[i].id.LE(last); i++ {
 		o := &d.objects[i]
-		o.rows -= min(o.rows, uint64(t.Rows()))
+		o.rows -= int64(t.Rows())
 	}
 }
 
@@ -301,4 +322,25 @@ func (d *equalityDomain) estimate(memRows, memDeletes uint64) (uint64, uint64) {
 	}
 	width += memRows
 	return width - (known - memDeletes), width
+}
+
+// A single metadata read is worthwhile only if this object's surviving
+// rows could move the estimate across the index admission threshold.
+func (d *equalityDomain) probeTarget(cold *objectio.ObjectStats, matches, limit uint64) *domainNonMatches {
+	const maxMetaBytes = 64 << 10
+	if limit == 0 || matches < limit {
+		return nil
+	}
+	ext := cold.Extent()
+	if ext.OriginSize() == 0 || ext.OriginSize() > maxMetaBytes || ext.Length() == 0 || ext.Length() > maxMetaBytes {
+		return nil
+	}
+	id := cold.ObjectName().ObjectId()
+	for i := range d.objects[:d.n] {
+		o := &d.objects[i]
+		if o.id == *id && int64(cold.Rows())+o.rows > int64(matches-limit) {
+			return o
+		}
+	}
+	return nil
 }

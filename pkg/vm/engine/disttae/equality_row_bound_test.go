@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -23,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	testfront "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -115,9 +117,10 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 		name                      string
 		keys                      []int32
 		partial, rare, hot, total uint64
+		wantProbes                int
 	}{
-		{"dense", []int32{-4, -3, -2, -1, 0, 1, 2, 3}, 7, 2, 7, 8},
-		{"sparse", []int32{-4, -3, -2, -1, 0, 1, 2, 100}, 10, 10, 10, 10},
+		{"dense", []int32{-4, -3, -2, -1, 0, 1, 2, 3}, 7, 2, 7, 8, 1},
+		{"sparse", []int32{-4, -3, -2, -1, 0, 1, 2, 100}, 10, 10, 10, 10, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -176,6 +179,7 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 			op.EXPECT().IsSnapOp().Return(false).AnyTimes()
 			op.EXPECT().GetWorkspace().Return(txn).AnyTimes()
 			op.EXPECT().SnapshotTS().Return(types.BuildTS(10, 0).ToTimestamp()).AnyTimes()
+			var probeLimit uint64
 			check := func(v int32, want, total uint64) {
 				t.Helper()
 				col := plan2.GetColExpr(typ, 1, 1)
@@ -183,12 +187,23 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 				lit := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: v}}}}
 				eq, err := plan2.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{col, lit})
 				require.NoError(t, err)
-				rows, n := e.BoundEqualityRows(ctx, op, proc, table, table.Cols[1], eq)
+				rows, n := e.BoundEqualityRows(ctx, op, proc, table, table.Cols[1], eq, probeLimit)
 				require.Equal(t, want, rows)
 				require.Equal(t, total, n)
 			}
 
-			check(1, 10, 10) // A cold cache supplies no evidence.
+			reads := 0
+			e.fs = countSealedReadFS{FileService: fs, read: func(ctx context.Context, v *fileservice.IOVector) error {
+				reads++
+				_, ok := ctx.Deadline()
+				require.True(t, ok)
+				<-ctx.Done()
+				return ctx.Err()
+			}}
+			probeLimit = 3
+			check(1, 10, 10) // A fully cold cache supplies no evidence.
+			require.Zero(t, reads)
+			probeLimit = 0
 			load := func(loc objectio.Location) {
 				t.Helper()
 				_, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
@@ -197,6 +212,16 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 			load(replacement.ObjectLocation())
 			// The uncached original still contributes its full key span.
 			check(1, tc.partial, tc.total)
+			probeLimit = 1
+			check(1, tc.partial, tc.total) // even a perfect block cannot offset the deletes
+			require.Zero(t, reads)
+			probeLimit = 3
+			check(1, tc.partial, tc.total) // deadline preserves partial evidence
+			require.Equal(t, tc.wantProbes, reads)
+			require.NoError(t, ctx.Err())
+			e.fs = fs
+			check(1, tc.rare, tc.total)
+			probeLimit = 0
 			load(old.ObjectLocation())
 			// Seven original nonmatches lose two to the tombstone. The replacement adds one.
 			check(1, tc.rare, tc.total)
@@ -210,5 +235,23 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 			txn.readOnly.Store(false)
 			check(1, 0, 0)
 		})
+	}
+}
+
+func TestEqualityProbeNeedsOneDecisiveObject(t *testing.T) {
+	// Two unknown objects together could clear the limit, but even excluding
+	// every row in the larger one would only reach it. Admission is strict.
+	var d equalityDomain
+	for _, rows := range []uint32{30, 40} {
+		id := objectio.NewObjectid()
+		stats := objectio.NewObjectStatsWithObjectID(&id, false, true, true)
+		require.NoError(t, objectio.SetObjectStatsRowCnt(stats, rows))
+		require.NoError(t, objectio.SetObjectStatsExtent(stats, objectio.NewExtent(0, 1, 128, 128)))
+		d.objects[d.n] = domainNonMatches{id: id}
+		d.n++
+		require.Nil(t, d.probeTarget(stats, 70, 30))
+		if rows == 40 {
+			require.NotNil(t, d.probeTarget(stats, 69, 30))
+		}
 	}
 }
