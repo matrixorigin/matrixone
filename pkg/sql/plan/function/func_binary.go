@@ -8990,94 +8990,51 @@ func geodeticDistance(left, right []byte) (float64, error) {
 	return d, nil
 }
 
-func StContains(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_CONTAINS", ivecs); err != nil {
+func evalSpatialPredicate(name string, fn func([]byte, []byte) (bool, error), inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selection *FunctionSelectList) error {
+	if err := checkBinaryGeometryTypeSRID(name, inputs); err != nil {
 		return err
 	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryContains(v1, v2)
-	}, selectList)
+	return opBinaryBytesBytesToFixedWithErrorCheck[bool](inputs, result, proc, length, fn, selection)
+}
+
+func StContains(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalSpatialPredicate("ST_CONTAINS", geometryContains, ivecs, result, proc, length, selectList)
 }
 
 func StWithin(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_WITHIN", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryWithin(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_WITHIN", geometryWithin, ivecs, result, proc, length, selectList)
 }
 
 func StIntersects(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_INTERSECTS", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryIntersects(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_INTERSECTS", geometryIntersects, ivecs, result, proc, length, selectList)
 }
 
 func StDisjoint(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_DISJOINT", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryDisjoint(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_DISJOINT", geometryDisjoint, ivecs, result, proc, length, selectList)
 }
 
 func StTouches(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_TOUCHES", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryTouches(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_TOUCHES", geometryTouches, ivecs, result, proc, length, selectList)
 }
 
 func StCrosses(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_CROSSES", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryCrosses(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_CROSSES", geometryCrosses, ivecs, result, proc, length, selectList)
 }
 
 func StOverlaps(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_OVERLAPS", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryOverlaps(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_OVERLAPS", geometryOverlaps, ivecs, result, proc, length, selectList)
 }
 
 func StEquals(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_EQUALS", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryEquals(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_EQUALS", geometryEquals, ivecs, result, proc, length, selectList)
 }
 
 func StCovers(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_COVERS", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryCovers(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_COVERS", geometryCovers, ivecs, result, proc, length, selectList)
 }
 
 func StCoveredBy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	if err := checkBinaryGeometryTypeSRID("ST_COVEREDBY", ivecs); err != nil {
-		return err
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryCoveredBy(v1, v2)
-	}, selectList)
+	return evalSpatialPredicate("ST_COVEREDBY", geometryCoveredBy, ivecs, result, proc, length, selectList)
 }
 
 type geometryPoint2D struct {
@@ -9113,7 +9070,7 @@ func isSimpleGeometryType(typeName string) bool {
 	}
 }
 
-func isIntersectsSupportedGeometryType(typeName string) bool {
+func isSpatialPredicateType(typeName string) bool {
 	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
 }
 
@@ -9495,34 +9452,78 @@ func lineSegmentDistance(a, b, c, d geometryPoint2D) float64 {
 	return minDistance
 }
 
+type containmentMode bool
+
+const (
+	requireInterior containmentMode = false
+	includeBoundary containmentMode = true
+)
+
 func geometryContains(container, target []byte) (bool, error) {
-	containerType, err := geometryTypeNameFromPayload(container)
-	if err != nil {
-		return false, err
-	}
-	targetType, err := geometryTypeNameFromPayload(target)
-	if err != nil {
-		return false, err
-	}
-	if isContainsSupportedGeometryType(containerType) && isContainsSupportedGeometryType(targetType) {
-		if err := ensureMatchingGeometrySRID("ST_CONTAINS", container, target); err != nil {
-			return false, err
-		}
-	}
-	return geometryContainsImpl(container, target, containerType, targetType)
+	return requireInterior.evaluate("ST_CONTAINS", container, target, false)
 }
 
-func geometryContainsImpl(container, target []byte, containerType, targetType string) (bool, error) {
+func geometryWithin(candidate, container []byte) (bool, error) {
+	return requireInterior.evaluate("ST_WITHIN", candidate, container, true)
+}
+
+func geometryCovers(container, target []byte) (bool, error) {
+	return includeBoundary.evaluate("ST_COVERS", container, target, false)
+}
+
+func geometryCoveredBy(candidate, container []byte) (bool, error) {
+	return includeBoundary.evaluate("ST_COVEREDBY", candidate, container, true)
+}
+
+func unsupportedSpatialPair(name string) error {
+	return moerr.NewInvalidInputNoCtx(name + " only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
+}
+
+func (mode containmentMode) unsupported() error {
+	if mode == includeBoundary {
+		return unsupportedSpatialPair("ST_COVERS")
+	}
+	return unsupportedSpatialPair("ST_CONTAINS")
+}
+
+func (mode containmentMode) evaluate(name string, left, right []byte, inverse bool) (bool, error) {
+	// Validate in SQL argument order, including SRIDs in diagnostics.
+	lt, err := geometryTypeNameFromPayload(left)
+	if err != nil {
+		return false, err
+	}
+	rt, err := geometryTypeNameFromPayload(right)
+	if err != nil {
+		return false, err
+	}
+	if isSpatialPredicateType(lt) && isSpatialPredicateType(rt) {
+		if err := ensureMatchingGeometrySRID(name, left, right); err != nil {
+			return false, err
+		}
+	} else if inverse || mode == includeBoundary {
+		return false, unsupportedSpatialPair(name)
+	}
+	if !inverse {
+		return mode.contains(left, right, lt, rt)
+	}
+	// Preserve the dimension shortcut before decoding component coordinates.
+	if (isLinearGeometryType(lt) && isPointGeometryType(rt)) || (isPolygonGeometryType(lt) && (isPointGeometryType(rt) || isLinearGeometryType(rt))) {
+		return false, nil
+	}
+	return mode.contains(right, left, rt, lt)
+}
+
+func (mode containmentMode) contains(container, target []byte, containerType, targetType string) (bool, error) {
 	if containerType == "GEOMETRYCOLLECTION" || targetType == "GEOMETRYCOLLECTION" {
-		return geometryCollectionContains(container, target, containerType, targetType)
+		return mode.containsCollection(container, target, containerType, targetType)
 	}
 	switch containerType {
 	case "POINT", "MULTIPOINT":
 		if !isPointGeometryType(targetType) {
-			if isContainsSupportedGeometryType(targetType) {
+			if isSpatialPredicateType(targetType) {
 				return false, nil
 			}
-			return false, moerr.NewInvalidInputNoCtx("ST_CONTAINS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
+			return false, mode.unsupported()
 		}
 		containerPoints, err := pointGeometryItems(container, containerType)
 		if err != nil {
@@ -9544,6 +9545,9 @@ func geometryContainsImpl(container, target []byte, containerType, targetType st
 			if err != nil {
 				return false, err
 			}
+			if mode == includeBoundary {
+				return pointCollectionCoveredByLineCollection(targetPoints, containerLines), nil
+			}
 			return pointCollectionContainedByLineCollection(targetPoints, containerLines), nil
 		case "LINESTRING", "MULTILINESTRING":
 			targetLines, err := lineGeometryItems(target, targetType)
@@ -9554,7 +9558,7 @@ func geometryContainsImpl(container, target []byte, containerType, targetType st
 		case "POLYGON", "MULTIPOLYGON":
 			return false, nil
 		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_CONTAINS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
+			return false, mode.unsupported()
 		}
 	case "POLYGON", "MULTIPOLYGON":
 		containerPolygons, err := polygonGeometryItems(container, containerType)
@@ -9567,11 +9571,17 @@ func geometryContainsImpl(container, target []byte, containerType, targetType st
 			if err != nil {
 				return false, err
 			}
+			if mode == includeBoundary {
+				return pointCollectionCoveredByPolygonCollection(targetPoints, containerPolygons), nil
+			}
 			return pointCollectionContainedByPolygonCollection(targetPoints, containerPolygons), nil
 		case "LINESTRING", "MULTILINESTRING":
 			targetLines, err := lineGeometryItems(target, targetType)
 			if err != nil {
 				return false, err
+			}
+			if mode == includeBoundary {
+				return lineCollectionCoveredByPolygonCollection(targetLines, containerPolygons), nil
 			}
 			return lineCollectionContainedByPolygonCollection(targetLines, containerPolygons), nil
 		case "POLYGON", "MULTIPOLYGON":
@@ -9581,62 +9591,10 @@ func geometryContainsImpl(container, target []byte, containerType, targetType st
 			}
 			return polygonCollectionCoveredByPolygonCollection(targetPolygons, containerPolygons)
 		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_CONTAINS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
+			return false, mode.unsupported()
 		}
 	default:
-		return false, moerr.NewInvalidInputNoCtx("ST_CONTAINS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-	}
-}
-
-func geometryWithin(candidate, container []byte) (bool, error) {
-	candidateType, err := geometryTypeNameFromPayload(candidate)
-	if err != nil {
-		return false, err
-	}
-	containerType, err := geometryTypeNameFromPayload(container)
-	if err != nil {
-		return false, err
-	}
-	if isContainsSupportedGeometryType(candidateType) && isContainsSupportedGeometryType(containerType) {
-		if err := ensureMatchingGeometrySRID("ST_WITHIN", candidate, container); err != nil {
-			return false, err
-		}
-	}
-	if !isContainsSupportedGeometryType(candidateType) || !isContainsSupportedGeometryType(containerType) {
-		return false, moerr.NewInvalidInputNoCtx("ST_WITHIN only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-	}
-	if candidateType == "GEOMETRYCOLLECTION" || containerType == "GEOMETRYCOLLECTION" {
-		return geometryContainsImpl(container, candidate, containerType, candidateType)
-	}
-
-	switch candidateType {
-	case "POINT", "MULTIPOINT":
-		switch containerType {
-		case "POINT", "MULTIPOINT", "LINESTRING", "POLYGON", "MULTILINESTRING", "MULTIPOLYGON":
-			return geometryContainsImpl(container, candidate, containerType, candidateType)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_WITHIN only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	case "LINESTRING", "MULTILINESTRING":
-		switch containerType {
-		case "POINT", "MULTIPOINT":
-			return false, nil
-		case "LINESTRING", "POLYGON", "MULTILINESTRING", "MULTIPOLYGON":
-			return geometryContainsImpl(container, candidate, containerType, candidateType)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_WITHIN only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	case "POLYGON", "MULTIPOLYGON":
-		switch containerType {
-		case "POINT", "MULTIPOINT", "LINESTRING", "MULTILINESTRING":
-			return false, nil
-		case "POLYGON", "MULTIPOLYGON":
-			return geometryContainsImpl(container, candidate, containerType, candidateType)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_WITHIN only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	default:
-		return false, moerr.NewInvalidInputNoCtx("ST_WITHIN only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
+		return false, mode.unsupported()
 	}
 }
 
@@ -9649,7 +9607,7 @@ func geometryIntersects(left, right []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if isIntersectsSupportedGeometryType(leftType) && isIntersectsSupportedGeometryType(rightType) {
+	if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 		if err := ensureMatchingGeometrySRID("ST_INTERSECTS", left, right); err != nil {
 			return false, err
 		}
@@ -9776,7 +9734,7 @@ func geometryDisjoint(left, right []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if isIntersectsSupportedGeometryType(leftType) && isIntersectsSupportedGeometryType(rightType) {
+	if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 		if err := ensureMatchingGeometrySRID("ST_DISJOINT", left, right); err != nil {
 			return false, err
 		}
@@ -9797,12 +9755,12 @@ func geometryTouches(left, right []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if isTouchesSupportedGeometryType(leftType) && isTouchesSupportedGeometryType(rightType) {
+	if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 		if err := ensureMatchingGeometrySRID("ST_TOUCHES", left, right); err != nil {
 			return false, err
 		}
 	}
-	if !isTouchesSupportedGeometryType(leftType) || !isTouchesSupportedGeometryType(rightType) {
+	if !isSpatialPredicateType(leftType) || !isSpatialPredicateType(rightType) {
 		return false, moerr.NewInvalidInputNoCtx(stTouchesSupportedPairsError)
 	}
 	if leftType == "MULTIPOINT" || leftType == "MULTILINESTRING" || leftType == "MULTIPOLYGON" ||
@@ -9915,12 +9873,12 @@ func geometryCrosses(left, right []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if isCrossesSupportedGeometryType(leftType) && isCrossesSupportedGeometryType(rightType) {
+	if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 		if err := ensureMatchingGeometrySRID("ST_CROSSES", left, right); err != nil {
 			return false, err
 		}
 	}
-	if !isCrossesSupportedGeometryType(leftType) || !isCrossesSupportedGeometryType(rightType) {
+	if !isSpatialPredicateType(leftType) || !isSpatialPredicateType(rightType) {
 		return false, moerr.NewInvalidInputNoCtx(stCrossesSupportedPairsError)
 	}
 	if leftType == "GEOMETRYCOLLECTION" || rightType == "GEOMETRYCOLLECTION" {
@@ -9995,12 +9953,12 @@ func geometryOverlaps(left, right []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if isOverlapsSupportedGeometryType(leftType) && isOverlapsSupportedGeometryType(rightType) {
+	if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 		if err := ensureMatchingGeometrySRID("ST_OVERLAPS", left, right); err != nil {
 			return false, err
 		}
 	}
-	if !isOverlapsSupportedGeometryType(leftType) || !isOverlapsSupportedGeometryType(rightType) {
+	if !isSpatialPredicateType(leftType) || !isSpatialPredicateType(rightType) {
 		return false, moerr.NewInvalidInputNoCtx(stOverlapsSupportedPairsError)
 	}
 	if leftType == "GEOMETRYCOLLECTION" || rightType == "GEOMETRYCOLLECTION" {
@@ -10038,7 +9996,7 @@ func geometryEquals(left, right []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if isEqualsSupportedGeometryType(leftType) && isEqualsSupportedGeometryType(rightType) {
+	if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 		if err := ensureMatchingGeometrySRID("ST_EQUALS", left, right); err != nil {
 			return false, err
 		}
@@ -10050,7 +10008,7 @@ func geometryEquals(left, right []byte) (bool, error) {
 	switch leftType {
 	case "POINT", "MULTIPOINT":
 		if rightType != leftType {
-			if isEqualsSupportedGeometryType(rightType) {
+			if isSpatialPredicateType(rightType) {
 				return false, nil
 			}
 			return false, moerr.NewInvalidInputNoCtx(stEqualsSupportedPairsError)
@@ -10067,7 +10025,7 @@ func geometryEquals(left, right []byte) (bool, error) {
 			pointCollectionCoveredByPointCollection(rightPoints, leftPoints), nil
 	case "LINESTRING", "MULTILINESTRING":
 		if rightType != leftType {
-			if isEqualsSupportedGeometryType(rightType) {
+			if isSpatialPredicateType(rightType) {
 				return false, nil
 			}
 			return false, moerr.NewInvalidInputNoCtx(stEqualsSupportedPairsError)
@@ -10084,7 +10042,7 @@ func geometryEquals(left, right []byte) (bool, error) {
 			lineCollectionCoveredByLineCollection(rightLines, leftLines), nil
 	case "POLYGON", "MULTIPOLYGON":
 		if rightType != leftType {
-			if isEqualsSupportedGeometryType(rightType) {
+			if isSpatialPredicateType(rightType) {
 				return false, nil
 			}
 			return false, moerr.NewInvalidInputNoCtx(stEqualsSupportedPairsError)
@@ -10111,154 +10069,6 @@ func geometryEquals(left, right []byte) (bool, error) {
 		return rightCovered, nil
 	default:
 		return false, moerr.NewInvalidInputNoCtx(stEqualsSupportedPairsError)
-	}
-}
-
-func geometryCovers(container, target []byte) (bool, error) {
-	containerType, err := geometryTypeNameFromPayload(container)
-	if err != nil {
-		return false, err
-	}
-	targetType, err := geometryTypeNameFromPayload(target)
-	if err != nil {
-		return false, err
-	}
-	if isCoversSupportedGeometryType(containerType) && isCoversSupportedGeometryType(targetType) {
-		if err := ensureMatchingGeometrySRID("ST_COVERS", container, target); err != nil {
-			return false, err
-		}
-	}
-	if !isCoversSupportedGeometryType(containerType) || !isCoversSupportedGeometryType(targetType) {
-		return false, moerr.NewInvalidInputNoCtx("ST_COVERS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-	}
-	return geometryCoversImpl(container, target, containerType, targetType)
-}
-
-func geometryCoversImpl(container, target []byte, containerType, targetType string) (bool, error) {
-	if containerType == "GEOMETRYCOLLECTION" || targetType == "GEOMETRYCOLLECTION" {
-		return geometryCollectionCovers(container, target, containerType, targetType)
-	}
-	switch containerType {
-	case "POINT", "MULTIPOINT":
-		if !isPointGeometryType(targetType) {
-			if isCoversSupportedGeometryType(targetType) {
-				return false, nil
-			}
-			return false, moerr.NewInvalidInputNoCtx("ST_COVERS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-		containerPoints, err := pointGeometryItems(container, containerType)
-		if err != nil {
-			return false, err
-		}
-		targetPoints, err := pointGeometryItems(target, targetType)
-		if err != nil {
-			return false, err
-		}
-		return pointCollectionCoveredByPointCollection(targetPoints, containerPoints), nil
-	case "LINESTRING", "MULTILINESTRING":
-		containerLines, err := lineGeometryItems(container, containerType)
-		if err != nil {
-			return false, err
-		}
-		switch targetType {
-		case "POINT", "MULTIPOINT":
-			targetPoints, err := pointGeometryItems(target, targetType)
-			if err != nil {
-				return false, err
-			}
-			return pointCollectionCoveredByLineCollection(targetPoints, containerLines), nil
-		case "LINESTRING", "MULTILINESTRING":
-			targetLines, err := lineGeometryItems(target, targetType)
-			if err != nil {
-				return false, err
-			}
-			return lineCollectionCoveredByLineCollection(targetLines, containerLines), nil
-		case "POLYGON", "MULTIPOLYGON":
-			return false, nil
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_COVERS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	case "POLYGON", "MULTIPOLYGON":
-		containerPolygons, err := polygonGeometryItems(container, containerType)
-		if err != nil {
-			return false, err
-		}
-		switch targetType {
-		case "POINT", "MULTIPOINT":
-			targetPoints, err := pointGeometryItems(target, targetType)
-			if err != nil {
-				return false, err
-			}
-			return pointCollectionCoveredByPolygonCollection(targetPoints, containerPolygons), nil
-		case "LINESTRING", "MULTILINESTRING":
-			targetLines, err := lineGeometryItems(target, targetType)
-			if err != nil {
-				return false, err
-			}
-			return lineCollectionCoveredByPolygonCollection(targetLines, containerPolygons), nil
-		case "POLYGON", "MULTIPOLYGON":
-			targetPolygons, err := polygonGeometryItems(target, targetType)
-			if err != nil {
-				return false, err
-			}
-			return polygonCollectionCoveredByPolygonCollection(targetPolygons, containerPolygons)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_COVERS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	default:
-		return false, moerr.NewInvalidInputNoCtx("ST_COVERS only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-	}
-}
-
-func geometryCoveredBy(candidate, container []byte) (bool, error) {
-	candidateType, err := geometryTypeNameFromPayload(candidate)
-	if err != nil {
-		return false, err
-	}
-	containerType, err := geometryTypeNameFromPayload(container)
-	if err != nil {
-		return false, err
-	}
-	if isCoversSupportedGeometryType(candidateType) && isCoversSupportedGeometryType(containerType) {
-		if err := ensureMatchingGeometrySRID("ST_COVEREDBY", candidate, container); err != nil {
-			return false, err
-		}
-	}
-	if !isCoversSupportedGeometryType(candidateType) || !isCoversSupportedGeometryType(containerType) {
-		return false, moerr.NewInvalidInputNoCtx("ST_COVEREDBY only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-	}
-	if candidateType == "GEOMETRYCOLLECTION" || containerType == "GEOMETRYCOLLECTION" {
-		return geometryCoversImpl(container, candidate, containerType, candidateType)
-	}
-
-	switch candidateType {
-	case "POINT", "MULTIPOINT":
-		switch containerType {
-		case "POINT", "MULTIPOINT", "LINESTRING", "POLYGON", "MULTILINESTRING", "MULTIPOLYGON":
-			return geometryCoversImpl(container, candidate, containerType, candidateType)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_COVEREDBY only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	case "LINESTRING", "MULTILINESTRING":
-		switch containerType {
-		case "POINT", "MULTIPOINT":
-			return false, nil
-		case "LINESTRING", "POLYGON", "MULTILINESTRING", "MULTIPOLYGON":
-			return geometryCoversImpl(container, candidate, containerType, candidateType)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_COVEREDBY only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	case "POLYGON", "MULTIPOLYGON":
-		switch containerType {
-		case "POINT", "MULTIPOINT", "LINESTRING", "MULTILINESTRING":
-			return false, nil
-		case "POLYGON", "MULTIPOLYGON":
-			return geometryCoversImpl(container, candidate, containerType, candidateType)
-		default:
-			return false, moerr.NewInvalidInputNoCtx("ST_COVEREDBY only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
-		}
-	default:
-		return false, moerr.NewInvalidInputNoCtx("ST_COVEREDBY only supports POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, or GEOMETRYCOLLECTION inputs")
 	}
 }
 
@@ -11032,7 +10842,7 @@ func geometryCollectionIntersects(collection, other []byte, collectionType, othe
 	return false, nil
 }
 
-func geometryCollectionContains(container, target []byte, containerType, targetType string) (bool, error) {
+func (mode containmentMode) containsCollection(container, target []byte, containerType, targetType string) (bool, error) {
 	if targetType == "GEOMETRYCOLLECTION" {
 		targetItems, err := geometryPayloadItems(target, targetType)
 		if err != nil {
@@ -11043,7 +10853,7 @@ func geometryCollectionContains(container, target []byte, containerType, targetT
 			if err != nil {
 				return false, err
 			}
-			contains, err := geometryContainsImpl(container, item, containerType, itemType)
+			contains, err := mode.contains(container, item, containerType, itemType)
 			if err != nil {
 				return false, err
 			}
@@ -11063,53 +10873,11 @@ func geometryCollectionContains(container, target []byte, containerType, targetT
 		if err != nil {
 			return false, err
 		}
-		contains, err := geometryContainsImpl(item, target, itemType, targetType)
+		contains, err := mode.contains(item, target, itemType, targetType)
 		if err != nil {
 			return false, err
 		}
 		if contains {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func geometryCollectionCovers(container, target []byte, containerType, targetType string) (bool, error) {
-	if targetType == "GEOMETRYCOLLECTION" {
-		targetItems, err := geometryPayloadItems(target, targetType)
-		if err != nil {
-			return false, err
-		}
-		for _, item := range targetItems {
-			itemType, err := geometryTypeNameFromPayload(item)
-			if err != nil {
-				return false, err
-			}
-			covers, err := geometryCoversImpl(container, item, containerType, itemType)
-			if err != nil {
-				return false, err
-			}
-			if !covers {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-
-	containerItems, err := geometryPayloadItems(container, containerType)
-	if err != nil {
-		return false, err
-	}
-	for _, item := range containerItems {
-		itemType, err := geometryTypeNameFromPayload(item)
-		if err != nil {
-			return false, err
-		}
-		covers, err := geometryCoversImpl(item, target, itemType, targetType)
-		if err != nil {
-			return false, err
-		}
-		if covers {
 			return true, nil
 		}
 	}
@@ -11151,7 +10919,7 @@ func geometryCollectionEquals(left, right []byte, leftType, rightType string) (b
 		}
 	}
 	if leftType != "GEOMETRYCOLLECTION" || rightType != "GEOMETRYCOLLECTION" {
-		if isEqualsSupportedGeometryType(leftType) && isEqualsSupportedGeometryType(rightType) {
+		if isSpatialPredicateType(leftType) && isSpatialPredicateType(rightType) {
 			return false, nil
 		}
 		return false, moerr.NewInvalidInputNoCtx(stEqualsSupportedPairsError)
@@ -11224,22 +10992,6 @@ func geometryCollectionTopLevelItems(payload []byte, typeName string) ([][]byte,
 	return geometryPayloadItems(payload, typeName)
 }
 
-func isTouchesSupportedGeometryType(typeName string) bool {
-	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
-}
-
-func isCrossesSupportedGeometryType(typeName string) bool {
-	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
-}
-
-func isOverlapsSupportedGeometryType(typeName string) bool {
-	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
-}
-
-func isEqualsSupportedGeometryType(typeName string) bool {
-	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
-}
-
 func isPointGeometryType(typeName string) bool {
 	return typeName == "POINT" || typeName == "MULTIPOINT"
 }
@@ -11250,14 +11002,6 @@ func isLinearGeometryType(typeName string) bool {
 
 func isPolygonGeometryType(typeName string) bool {
 	return typeName == "POLYGON" || typeName == "MULTIPOLYGON"
-}
-
-func isCoversSupportedGeometryType(typeName string) bool {
-	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
-}
-
-func isContainsSupportedGeometryType(typeName string) bool {
-	return isSimpleGeometryType(typeName) || typeName == "MULTIPOINT" || typeName == "MULTILINESTRING" || typeName == "MULTIPOLYGON" || typeName == "GEOMETRYCOLLECTION"
 }
 
 func geometryPayloadItems(payload []byte, typeName string) ([][]byte, error) {
