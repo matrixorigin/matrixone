@@ -16,6 +16,7 @@ package vector
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -5115,593 +5116,154 @@ func sortVarlena(col []types.Varlena, area []byte) {
 	}
 }
 
+// InplaceSortAndCompact sorts a dense list and removes adjacent duplicates.
+// Leave lists with per-row metadata intact: moving the values alone would
+// change which rows are NULL or carry a grouping marker.
 func (v *Vector) InplaceSortAndCompact() {
-	cleanDataNotResetArea := func() {
-		if v.data != nil {
-			v.length = 0
-		}
-		v.nsp.Reset()
-		v.sorted = true
+	if v.HasNull() || v.HasGrouping() {
+		return
 	}
+	v.sortValues(true)
+}
 
-	switch v.GetType().Oid {
+// InplaceSort orders the values of a dense vector without removing duplicates.
+func (v *Vector) InplaceSort() {
+	v.sortValues(false)
+}
+
+func (v *Vector) sortValues(compact bool) {
+	switch v.typ.Oid {
 	case types.T_bool:
-		col := MustFixedColNoTypeCheck[bool](v)
-		slices.SortFunc(col, func(a, b bool) int {
+		sortFixedFunc(v, compact, func(a, b bool) int {
 			if a == b {
 				return 0
 			}
-			if !a { // false sorts before true
+			if !a {
 				return -1
 			}
 			return 1
 		})
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
-	case types.T_bit:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
 	case types.T_int8:
-		col := MustFixedColNoTypeCheck[int8](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[int8](v, compact)
 	case types.T_int16:
-		col := MustFixedColNoTypeCheck[int16](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[int16](v, compact)
 	case types.T_int32:
-		col := MustFixedColNoTypeCheck[int32](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[int32](v, compact)
 	case types.T_int64:
-		col := MustFixedColNoTypeCheck[int64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[int64](v, compact)
 	case types.T_uint8:
-		col := MustFixedColNoTypeCheck[uint8](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[uint8](v, compact)
 	case types.T_uint16:
-		col := MustFixedColNoTypeCheck[uint16](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[uint16](v, compact)
 	case types.T_uint32:
-		col := MustFixedColNoTypeCheck[uint32](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
-	case types.T_uint64:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[uint32](v, compact)
+	case types.T_uint64, types.T_bit:
+		sortOrdered[uint64](v, compact)
 	case types.T_float32:
-		col := MustFixedColNoTypeCheck[float32](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[float32](v, compact)
 	case types.T_float64:
-		col := MustFixedColNoTypeCheck[float64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[float64](v, compact)
 	case types.T_date:
-		col := MustFixedColNoTypeCheck[types.Date](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[types.Date](v, compact)
 	case types.T_year:
-		col := MustFixedColNoTypeCheck[types.MoYear](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[types.MoYear](v, compact)
 	case types.T_datetime:
-		col := MustFixedColNoTypeCheck[types.Datetime](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[types.Datetime](v, compact)
 	case types.T_time:
-		col := MustFixedColNoTypeCheck[types.Time](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[types.Time](v, compact)
 	case types.T_timestamp:
-		col := MustFixedColNoTypeCheck[types.Timestamp](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[types.Timestamp](v, compact)
 	case types.T_enum:
-		col := MustFixedColNoTypeCheck[types.Enum](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortOrdered[types.Enum](v, compact)
 	case types.T_decimal64:
-		col := MustFixedColNoTypeCheck[types.Decimal64](v)
-		slices.SortFunc(col, func(a, b types.Decimal64) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Decimal64) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortFixedFunc(v, compact, types.Decimal64.Compare)
 	case types.T_decimal128:
-		col := MustFixedColNoTypeCheck[types.Decimal128](v)
-		slices.SortFunc(col, func(a, b types.Decimal128) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Decimal128) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortFixedFunc(v, compact, types.Decimal128.Compare)
 	case types.T_decimal256:
-		col := MustFixedColNoTypeCheck[types.Decimal256](v)
-		slices.SortFunc(col, func(a, b types.Decimal256) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Decimal256) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortFixedFunc(v, compact, types.Decimal256.Compare)
 	case types.T_TS:
-		col := MustFixedColNoTypeCheck[types.TS](v)
-		slices.SortFunc(col, func(a, b types.TS) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.TS) bool {
-			return a.Equal(&b)
-		})
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortFixedFunc(v, compact, func(a, b types.TS) int { return a.Compare(&b) })
 	case types.T_uuid:
-		col := MustFixedColNoTypeCheck[types.Uuid](v)
-		slices.SortFunc(col, func(a, b types.Uuid) int {
-			return a.Compare(b)
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Uuid) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
+		sortFixedFunc(v, compact, types.Uuid.Compare)
 	case types.T_Rowid:
-		col := MustFixedColNoTypeCheck[types.Rowid](v)
-		slices.SortFunc(col, func(a, b types.Rowid) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Rowid) bool {
-			return a.EQ(&b)
-		})
-		if len(newCol) != len(col) {
-			v.CleanOnlyData()
-			v.SetSorted(true)
-			appendList(v, newCol, nil, nil)
-		}
-
+		sortFixedFunc(v, compact, func(a, b types.Rowid) int { return a.Compare(&b) })
 	case types.T_char, types.T_varchar, types.T_json, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32:
 		col, area := MustVarlenaRawData(v)
 		sortVarlena(col, area)
-		newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-			return bytes.Equal(a.GetByteSlice(area), b.GetByteSlice(area))
-		})
-
-		if len(newCol) != len(col) {
-			cleanDataNotResetArea()
-			appendList(v, newCol, nil, nil)
+		if compact {
+			unique := slices.CompactFunc(col, func(a, b types.Varlena) bool { return bytes.Equal(a.GetByteSlice(area), b.GetByteSlice(area)) })
+			v.keepSortedPrefix(len(col), len(unique))
 		}
-
 	case types.T_array_float32:
 		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float32](
-				types.GetArray[float32](&a, area),
-				types.GetArray[float32](&b, area),
-			)
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-			return types.ArrayCompare[float32](
-				types.GetArray[float32](&a, area),
-				types.GetArray[float32](&b, area),
-			) == 0
-		})
-		if len(newCol) != len(col) {
-			cleanDataNotResetArea()
-			appendList(v, newCol, nil, nil)
+		compare := func(a, b types.Varlena) int {
+			return types.ArrayCompare(types.GetArray[float32](&a, area), types.GetArray[float32](&b, area))
 		}
-
+		slices.SortFunc(col, compare)
+		if compact {
+			unique := slices.CompactFunc(col, func(a, b types.Varlena) bool { return compare(a, b) == 0 })
+			v.keepSortedPrefix(len(col), len(unique))
+		}
 	case types.T_array_float64:
 		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float64](
-				types.GetArray[float64](&a, area),
-				types.GetArray[float64](&b, area),
-			)
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-			return types.ArrayCompare[float64](
-				types.GetArray[float64](&a, area),
-				types.GetArray[float64](&b, area),
-			) == 0
-		})
-		if len(newCol) != len(col) {
-			cleanDataNotResetArea()
-			appendList(v, newCol, nil, nil)
+		compare := func(a, b types.Varlena) int {
+			return types.ArrayCompare(types.GetArray[float64](&a, area), types.GetArray[float64](&b, area))
+		}
+		slices.SortFunc(col, compare)
+		if compact {
+			unique := slices.CompactFunc(col, func(a, b types.Varlena) bool { return compare(a, b) == 0 })
+			v.keepSortedPrefix(len(col), len(unique))
 		}
 	case types.T_array_bf16:
-		inplaceSortAndCompactArrayElement[types.BF16](v, cleanDataNotResetArea)
+		sortArrayElement[types.BF16](v, compact)
 	case types.T_array_float16:
-		inplaceSortAndCompactArrayElement[types.Float16](v, cleanDataNotResetArea)
+		sortArrayElement[types.Float16](v, compact)
 	case types.T_array_int8:
-		inplaceSortAndCompactArrayElement[int8](v, cleanDataNotResetArea)
+		sortArrayElement[int8](v, compact)
 	case types.T_array_uint8:
-		inplaceSortAndCompactArrayElement[uint8](v, cleanDataNotResetArea)
+		sortArrayElement[uint8](v, compact)
 	default:
 		return
 	}
-	// Sorting happened even when compaction did not change the vector length.
-	// Keep the metadata invariant aligned with the physical ordering.
-	v.SetSorted(true)
-}
-
-// inplaceSortAndCompactArrayElement sorts+dedups a narrow-typed vector using the
-// float32-bridged comparator (so bf16/f16 order by value, not by raw bits).
-func inplaceSortAndCompactArrayElement[T types.ArrayElement](v *Vector, cleanDataNotResetArea func()) {
-	col, area := MustVarlenaRawData(v)
-	sort.Slice(col, func(i, j int) bool {
-		return types.ArrayElementCompare[T](
-			types.GetArray[T](&col[i], area),
-			types.GetArray[T](&col[j], area),
-		) < 0
-	})
-	newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-		return types.ArrayElementCompare[T](
-			types.GetArray[T](&a, area),
-			types.GetArray[T](&b, area),
-		) == 0
-	})
-	if len(newCol) != len(col) {
-		cleanDataNotResetArea()
-		appendList(v, newCol, nil, nil)
+	if compact {
+		v.SetSorted(true)
 	}
 }
 
-func (v *Vector) InplaceSort() {
-	switch v.GetType().Oid {
-	case types.T_bool:
-		col := MustFixedColNoTypeCheck[bool](v)
-		slices.SortFunc(col, func(a, b bool) int {
-			if a == b {
-				return 0
-			}
-			if !a { // false sorts before true
-				return -1
-			}
-			return 1
-		})
-
-	case types.T_bit:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-
-	case types.T_int8:
-		col := MustFixedColNoTypeCheck[int8](v)
-		slices.Sort(col)
-
-	case types.T_int16:
-		col := MustFixedColNoTypeCheck[int16](v)
-		slices.Sort(col)
-
-	case types.T_int32:
-		col := MustFixedColNoTypeCheck[int32](v)
-		slices.Sort(col)
-
-	case types.T_int64:
-		col := MustFixedColNoTypeCheck[int64](v)
-		slices.Sort(col)
-
-	case types.T_uint8:
-		col := MustFixedColNoTypeCheck[uint8](v)
-		slices.Sort(col)
-
-	case types.T_uint16:
-		col := MustFixedColNoTypeCheck[uint16](v)
-		slices.Sort(col)
-
-	case types.T_uint32:
-		col := MustFixedColNoTypeCheck[uint32](v)
-		slices.Sort(col)
-
-	case types.T_uint64:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-
-	case types.T_float32:
-		col := MustFixedColNoTypeCheck[float32](v)
-		slices.Sort(col)
-
-	case types.T_float64:
-		col := MustFixedColNoTypeCheck[float64](v)
-		slices.Sort(col)
-
-	case types.T_date:
-		col := MustFixedColNoTypeCheck[types.Date](v)
-		slices.Sort(col)
-
-	case types.T_year:
-		col := MustFixedColNoTypeCheck[types.MoYear](v)
-		slices.Sort(col)
-
-	case types.T_datetime:
-		col := MustFixedColNoTypeCheck[types.Datetime](v)
-		slices.Sort(col)
-
-	case types.T_time:
-		col := MustFixedColNoTypeCheck[types.Time](v)
-		slices.Sort(col)
-
-	case types.T_timestamp:
-		col := MustFixedColNoTypeCheck[types.Timestamp](v)
-		slices.Sort(col)
-
-	case types.T_enum:
-		col := MustFixedColNoTypeCheck[types.Enum](v)
-		slices.Sort(col)
-
-	case types.T_decimal64:
-		col := MustFixedColNoTypeCheck[types.Decimal64](v)
-		slices.SortFunc(col, func(a, b types.Decimal64) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_decimal128:
-		col := MustFixedColNoTypeCheck[types.Decimal128](v)
-		slices.SortFunc(col, func(a, b types.Decimal128) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_decimal256:
-		col := MustFixedColNoTypeCheck[types.Decimal256](v)
-		slices.SortFunc(col, func(a, b types.Decimal256) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_TS:
-		col := MustFixedColNoTypeCheck[types.TS](v)
-		slices.SortFunc(col, func(a, b types.TS) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_uuid:
-		col := MustFixedColNoTypeCheck[types.Uuid](v)
-		slices.SortFunc(col, func(a, b types.Uuid) int {
-			return a.Compare(b)
-		})
-
-	case types.T_Rowid:
-		col := MustFixedColNoTypeCheck[types.Rowid](v)
-		slices.SortFunc(col, func(a, b types.Rowid) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_char, types.T_varchar, types.T_json, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32:
-		col, area := MustVarlenaRawData(v)
-		sortVarlena(col, area)
-
-	case types.T_array_float32:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float32](
-				types.GetArray[float32](&a, area),
-				types.GetArray[float32](&b, area),
-			)
-		})
-	case types.T_array_float64:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float64](
-				types.GetArray[float64](&a, area),
-				types.GetArray[float64](&b, area),
-			)
-		})
-	case types.T_array_bf16:
-		sortArrayElement[types.BF16](v)
-	case types.T_array_float16:
-		sortArrayElement[types.Float16](v)
-	case types.T_array_int8:
-		sortArrayElement[int8](v)
-	case types.T_array_uint8:
-		sortArrayElement[uint8](v)
+// Compact already placed the unique values at the start of the backing slice.
+// Compare physical lengths so a constant keeps its logical row count.
+func (v *Vector) keepSortedPrefix(before, after int) {
+	if after < before {
+		v.SetLength(after)
 	}
 }
 
-// sortArrayElement sorts a narrow-typed vector in place using the
-// float32-bridged comparator.
-func sortArrayElement[T types.ArrayElement](v *Vector) {
+func sortOrdered[T cmp.Ordered](v *Vector, compact bool) {
+	col := MustFixedColNoTypeCheck[T](v)
+	slices.Sort(col)
+	if compact {
+		v.keepSortedPrefix(len(col), len(slices.Compact(col)))
+	}
+}
+
+func sortFixedFunc[T comparable](v *Vector, compact bool, compare func(T, T) int) {
+	col := MustFixedColNoTypeCheck[T](v)
+	slices.SortFunc(col, compare)
+	if compact {
+		v.keepSortedPrefix(len(col), len(slices.Compact(col)))
+	}
+}
+
+func sortArrayElement[T types.ArrayElement](v *Vector, compact bool) {
 	col, area := MustVarlenaRawData(v)
-	sort.Slice(col, func(i, j int) bool {
-		return types.ArrayElementCompare[T](
-			types.GetArray[T](&col[i], area),
-			types.GetArray[T](&col[j], area),
-		) < 0
-	})
+	compare := func(a, b types.Varlena) int {
+		return types.ArrayElementCompare(types.GetArray[T](&a, area), types.GetArray[T](&b, area))
+	}
+	slices.SortFunc(col, compare)
+	if compact {
+		unique := slices.CompactFunc(col, func(a, b types.Varlena) bool { return compare(a, b) == 0 })
+		v.keepSortedPrefix(len(col), len(unique))
+	}
 }
 
 func BuildVarlenaInline(v1, v2 *types.Varlena) {

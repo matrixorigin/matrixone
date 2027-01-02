@@ -1191,13 +1191,56 @@ func boundListPartitions(t *testing.T, key string) partition.PartitionMetadata {
 	stmt, err := mysql.ParseOne(t.Context(), "create table t(a int) partition by list("+key+") (partition p1 values in (1,2), partition p2 values in (3))", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := plan2.BuildPlan(plan2.NewMockOptimizer(false).CurrentContext(), stmt, false)
+	ctx := plan2.NewMockOptimizer(false).CurrentContext()
+	proc := ctx.GetProcess()
+	mp := proc.Mp()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		proc.Free()
+		proc.GetFileService().Close(context.Background())
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	})
+	built, err := plan2.BuildPlan(ctx, stmt, false)
 	require.NoError(t, err)
 	meta := partition.PartitionMetadata{Method: partition.PartitionMethod_List}
 	for i, def := range built.GetDdl().GetCreateTable().TableDef.Partition.PartitionDefs {
 		meta.Partitions = append(meta.Partitions, partition.Partition{Position: uint32(i), Expr: def.Def})
 	}
 	return meta
+}
+
+func TestListFilterNullableFoldedIN(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+	marshalList := func(values []int32) []byte {
+		t.Helper()
+		v := vector.NewVec(types.T_int32.ToType())
+		defer v.Free(mp)
+		require.NoError(t, vector.AppendFixedList(v, values, []bool{false, true, false}, mp))
+		data, err := v.MarshalBinary()
+		require.NoError(t, err)
+		return data
+	}
+	// Partition 0 holds 1 and 2. Partition 1 holds 3.
+	meta := boundListPartitions(t, "a")
+	for _, tc := range []struct {
+		values []int32
+		want   []int
+	}{
+		{[]int32{3, 0, 2}, []int{0, 1}},
+		{[]int32{3, 0, 3}, []int{1}},
+		{[]int32{2, 0, 2}, []int{0}},
+	} {
+		data := marshalList(tc.values)
+		expr := newTestValuesInExpr("a")
+		expr.GetF().Args[1] = &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{Data: data}}}
+		got, err := Filter(proc, []*plan.Expr{expr}, meta)
+		require.NoError(t, err)
+		require.ElementsMatch(t, tc.want, got, "IN (%d, NULL, %d)", tc.values[0], tc.values[2])
+	}
 }
 
 func TestListFilterBoundValues(t *testing.T) {
