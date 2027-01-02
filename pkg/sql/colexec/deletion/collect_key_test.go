@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 // collectBatchInfo groups deleted rows by block and copies each row's key into
@@ -91,13 +92,23 @@ func TestCollectBatchInfoCopiesKeys(t *testing.T) {
 			del.ctr.pool = &BatchPool{}
 			del.ctr.partitionId_blockId_rowIdBatch = make(map[int]map[types.Blockid]*batch.Batch)
 
+			// The first batch contributes only block 2. Replay all rows, including
+			// the duplicate, to exercise accounting across input batches.
+			src.Vecs[0].SetNull(0)
+			src.Vecs[0].SetNull(2)
+			src.Vecs[0].SetNull(3)
+			require.NoError(t, collectBatchInfo(proc, del, src, 0, 0, 1))
+			require.Equal(t, uint32(1), del.ctr.deleted_length)
+			src.Vecs[0].GetNulls().Reset()
 			require.NoError(t, collectBatchInfo(proc, del, src, 0, 0, 1))
 
 			blocks := del.ctr.partitionId_blockId_rowIdBatch[0]
 			require.Len(t, blocks, 2)
+			require.Equal(t, uint32(blocks[blk1].Size()+blocks[blk2].Size()), del.ctr.batch_size)
 			for blk, wantRows := range map[types.Blockid][]int{blk1: {0, 2}, blk2: {1}} {
 				bat := blocks[blk]
 				require.NotNil(t, bat)
+				require.Equal(t, len(wantRows), bat.RowCount())
 				keys := bat.Vecs[1]
 				require.Equal(t, tc.typ, *keys.GetType())
 				require.Equal(t, len(wantRows), keys.Length())
@@ -115,6 +126,55 @@ func TestCollectBatchInfoCopiesKeys(t *testing.T) {
 			del.ctr.freeBlockBitmaps()
 			src.Clean(mp)
 			require.Equal(t, before, mp.CurrNB())
+		})
+	}
+}
+
+func TestRemoteDeleteAppendFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		preallocate int
+	}{{"row id", 1}, {"key", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+			require.NoError(t, err)
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			blk := types.BuildTestBlockid(1, 1)
+			rid := types.NewRowid(&blk, 7)
+			src := makeDelBatch(types.T_int64.ToType(), mp)
+			defer src.Clean(mp)
+			require.NoError(t, vector.AppendFixed(src.Vecs[0], rid, false, mp))
+			require.NoError(t, vector.AppendFixed(src.Vecs[1], int64(42), false, mp))
+			src.SetRowCount(1)
+			del := &Deletion{Nbucket: 1, RemoteDelete: true, DeleteCtx: &DeleteCtx{PrimaryKeyIdx: 1}}
+			require.NoError(t, del.Prepare(proc))
+			defer del.Free(proc, false, nil)
+			defer del.Reset(proc, false, nil)
+			// Reserve everything except the next append to the selected column.
+			bitmap, err := nulls.NewWithSize(int(options.DefaultBlockMaxRows), mp)
+			require.NoError(t, err)
+			del.ctr.blockId_bitmap[blk] = bitmap
+			dst := makeDelBatch(types.T_int64.ToType(), mp)
+			del.ctr.partitionId_blockId_rowIdBatch[0] = map[types.Blockid]*batch.Batch{blk: dst}
+			require.NoError(t, dst.Vecs[tc.preallocate].PreExtend(1, mp))
+			func() {
+				held, err := mp.Alloc(1<<20-int(mp.CurrNB()), true)
+				require.NoError(t, err)
+				defer mp.Free(held)
+				err = del.SplitBatch(proc, src, del.OpAnalyzer)
+				require.Error(t, err)
+				require.Zero(t, dst.Vecs[0].Length())
+				require.Zero(t, dst.Vecs[1].Length())
+				require.False(t, bitmap.Contains(7))
+				require.Zero(t, del.ctr.deleted_length)
+			}()
+			require.NoError(t, del.SplitBatch(proc, src, del.OpAnalyzer))
+			require.NoError(t, del.SplitBatch(proc, src, del.OpAnalyzer))
+			require.Equal(t, 1, dst.RowCount())
+			require.Equal(t, rid, vector.GetFixedAtNoTypeCheck[types.Rowid](dst.Vecs[0], 0))
+			require.Equal(t, int64(42), vector.GetFixedAtNoTypeCheck[int64](dst.Vecs[1], 0))
+			require.Equal(t, uint32(1), del.ctr.deleted_length)
+			require.Equal(t, uint32(dst.Size()), del.ctr.batch_size)
 		})
 	}
 }
